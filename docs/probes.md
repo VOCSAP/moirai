@@ -97,4 +97,41 @@ Conséquences pour le protocole des fenêtres (§ 6.3 du plan) :
 - l'ordre des Post n'est pas celui des Pre : les fenêtres se ferment par `(session_id, tool_use_id)`, jamais par ordre d'arrivée ;
 - un sous-agent partage le `session_id` de sa session parente : la clé de fenêtre `(session_id, tool_use_id)` reste unique, mais un droit « de session » hors dépôt git (défaut du § 12.2) couvre aussi les sous-agents.
 
-Reste à mesurer avant la tranche B ou C, pas avant la tranche A : les payloads de `Write`, `Edit`, `MultiEdit`, `NotebookEdit` et `PowerShell` (Pre, Post, Failure), et le comportement après une interruption par l'utilisateur (`is_interrupt: true`).
+## 5. Payloads des outils d'écriture et de PowerShell
+
+`MESURÉ` le 2026-11-01, Claude Code 2.1.314, même méthode que le § 4. La session sondée a été lancée par `claude -p` dans un dossier jetable, avec `--setting-sources project` (seuls les hooks de la sonde tournent), `--permission-mode acceptEdits`, et `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`. Cette variable documentée active l'outil `PowerShell`.
+
+Champ qui porte le chemin, en `PreToolUse` et en `PostToolUse` :
+
+| Outil | Champ | Forme |
+|---|---|---|
+| `Write`, `Edit` | `tool_input.file_path` | absolu, séparateurs `\`, `..` résolu, `/` converti ; casse inchangée |
+| `NotebookEdit` | `tool_input.notebook_path` | idem |
+| `PowerShell` | aucun : `tool_input.command` (texte) | sans objet |
+
+Le modèle a envoyé `sub/new/b.txt`, `./sub/../d.txt` et `a.txt`. Le `Pre` a reçu le chemin absolu normalisé. En revanche, `tool_response.filePath` (`Write`, `Edit`) et `PostToolBatch.tool_calls[].tool_input` gardent la **valeur brute du modèle**. Seul `tool_input` en `Pre`/`Post` fait foi.
+
+Réponses en `PostToolUse` :
+- `Write` : `tool_response.type` vaut `"create"` ou `"update"`, avec `structuredPatch` (`[]` à la création) et `originalFile` (`null` à la création). Une écriture dans `sub/new/b.txt` dont les dossiers n'existaient pas réussit en `create` ; rien n'y signale les dossiers créés ;
+- `Edit` : `structuredPatch` et `originalFile`, sans `type` ;
+- `NotebookEdit` : `original_file` et `updated_file` (le notebook complet), un champ `error` qui vaut `""` en cas de succès, pas de patch. L'outil est différé (`ToolSearch`) et exige un `Read` préalable ;
+- `PowerShell` : `{stdout, stderr, interrupted, isImage}`, sans code de sortie.
+
+Succès et échecs :
+
+| Cas | Pre | PostToolUse | PostToolUseFailure | PostToolBatch |
+|---|---|---|---|---|
+| Succès | oui | oui (objet) | non | oui (chaîne) |
+| Échec à l'exécution (`Write` sur `a.txt/x.txt`, `PowerShell` `exit 3`) | oui | non | oui : `error`, `is_interrupt: false` | oui (chaîne = `error`) |
+| Échec de validation (`Edit` sans correspondance ou sur fichier absent, `Write` sur un dossier, `NotebookEdit` sans `Read`) | **non** | non | non | oui, préfixe `<tool_use_error>` |
+| Permission refusée | oui | non | non | oui (« haven't granted it yet ») |
+
+Pour `PowerShell`, le code de sortie n'apparaît que dans `error` (`"Exit code 3"`, `"Exit code 1\nException: boom"`).
+
+Conséquences pour la tranche B :
+- un échec de validation n'ouvre aucune fenêtre (pas de `Pre`), donc il n'y a rien à fermer ;
+- une permission refusée ouvre une fenêtre que seul `PostToolBatch` ferme, sans droit, comme le refus par un hook (§ 4) ;
+- la création d'un dossier parent par `Write` n'est visible que par comparaison avec l'état noté au `Pre` (premier ancêtre absent), comme le prévoit le § 6.1 du plan ;
+- `MultiEdit` n'existe pas dans Claude Code 2.1.314 : aucun payload n'a pu être mesuré. Le matcher peut le garder sans effet.
+
+Reste à mesurer : l'échec à l'exécution d'`Edit` et de `NotebookEdit`, `is_interrupt: true`, `PowerShell` en arrière-plan ou en timeout, les lots d'appels parallèles d'écriture, et le comportement sans `CLAUDE_CODE_USE_POWERSHELL_TOOL`.
