@@ -1,0 +1,80 @@
+# CLAUDE.md
+
+Ce fichier guide les agents qui travaillent dans ce dépôt.
+
+## Projet
+
+`moira` est un CLI Windows en Rust. Il tient le registre des dossiers que les agents Claude Code créent ou modifient, et n'autorise une suppression récursive (`moira rm`) que sur ces dossiers, tant que le droit est valide (24 h après le dernier constat). Le plan qui fait foi est [`docs/plan.md`](docs/plan.md) ; ses décisions O1 à O13 sont celles de l'opérateur et ne se rouvrent pas sans lui.
+
+État : conception arrêtée, sondes du lot 1 mesurées ([`docs/probes.md`](docs/probes.md)), aucun code produit. Prochaine tranche : A (résolveur, registre, `rm`, `mktemp`, `grant`, `ls`).
+
+## Commandes
+
+Seul le crate des sondes existe pour l'instant ; il n'a pas de tests.
+
+```bash
+cargo build --release --manifest-path probes/Cargo.toml
+probes/target/release/junction.exe          # remove_dir_all face aux jonctions et liens
+probes/target/release/trash_root.exe C D    # corbeille à la racine des volumes cités
+```
+
+## Architecture visée
+
+- Un seul binaire one-shot, lancé à chaque appel d'outil : ni démon, ni réseau. Le coût est dominé par le lancement du processus (environ 5 ms par CreateProcess, plus de 30 ms via Git Bash).
+- Rôles : `moira hook <event>` observe (JSON du hook sur stdin) et ne refuse rien, sauf une révocation impossible à écrire ; `moira rm` décide et supprime ; `mktemp` crée un dossier déjà enregistré ; `ls`, `grant`, `forget`, `trash`, `purge` sont réservés à l'opérateur et refusés depuis un appel d'outil en V1.
+- Deux bases SQLite : les fenêtres Pre/Post en `synchronous=OFF`, les droits et révocations en `NORMAL`.
+- Les détails (modes d'emplacement, renouvellement, déplacements, corbeille) sont dans le plan.
+
+## Invariants
+
+- **Échec fermé** : configuration illisible, chemin non résolu, reparse point, droit absent ou expiré, tout doute donne un refus. Jamais de repli sur une comparaison textuelle de chemins.
+- **Identité physique** : un chemin se ramène à une forme Windows, puis l'identité vient du handle (numéro de série du volume + FileId). Depuis WSL, l'inode de `/mnt/<lettre>` n'est pas le FileId (mesuré : FileId + 2) ; on traduit le chemin et on résout côté Windows.
+- **Jamais de suppression d'une racine de zone, d'un ancêtre d'objet protégé, ni de la racine d'un dépôt principal.**
+- Une corbeille indisponible donne un refus, jamais un effacement définitif.
+
+## Tests et commandes destructrices
+
+Une commande destructrice (`rm -rf`, `rmdir /s`, `Remove-Item -Recurse`, `robocopy /MIR`) est une **donnée** de test, jamais une commande exécutée par un script. Une vraie suppression n'a lieu que dans du code Rust testé, sous un dossier temporaire neuf propre au test ; toute cible de lien y pointe à l'intérieur de ce dossier.
+
+## Agent skills
+<!-- setup-matt-pocock-skills: 1.3.1 -->
+
+### Issue tracker
+
+Backlog privé de l'opérateur, hors GitHub. See `docs/agents/issue-tracker.md` (local au poste, non versionné).
+
+### Triage labels
+
+Les cinq rôles canoniques, chaque libellé égal à son nom. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context : `GLOSSARY.md` et `docs/adr/` à la racine, créés au besoin. See `docs/agents/domain.md`.
+
+<!-- project-bootstrap:traceability visibility=public -->
+## Traçabilité (dépôt public)
+
+Tout ce qui est commité, poussé, commenté ou documenté ici est lisible, indexé
+et archivé par des tiers, y compris après suppression.
+
+- **Anonymisation** : aucun nom de personne, pseudo, adresse mail, nom de
+  machine, IP ou hôte interne, chemin absolu contenant un nom d'utilisateur, nom
+  d'outil ou de service privé, identifiant de mémoire, de carte, de spec ou de
+  session. La règle vaut pour le code, les commentaires, les messages de commit,
+  les docs, les fixtures et les captures. Exemples génériques à la place :
+  `example.com`, `/path/to/project`, `user@example.com`.
+- **Messages de commit** : le changement et sa raison, en termes du projet.
+  Une issue ou une PR publique de ce dépôt peut être citée ; une session, un
+  agent, un outil interne ou un tracker privé, jamais.
+- **Identité git** : les commits portent l'adresse noreply de l'hébergeur
+  configurée dans le dépôt, jamais une adresse personnelle.
+- **Artefacts de développement hors git** : plans, notes de session, specs de
+  travail, brouillons, sorties de sous-agents, payloads JSON, journaux, captures,
+  `.scratch/`. Les exclure par `.git/info/exclude`, qui reste local, plutôt que
+  par `.gitignore`, qui publie la liste de l'outillage. Restent versionnés : le
+  code, les tests, la doc utilisateur et les ADR rédigés sans référence interne.
+- **Consignes propres au poste** : dans `CLAUDE.local.md`, non versionné. Ce
+  fichier-ci est public et suit les règles ci-dessus.
+- **Avant chaque push** : relire `git diff --cached` à la recherche de noms,
+  chemins et hôtes ; `gitleaks` sur la plage poussée.
+<!-- /project-bootstrap:traceability -->
