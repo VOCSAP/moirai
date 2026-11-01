@@ -221,7 +221,7 @@ Après une suppression constatée, seuls les objets réellement supprimés sont 
    - création de `<volume>:\.moira-trash` sans droits d'administrateur ;
    - payloads `PostToolBatch` et `PostToolUseFailure` ;
    - stat d'un chemin `/mnt/c` depuis WSL comparé au chemin Windows.
-2. **moira V1**, en tranches : A (résolveur et identité, registre, configuration, `rm`, `mktemp`, `grant`, `ls`), B (observation Write/Edit), C (observation Bash/PowerShell), D (corbeille et commandes opérateur restantes). Mesures obligatoires : lancement, Pre complet, Post complet et `rm` séparément, selon la taille des candidats, p50/p95, working set, sessions concurrentes.
+2. **moira V1**, en tranches : A (résolveur et identité, registre, configuration, `rm`, `mktemp`, `grant`, `ls`, et la corbeille, avancée dans cette tranche par décision de l'opérateur du 2026-11-01), B (observation Write/Edit), C (observation Bash/PowerShell). Mesures obligatoires : lancement, Pre complet, Post complet et `rm` séparément, selon la taille des candidats, p50/p95, working set, sessions concurrentes.
 3. **Adaptation du garde de suppression** : messages de redirection, refus d'appeler `grant`, `forget` ou la configuration depuis un outil, protection de la base et de la configuration.
 4. **Lot d'activation** : câblage des hooks, retrait concerté des règles deny, rendre optionnelle la règle `rm-recursive` du plancher du shell d'agent. Le `soft_deny` actuel risque de bloquer aussi `moira rm` : à traiter à ce lot. Retour arrière : restaurer d'abord les règles deny.
 

@@ -6,7 +6,7 @@ Ce fichier guide les agents qui travaillent dans ce dépôt.
 
 `moira` est un CLI Windows en Rust. Il tient le registre des dossiers que les agents Claude Code créent ou modifient, et n'autorise une suppression récursive (`moira rm`) que sur ces dossiers, tant que le droit est valide (24 h après le dernier constat). Le plan qui fait foi est [`docs/plan.md`](docs/plan.md) ; ses décisions O1 à O13 sont celles de l'opérateur et ne se rouvrent pas sans lui.
 
-État : conception arrêtée, sondes du lot 1 mesurées ([`docs/probes.md`](docs/probes.md)), aucun code produit. Prochaine tranche : A (résolveur, registre, `rm`, `mktemp`, `grant`, `ls`).
+État : conception arrêtée, sondes du lot 1 mesurées ([`docs/probes.md`](docs/probes.md)), aucun code produit. Tranche en cours : A (résolveur, registre, corbeille, `rm`, `mktemp`, `grant`, `ls`), livrée en cinq lots A1 à A5.
 
 ## Commandes
 
