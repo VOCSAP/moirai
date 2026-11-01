@@ -1,0 +1,981 @@
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::types::Type;
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+
+use crate::error::{escape, Code, MoiraError};
+use crate::identity::Identity;
+
+pub const DB_FILE: &str = "moira.db";
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A recorded write of the clock is skipped unless it moves forward by more than this.
+const CLOCK_WRITE_STEP: i64 = 60;
+/// A clock this far behind the recorded maximum is refused.
+const CLOCK_BACKWARD_LIMIT: i64 = 300;
+
+/// Append-only: entry `i` takes the database from version `i` to `i + 1`.
+/// An existing entry is never edited; a change goes in a new entry.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE rights (
+  id           INTEGER PRIMARY KEY,
+  identity     BLOB    NOT NULL CHECK (length(identity) = 24),
+  path         TEXT    NOT NULL,
+  scope        TEXT    NOT NULL,
+  origin       TEXT    NOT NULL CHECK (origin IN ('mktemp', 'grant')),
+  created_at   INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  UNIQUE (identity, scope)
+);
+CREATE TABLE revocations (
+  id         INTEGER PRIMARY KEY,
+  identity   BLOB    NOT NULL CHECK (length(identity) = 24),
+  path       TEXT    NOT NULL,
+  scope      TEXT    NOT NULL,
+  reason     TEXT    NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (identity, scope)
+);
+CREATE TABLE scopes (
+  scope               TEXT PRIMARY KEY,
+  main_root_identity  BLOB CHECK (main_root_identity IS NULL OR length(main_root_identity) = 24),
+  main_root_path      TEXT,
+  common_dir_identity BLOB CHECK (common_dir_identity IS NULL OR length(common_dir_identity) = 24),
+  common_dir_path     TEXT,
+  last_seen_at        INTEGER NOT NULL
+);
+CREATE TABLE sessions (
+  session_id  TEXT PRIMARY KEY,
+  scope       TEXT    NOT NULL,
+  resolved_at INTEGER NOT NULL
+);
+CREATE TABLE trash (
+  id                 TEXT PRIMARY KEY,
+  trash_dir_identity BLOB    NOT NULL CHECK (length(trash_dir_identity) = 24),
+  object_identity    BLOB    NOT NULL CHECK (length(object_identity) = 24),
+  original_path      TEXT    NOT NULL,
+  parent_identity    BLOB    NOT NULL CHECK (length(parent_identity) = 24),
+  scope              TEXT    NOT NULL,
+  state              TEXT    NOT NULL CHECK (state IN ('intent', 'staged', 'moved', 'purging')),
+  created_at         INTEGER NOT NULL,
+  purge_after        INTEGER NOT NULL,
+  owner_pid          INTEGER,
+  owner_start        INTEGER,
+  entry_count        INTEGER
+);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"#];
+
+fn db(e: rusqlite::Error) -> MoiraError {
+    MoiraError::new(Code::Db, format!("database error: {e}"))
+}
+
+fn ident(row: &Row, idx: usize) -> rusqlite::Result<Identity> {
+    let b: Vec<u8> = row.get(idx)?;
+    Identity::from_slice(&b).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(idx, Type::Blob, "identity is not 24 bytes".into())
+    })
+}
+
+fn opt_ident(row: &Row, idx: usize) -> rusqlite::Result<Option<Identity>> {
+    let b: Option<Vec<u8>> = row.get(idx)?;
+    b.map(|b| {
+        Identity::from_slice(&b).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(idx, Type::Blob, "identity is not 24 bytes".into())
+        })
+    })
+    .transpose()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Mktemp,
+    Grant,
+}
+
+impl Origin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Origin::Mktemp => "mktemp",
+            Origin::Grant => "grant",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Origin> {
+        match s {
+            "mktemp" => Some(Origin::Mktemp),
+            "grant" => Some(Origin::Grant),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Right {
+    pub identity: Identity,
+    pub path: String,
+    pub scope: String,
+    pub origin: Origin,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revocation {
+    pub identity: Identity,
+    pub path: String,
+    pub scope: String,
+    pub reason: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRow {
+    pub scope: String,
+    pub main_root: Option<(Identity, String)>,
+    pub common_dir: Option<(Identity, String)>,
+    pub last_seen_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub session_id: String,
+    pub scope: String,
+    pub resolved_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrashState {
+    Intent,
+    Staged,
+    Moved,
+    Purging,
+}
+
+impl TrashState {
+    fn as_str(self) -> &'static str {
+        match self {
+            TrashState::Intent => "intent",
+            TrashState::Staged => "staged",
+            TrashState::Moved => "moved",
+            TrashState::Purging => "purging",
+        }
+    }
+
+    fn parse(s: &str) -> Option<TrashState> {
+        match s {
+            "intent" => Some(TrashState::Intent),
+            "staged" => Some(TrashState::Staged),
+            "moved" => Some(TrashState::Moved),
+            "purging" => Some(TrashState::Purging),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashRow {
+    pub id: String,
+    pub trash_dir: Identity,
+    pub object: Identity,
+    pub original_path: String,
+    pub parent: Identity,
+    pub scope: String,
+    pub state: TrashState,
+    pub created_at: i64,
+    pub purge_after: i64,
+    pub owner_pid: Option<i64>,
+    pub owner_start: Option<i64>,
+    pub entry_count: Option<i64>,
+}
+
+/// Every write is its own short `BEGIN IMMEDIATE` transaction opened and closed
+/// inside the method: no transaction outlives a call, so none can span a
+/// filesystem operation.
+pub struct Registry {
+    conn: Connection,
+}
+
+impl Registry {
+    /// Opens the database in `db_dir`. A missing file is `MOIRA-E-DB`: it is
+    /// never recreated behind the operator's back.
+    pub fn open(db_dir: &Path) -> Result<Registry, MoiraError> {
+        Registry::open_with(db_dir, BUSY_TIMEOUT, false)
+    }
+
+    /// Opens the database, making the folder and an empty database when they
+    /// are missing. For the first run and for an explicit operator request only.
+    pub fn create(db_dir: &Path) -> Result<Registry, MoiraError> {
+        Registry::open_with(db_dir, BUSY_TIMEOUT, true)
+    }
+
+    fn open_with(db_dir: &Path, busy: Duration, create: bool) -> Result<Registry, MoiraError> {
+        let file = db_dir.join(DB_FILE);
+        if create {
+            std::fs::create_dir_all(db_dir).map_err(|e| {
+                MoiraError::new(
+                    Code::Db,
+                    format!("cannot create the database folder {}: {e}", escape(&db_dir.display().to_string())),
+                )
+            })?;
+        } else if !file.is_file() {
+            return Err(MoiraError::new(
+                Code::Db,
+                format!(
+                    "the database {} disappeared; it is not recreated automatically, ask the operator to recreate it",
+                    escape(&file.display().to_string())
+                ),
+            ));
+        }
+        let mut conn = Connection::open(file).map_err(db)?;
+        setup_connection(&conn, busy)?;
+        migrate(&mut conn)?;
+        Ok(Registry { conn })
+    }
+
+    pub fn user_version(&self) -> Result<i64, MoiraError> {
+        self.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)
+    }
+
+    fn write<T>(&mut self, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, MoiraError> {
+        let tx = begin_write(&mut self.conn).map_err(db)?;
+        let v = f(&tx).map_err(db)?;
+        tx.commit().map_err(db)?;
+        Ok(v)
+    }
+
+    pub fn meta_get(&self, key: &str) -> Result<Option<String>, MoiraError> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(db)
+    }
+
+    pub fn meta_set(&mut self, key: &str, value: &str) -> Result<(), MoiraError> {
+        self.write(|tx| set_meta(tx, key, value))
+    }
+
+    /// 0 when never written; an unreadable value is `MOIRA-E-DB`, never 0, so a
+    /// damaged guard cannot switch the clock check off.
+    pub fn max_now(&self) -> Result<i64, MoiraError> {
+        match self.meta_get("max_now")? {
+            None => Ok(0),
+            Some(v) => v.parse().map_err(|_| unreadable_max_now()),
+        }
+    }
+
+    /// `MOIRA-E-CLOCK` when `now` is more than 300 s behind the recorded maximum.
+    pub fn check_clock(&self, now: i64) -> Result<(), MoiraError> {
+        let max = self.max_now()?;
+        if now < max - CLOCK_BACKWARD_LIMIT {
+            return Err(MoiraError::new(
+                Code::Clock,
+                format!(
+                    "the clock reads {now}, more than {CLOCK_BACKWARD_LIMIT} s behind the recorded {max}; rights are suspended until the operator runs `moira clock reset`"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Records `now` as the new maximum only when it is more than 60 s ahead of
+    /// the old one, so most calls cost no write. Returns whether it wrote.
+    pub fn advance_clock(&mut self, now: i64) -> Result<bool, MoiraError> {
+        if now <= self.max_now()? + CLOCK_WRITE_STEP {
+            return Ok(false);
+        }
+        self.write(|tx| {
+            let max: i64 = match get_meta(tx, "max_now")? {
+                None => 0,
+                Some(v) => v.parse().map_err(|_| {
+                    rusqlite::Error::FromSqlConversionFailure(0, Type::Text, "max_now is not an integer".into())
+                })?,
+            };
+            if now > max + CLOCK_WRITE_STEP {
+                set_meta(tx, "max_now", &now.to_string())?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    /// Operator action: the recorded maximum becomes `now`, forward or backward.
+    pub fn reset_clock(&mut self, now: i64) -> Result<(), MoiraError> {
+        self.meta_set("max_now", &now.to_string())
+    }
+
+    pub fn config_seen(&self) -> Result<Option<String>, MoiraError> {
+        self.meta_get("config_seen")
+    }
+
+    /// Notes that a configuration file loaded successfully. A no-op when the
+    /// same fingerprint is already recorded.
+    pub fn record_config_seen(&mut self, fingerprint: &str, now: i64) -> Result<(), MoiraError> {
+        if self.config_seen()?.as_deref() == Some(fingerprint) {
+            return Ok(());
+        }
+        self.write(|tx| {
+            set_meta(tx, "config_seen", fingerprint)?;
+            set_meta(tx, "config_seen_at", &now.to_string())
+        })
+    }
+
+    pub fn locations_seen(&self) -> Result<Option<String>, MoiraError> {
+        self.meta_get("locations_seen")
+    }
+
+    /// A no-op when the same entries are already recorded.
+    pub fn record_locations(&mut self, entries: &str) -> Result<(), MoiraError> {
+        if self.locations_seen()?.as_deref() == Some(entries) {
+            return Ok(());
+        }
+        self.meta_set("locations_seen", entries)
+    }
+
+    pub fn put_right(&mut self, r: &Right) -> Result<(), MoiraError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (identity, scope) DO UPDATE SET
+                   path = excluded.path, origin = excluded.origin, created_at = excluded.created_at,
+                   last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at",
+                params![
+                    r.identity.to_bytes().as_slice(),
+                    r.path,
+                    r.scope,
+                    r.origin.as_str(),
+                    r.created_at,
+                    r.last_seen_at,
+                    r.expires_at
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn rights_of(&self, identity: &Identity) -> Result<Vec<Right>, MoiraError> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT identity, path, scope, origin, created_at, last_seen_at, expires_at
+                 FROM rights WHERE identity = ?1 ORDER BY id",
+            )
+            .map_err(db)?;
+        let rows = st
+            .query_map([identity.to_bytes().as_slice()], |r| {
+                let origin: String = r.get(3)?;
+                Ok(Right {
+                    identity: ident(r, 0)?,
+                    path: r.get(1)?,
+                    scope: r.get(2)?,
+                    origin: Origin::parse(&origin).ok_or_else(|| {
+                        rusqlite::Error::FromSqlConversionFailure(3, Type::Text, "unknown origin".into())
+                    })?,
+                    created_at: r.get(4)?,
+                    last_seen_at: r.get(5)?,
+                    expires_at: r.get(6)?,
+                })
+            })
+            .map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)
+    }
+
+    pub fn put_revocation(&mut self, v: &Revocation) -> Result<(), MoiraError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO revocations (identity, path, scope, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (identity, scope) DO UPDATE SET
+                   path = excluded.path, reason = excluded.reason, created_at = excluded.created_at",
+                params![v.identity.to_bytes().as_slice(), v.path, v.scope, v.reason, v.created_at],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn revocations(&self) -> Result<Vec<Revocation>, MoiraError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT identity, path, scope, reason, created_at FROM revocations ORDER BY id")
+            .map_err(db)?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(Revocation {
+                    identity: ident(r, 0)?,
+                    path: r.get(1)?,
+                    scope: r.get(2)?,
+                    reason: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })
+            .map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)
+    }
+
+    pub fn put_scope(&mut self, s: &ScopeRow) -> Result<(), MoiraError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO scopes (scope, main_root_identity, main_root_path, common_dir_identity, common_dir_path, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (scope) DO UPDATE SET
+                   main_root_identity = excluded.main_root_identity, main_root_path = excluded.main_root_path,
+                   common_dir_identity = excluded.common_dir_identity, common_dir_path = excluded.common_dir_path,
+                   last_seen_at = excluded.last_seen_at",
+                params![
+                    s.scope,
+                    s.main_root.as_ref().map(|(i, _)| i.to_bytes().to_vec()),
+                    s.main_root.as_ref().map(|(_, p)| p.as_str()),
+                    s.common_dir.as_ref().map(|(i, _)| i.to_bytes().to_vec()),
+                    s.common_dir.as_ref().map(|(_, p)| p.as_str()),
+                    s.last_seen_at
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn scopes(&self) -> Result<Vec<ScopeRow>, MoiraError> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT scope, main_root_identity, main_root_path, common_dir_identity, common_dir_path, last_seen_at
+                 FROM scopes ORDER BY scope",
+            )
+            .map_err(db)?;
+        let rows = st
+            .query_map([], |r| {
+                let main_path: Option<String> = r.get(2)?;
+                let common_path: Option<String> = r.get(4)?;
+                Ok(ScopeRow {
+                    scope: r.get(0)?,
+                    main_root: opt_ident(r, 1)?.map(|i| (i, main_path.unwrap_or_default())),
+                    common_dir: opt_ident(r, 3)?.map(|i| (i, common_path.unwrap_or_default())),
+                    last_seen_at: r.get(5)?,
+                })
+            })
+            .map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)
+    }
+
+    pub fn put_session(&mut self, s: &Session) -> Result<(), MoiraError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO sessions (session_id, scope, resolved_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (session_id) DO UPDATE SET scope = excluded.scope, resolved_at = excluded.resolved_at",
+                params![s.session_id, s.scope, s.resolved_at],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn session(&self, session_id: &str) -> Result<Option<Session>, MoiraError> {
+        self.conn
+            .query_row(
+                "SELECT session_id, scope, resolved_at FROM sessions WHERE session_id = ?1",
+                [session_id],
+                |r| {
+                    Ok(Session {
+                        session_id: r.get(0)?,
+                        scope: r.get(1)?,
+                        resolved_at: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    pub fn insert_trash(&mut self, t: &TrashRow) -> Result<(), MoiraError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO trash (id, trash_dir_identity, object_identity, original_path, parent_identity, scope,
+                                    state, created_at, purge_after, owner_pid, owner_start, entry_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    t.id,
+                    t.trash_dir.to_bytes().as_slice(),
+                    t.object.to_bytes().as_slice(),
+                    t.original_path,
+                    t.parent.to_bytes().as_slice(),
+                    t.scope,
+                    t.state.as_str(),
+                    t.created_at,
+                    t.purge_after,
+                    t.owner_pid,
+                    t.owner_start,
+                    t.entry_count
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn trash_rows(&self) -> Result<Vec<TrashRow>, MoiraError> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT id, trash_dir_identity, object_identity, original_path, parent_identity, scope, state,
+                        created_at, purge_after, owner_pid, owner_start, entry_count
+                 FROM trash ORDER BY created_at, id",
+            )
+            .map_err(db)?;
+        let rows = st
+            .query_map([], |r| {
+                let state: String = r.get(6)?;
+                Ok(TrashRow {
+                    id: r.get(0)?,
+                    trash_dir: ident(r, 1)?,
+                    object: ident(r, 2)?,
+                    original_path: r.get(3)?,
+                    parent: ident(r, 4)?,
+                    scope: r.get(5)?,
+                    state: TrashState::parse(&state).ok_or_else(|| {
+                        rusqlite::Error::FromSqlConversionFailure(6, Type::Text, "unknown state".into())
+                    })?,
+                    created_at: r.get(7)?,
+                    purge_after: r.get(8)?,
+                    owner_pid: r.get(9)?,
+                    owner_start: r.get(10)?,
+                    entry_count: r.get(11)?,
+                })
+            })
+            .map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)
+    }
+
+    /// Moves one trash row between states. Anything other than exactly one
+    /// updated row (another process got there first) is `MOIRA-E-DB`.
+    pub fn set_trash_state(&mut self, id: &str, from: TrashState, to: TrashState) -> Result<(), MoiraError> {
+        let n = self.write(|tx| {
+            tx.execute(
+                "UPDATE trash SET state = ?3 WHERE id = ?1 AND state = ?2",
+                params![id, from.as_str(), to.as_str()],
+            )
+        })?;
+        if n != 1 {
+            return Err(MoiraError::new(
+                Code::Db,
+                format!("trash entry {} was not in state {}; another moira process changed it", escape(id), from.as_str()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Distinct trash directories known to the database.
+    pub fn trash_dirs(&self) -> Result<Vec<Identity>, MoiraError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT DISTINCT trash_dir_identity FROM trash")
+            .map_err(db)?;
+        let rows = st.query_map([], |r| ident(r, 0)).map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)
+    }
+}
+
+fn get_meta(tx: &Transaction, key: &str) -> rusqlite::Result<Option<String>> {
+    tx.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()
+}
+
+fn set_meta(tx: &Transaction, key: &str, value: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map(|_| ())
+}
+
+fn unreadable_max_now() -> MoiraError {
+    MoiraError::new(Code::Db, "the recorded clock maximum is unreadable; the operator must run `moira clock reset`")
+}
+
+/// The one place a write transaction starts. IMMEDIATE takes the write lock up
+/// front: a deferred transaction would read first and could fail midway with
+/// a stale snapshot instead of waiting out the busy timeout.
+fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
+/// Pragmas every connection needs. WAL must actually be granted: SQLite
+/// answers with the mode it kept when it cannot switch.
+fn setup_connection(conn: &Connection, busy: Duration) -> Result<(), MoiraError> {
+    conn.busy_timeout(busy).map_err(db)?;
+    conn.pragma_update(None, "foreign_keys", true).map_err(db)?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+        .map_err(db)?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(MoiraError::new(
+            Code::Db,
+            format!("the database refused WAL mode (journal_mode is {}); is it on a network or unusual file system?", escape(&mode)),
+        ));
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL").map_err(db)
+}
+
+/// The version is re-read inside the write transaction so two processes
+/// opening a fresh database at once apply each migration once.
+fn migrate(conn: &mut Connection) -> Result<(), MoiraError> {
+    let latest = MIGRATIONS.len() as i64;
+    let tx = begin_write(conn).map_err(db)?;
+    let current: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)?;
+    if current > latest {
+        return Err(MoiraError::new(
+            Code::Db,
+            format!("the database is at schema version {current}, newer than the {latest} this moira understands; upgrade moira"),
+        ));
+    }
+    let start = usize::try_from(current).map_err(|_| {
+        MoiraError::new(Code::Db, format!("the database reports an invalid schema version {current}"))
+    })?;
+    for body in &MIGRATIONS[start..] {
+        tx.execute_batch(body).map_err(db)?;
+    }
+    tx.pragma_update(None, "user_version", latest).map_err(db)?;
+    tx.commit().map_err(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir() -> tempfile::TempDir {
+        tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap()
+    }
+
+    fn big() -> Identity {
+        Identity::new(0xC0C4_D9BF_C4D9_B7BC, [0xFF; 16])
+    }
+
+    fn fnv1a(s: &str) -> u64 {
+        s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// Frozen fingerprints of the published migration bodies. Editing a body
+    /// changes its hash; the fix is a new migration, never a new constant here.
+    const FROZEN: &[u64] = &[0x718b_b685_a01e_d8e9];
+
+    #[test]
+    fn published_migration_bodies_are_unchanged() {
+        let got: Vec<u64> = MIGRATIONS.iter().map(|m| fnv1a(m)).collect();
+        assert!(got.len() >= FROZEN.len(), "a published migration was removed");
+        assert_eq!(&got[..FROZEN.len()], FROZEN, "a published migration body changed: actual {got:x?}");
+    }
+
+    #[test]
+    fn fresh_database_is_at_the_latest_version_with_every_table() {
+        let d = dir();
+        let r = Registry::create(d.path()).unwrap();
+        assert_eq!(r.user_version().unwrap(), MIGRATIONS.len() as i64);
+        for t in ["rights", "revocations", "scopes", "sessions", "trash", "meta"] {
+            let n: i64 = r
+                .conn
+                .query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |x| x.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "{t}");
+        }
+    }
+
+    #[test]
+    fn reopening_keeps_the_version_and_the_data() {
+        let d = dir();
+        {
+            let mut r = Registry::create(d.path()).unwrap();
+            r.meta_set("k", "v").unwrap();
+        }
+        let r = Registry::create(d.path()).unwrap();
+        assert_eq!(r.user_version().unwrap(), MIGRATIONS.len() as i64);
+        assert_eq!(r.meta_get("k").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn database_from_the_start_applies_every_migration_up_to_the_last() {
+        let d = dir();
+        {
+            let c = Connection::open(d.path().join(DB_FILE)).unwrap();
+            c.pragma_update(None, "user_version", 0).unwrap();
+        }
+        let r = Registry::create(d.path()).unwrap();
+        assert_eq!(r.user_version().unwrap(), MIGRATIONS.len() as i64);
+        assert!(r.rights_of(&big()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn newer_schema_is_refused_with_the_db_code() {
+        let d = dir();
+        {
+            let c = Connection::open(d.path().join(DB_FILE)).unwrap();
+            c.pragma_update(None, "user_version", MIGRATIONS.len() as i64 + 1).unwrap();
+        }
+        let e = Registry::create(d.path()).err().unwrap();
+        assert_eq!(e.code(), Code::Db, "{e}");
+        assert!(e.message().contains("newer"), "{e}");
+    }
+
+    #[test]
+    fn connection_uses_wal_normal_sync_foreign_keys_and_a_five_second_timeout() {
+        let d = dir();
+        let r = Registry::create(d.path()).unwrap();
+        let mode: String = r.conn.query_row("PRAGMA journal_mode", [], |x| x.get(0)).unwrap();
+        let sync: i64 = r.conn.query_row("PRAGMA synchronous", [], |x| x.get(0)).unwrap();
+        let fk: i64 = r.conn.query_row("PRAGMA foreign_keys", [], |x| x.get(0)).unwrap();
+        let busy: i64 = r.conn.query_row("PRAGMA busy_timeout", [], |x| x.get(0)).unwrap();
+        assert_eq!((mode.as_str(), sync, fk, busy), ("wal", 1, 1, 5000));
+    }
+
+    #[test]
+    fn identities_above_i64_max_come_back_unchanged_from_every_table() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let id = big();
+        let right = Right {
+            identity: id,
+            path: r"C:\x".into(),
+            scope: "session:s".into(),
+            origin: Origin::Mktemp,
+            created_at: 1,
+            last_seen_at: 2,
+            expires_at: 3,
+        };
+        r.put_right(&right).unwrap();
+        assert_eq!(r.rights_of(&id).unwrap(), vec![right]);
+
+        let rev = Revocation { identity: id, path: r"C:\x".into(), scope: "session:s".into(), reason: "moved".into(), created_at: 4 };
+        r.put_revocation(&rev).unwrap();
+        assert_eq!(r.revocations().unwrap(), vec![rev]);
+
+        let scope = ScopeRow {
+            scope: "repo:x".into(),
+            main_root: Some((id, r"C:\repo".into())),
+            common_dir: Some((Identity::new(u64::MAX, [1; 16]), r"C:\repo\.git".into())),
+            last_seen_at: 5,
+        };
+        r.put_scope(&scope).unwrap();
+        assert_eq!(r.scopes().unwrap(), vec![scope]);
+
+        let trash = TrashRow {
+            id: "ABCDEFGHIJKLMNOP".into(),
+            trash_dir: id,
+            object: Identity::new(i64::MAX as u64 + 1, [9; 16]),
+            original_path: r"C:\x".into(),
+            parent: id,
+            scope: "session:s".into(),
+            state: TrashState::Intent,
+            created_at: 6,
+            purge_after: 7,
+            owner_pid: Some(42),
+            owner_start: Some(99),
+            entry_count: None,
+        };
+        r.insert_trash(&trash).unwrap();
+        assert_eq!(r.trash_rows().unwrap(), vec![trash]);
+        assert_eq!(r.trash_dirs().unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn put_right_replaces_the_row_for_the_same_identity_and_scope() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let mut right = Right {
+            identity: big(),
+            path: "a".into(),
+            scope: "s".into(),
+            origin: Origin::Mktemp,
+            created_at: 1,
+            last_seen_at: 1,
+            expires_at: 10,
+        };
+        r.put_right(&right).unwrap();
+        right.origin = Origin::Grant;
+        right.expires_at = 99;
+        r.put_right(&right).unwrap();
+        assert_eq!(r.rights_of(&big()).unwrap(), vec![right]);
+    }
+
+    #[test]
+    fn session_round_trips_and_a_missing_one_is_none() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let s = Session { session_id: "abc".into(), scope: "repo:1".into(), resolved_at: 5 };
+        r.put_session(&s).unwrap();
+        assert_eq!(r.session("abc").unwrap(), Some(s));
+        assert_eq!(r.session("nope").unwrap(), None);
+    }
+
+    #[test]
+    fn identity_column_rejects_a_blob_that_is_not_24_bytes() {
+        let d = dir();
+        let r = Registry::create(d.path()).unwrap();
+        let bad = r.conn.execute(
+            "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at) VALUES (x'00', 'p', 's', 'grant', 1, 1, 1)",
+            [],
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn trash_state_change_needs_exactly_one_matching_row() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let t = TrashRow {
+            id: "T1".into(),
+            trash_dir: big(),
+            object: big(),
+            original_path: "p".into(),
+            parent: big(),
+            scope: "s".into(),
+            state: TrashState::Intent,
+            created_at: 1,
+            purge_after: 2,
+            owner_pid: None,
+            owner_start: None,
+            entry_count: None,
+        };
+        r.insert_trash(&t).unwrap();
+        r.set_trash_state("T1", TrashState::Intent, TrashState::Moved).unwrap();
+        assert_eq!(r.trash_rows().unwrap()[0].state, TrashState::Moved);
+        let e = r.set_trash_state("T1", TrashState::Intent, TrashState::Purging).unwrap_err();
+        assert_eq!(e.code(), Code::Db);
+        let e = r.set_trash_state("missing", TrashState::Intent, TrashState::Moved).unwrap_err();
+        assert_eq!(e.code(), Code::Db);
+    }
+
+    #[test]
+    fn clock_is_written_only_past_sixty_seconds_and_never_from_check() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        assert!(r.advance_clock(1000).unwrap());
+        assert_eq!(r.max_now().unwrap(), 1000);
+        assert!(!r.advance_clock(1060).unwrap());
+        assert_eq!(r.max_now().unwrap(), 1000);
+        assert!(r.advance_clock(1061).unwrap());
+        assert_eq!(r.max_now().unwrap(), 1061);
+        assert!(!r.advance_clock(500).unwrap());
+        r.check_clock(1).unwrap_err();
+        assert_eq!(r.max_now().unwrap(), 1061);
+    }
+
+    #[test]
+    fn clock_behind_the_maximum_by_more_than_300_seconds_is_refused() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.advance_clock(10_000).unwrap();
+        r.check_clock(9_700).unwrap();
+        r.check_clock(10_500).unwrap();
+        let e = r.check_clock(9_699).unwrap_err();
+        assert_eq!(e.code(), Code::Clock, "{e}");
+    }
+
+    #[test]
+    fn clock_reset_brings_the_maximum_back_to_now() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.advance_clock(10_000).unwrap();
+        r.check_clock(100).unwrap_err();
+        r.reset_clock(100).unwrap();
+        assert_eq!(r.max_now().unwrap(), 100);
+        r.check_clock(100).unwrap();
+    }
+
+    #[test]
+    fn config_seen_is_recorded_once_per_fingerprint() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        assert_eq!(r.config_seen().unwrap(), None);
+        r.record_config_seen("aa", 10).unwrap();
+        r.record_config_seen("aa", 99).unwrap();
+        assert_eq!(r.meta_get("config_seen_at").unwrap().as_deref(), Some("10"));
+        r.record_config_seen("bb", 20).unwrap();
+        assert_eq!(r.config_seen().unwrap().as_deref(), Some("bb"));
+    }
+
+    #[test]
+    fn database_locked_beyond_the_timeout_is_refused_and_nothing_is_written() {
+        let d = dir();
+        let holder = Registry::create(d.path()).unwrap();
+        let mut waiter = Registry::open_with(d.path(), Duration::from_millis(150), false).unwrap();
+
+        holder.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let e = waiter.meta_set("k", "v").unwrap_err();
+        assert_eq!(e.code(), Code::Db, "{e}");
+        holder.conn.execute_batch("ROLLBACK").unwrap();
+
+        assert_eq!(holder.meta_get("k").unwrap(), None);
+        waiter.meta_set("k", "v").unwrap();
+        assert_eq!(holder.meta_get("k").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn open_refuses_a_missing_database_and_create_makes_one() {
+        let d = dir();
+        let e = Registry::open(d.path()).err().unwrap();
+        assert_eq!(e.code(), Code::Db, "{e}");
+        assert!(e.message().contains("disappeared"), "{e}");
+        assert!(!d.path().join(DB_FILE).exists());
+
+        drop(Registry::create(&d.path().join("sub")).unwrap());
+        Registry::open(&d.path().join("sub")).unwrap();
+    }
+
+    #[test]
+    fn unreadable_clock_maximum_is_a_db_error_never_zero() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.meta_set("max_now", "not a number").unwrap();
+        assert_eq!(r.max_now().unwrap_err().code(), Code::Db);
+        assert_eq!(r.check_clock(5).unwrap_err().code(), Code::Db);
+        assert_eq!(r.advance_clock(i64::MAX / 2).unwrap_err().code(), Code::Db);
+    }
+
+    #[test]
+    fn negative_schema_version_is_a_db_error_not_a_panic() {
+        let d = dir();
+        {
+            let c = Connection::open(d.path().join(DB_FILE)).unwrap();
+            c.pragma_update(None, "user_version", -1).unwrap();
+        }
+        let e = Registry::create(d.path()).err().unwrap();
+        assert_eq!(e.code(), Code::Db, "{e}");
+    }
+
+    #[test]
+    fn connection_setup_fails_when_wal_is_not_granted() {
+        let mem = Connection::open_in_memory().unwrap();
+        let e = setup_connection(&mem, Duration::from_millis(10)).unwrap_err();
+        assert_eq!(e.code(), Code::Db, "{e}");
+        assert!(e.message().contains("WAL"), "{e}");
+    }
+
+    #[test]
+    fn write_transactions_start_immediate() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let state = r
+            .write(|tx| tx.transaction_state(None::<&str>))
+            .unwrap();
+        assert_eq!(state, rusqlite::TransactionState::Write);
+        let mut c = Connection::open(d.path().join(DB_FILE)).unwrap();
+        assert_eq!(
+            begin_write(&mut c).unwrap().transaction_state(None::<&str>).unwrap(),
+            rusqlite::TransactionState::Write
+        );
+    }
+
+    #[test]
+    fn no_api_call_leaves_a_transaction_open() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.meta_set("a", "1").unwrap();
+        r.advance_clock(1000).unwrap();
+        r.record_config_seen("f", 1).unwrap();
+        assert!(r.conn.is_autocommit());
+        let _ = r.set_trash_state("x", TrashState::Intent, TrashState::Moved);
+        assert!(r.conn.is_autocommit());
+    }
+}

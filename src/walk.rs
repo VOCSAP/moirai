@@ -85,11 +85,7 @@ pub fn walk(root: &Resolved, limits: &Limits) -> Result<Vec<Entry>, MoiraError> 
             let path = dir.join_trusted(&raw.name);
             let is_reparse = raw.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
             let is_dir = raw.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-            // NTFS FileIds are 64 bit, stored little-endian in the low half of FILE_ID_128.
-            let mut fid = [0u8; 16];
-            fid[..8].copy_from_slice(&raw.file_id.to_le_bytes());
-            check_file_id(&fid, path.as_str())?;
-            let identity = Identity::new(volume, fid);
+            let identity = entry_identity(volume, raw.file_id, &path)?;
             out.push(Entry {
                 path: path.clone(),
                 identity,
@@ -106,6 +102,15 @@ pub fn walk(root: &Resolved, limits: &Limits) -> Result<Vec<Entry>, MoiraError> 
         })?;
     }
     Ok(out)
+}
+
+/// NTFS FileIds are 64 bit, stored little-endian in the low half of FILE_ID_128.
+/// The only place a listing record becomes an `Identity`; a null id is refused.
+fn entry_identity(volume: u64, file_id: i64, path: &WinPath) -> Result<Identity, MoiraError> {
+    let mut fid = [0u8; 16];
+    fid[..8].copy_from_slice(&file_id.to_le_bytes());
+    check_file_id(&fid, path.as_str())?;
+    Ok(Identity::new(volume, fid))
 }
 
 fn too_large(root: &WinPath, what: String) -> MoiraError {
@@ -183,6 +188,9 @@ fn parse_buffer(buf: &[u8]) -> Result<Vec<Raw>, &'static str> {
             Some(end) if end <= buf.len() => end,
             _ => return Err("file name past the end of the buffer"),
         };
+        if name_len == 0 {
+            return Err("file name is empty");
+        }
         if !name_len.is_multiple_of(2) {
             return Err("file name has an odd byte length");
         }
@@ -251,12 +259,39 @@ mod tests {
         assert!(parse_buffer(&buf).is_err());
     }
 
-    #[test]
-    fn name_length_past_the_buffer_is_an_error() {
-        let mut buf = record("ab", 0, 7);
+    fn set_name_len(buf: &mut [u8], len: u32) {
         let o = offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength);
-        buf[o..o + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(parse_buffer(&buf).is_err());
+        buf[o..o + 4].copy_from_slice(&len.to_le_bytes());
+    }
+
+    #[test]
+    fn even_name_length_past_the_buffer_is_refused_as_out_of_bounds() {
+        let mut buf = record("ab", 0, 7);
+        set_name_len(&mut buf, 4096);
+        assert_eq!(parse_buffer(&buf).unwrap_err(), "file name past the end of the buffer");
+    }
+
+    #[test]
+    fn odd_name_length_inside_the_buffer_is_refused_as_odd() {
+        let mut buf = record("abcd", 0, 7);
+        set_name_len(&mut buf, 3);
+        assert_eq!(parse_buffer(&buf).unwrap_err(), "file name has an odd byte length");
+    }
+
+    #[test]
+    fn empty_name_is_refused() {
+        let mut buf = record("ab", 0, 7);
+        set_name_len(&mut buf, 0);
+        assert_eq!(parse_buffer(&buf).unwrap_err(), "file name is empty");
+    }
+
+    #[test]
+    fn null_file_id_in_a_record_is_refused_with_the_fs_code() {
+        let p = WinPath::from_trusted(r"C:\d\f".to_string());
+        assert_eq!(entry_identity(1, 0, &p).unwrap_err().code(), Code::Fs);
+        let id = entry_identity(0xC0C4_D9BF_C4D9_B7BC, 5, &p).unwrap();
+        assert_eq!(id.volume_serial(), 0xC0C4_D9BF_C4D9_B7BC);
+        assert_eq!(id.file_id()[0], 5);
     }
 
     #[test]

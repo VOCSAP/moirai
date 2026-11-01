@@ -93,6 +93,10 @@ impl WinPath {
         }
     }
 
+    pub(crate) fn from_root(letter: char) -> WinPath {
+        WinPath::from_trusted(format!("{}:\\", letter.to_ascii_uppercase()))
+    }
+
     pub(crate) fn join_trusted(&self, name: &str) -> WinPath {
         if self.is_root() {
             WinPath::from_trusted(format!("{}{}", self.path, name))

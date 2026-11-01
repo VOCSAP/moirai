@@ -1,6 +1,14 @@
 pub mod ancestry;
+pub mod config;
 pub mod error;
+pub mod folders;
+pub mod hooks;
 pub mod identity;
 pub mod input_chain;
 pub mod path;
+pub mod paths;
+pub mod protect;
+pub mod registry;
+pub mod startup;
+pub mod state;
 pub mod walk;

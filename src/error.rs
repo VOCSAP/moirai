@@ -8,6 +8,9 @@ pub enum Code {
     TooLarge,
     Io,
     Changed,
+    Db,
+    Config,
+    Clock,
 }
 
 impl Code {
@@ -19,6 +22,9 @@ impl Code {
             Code::TooLarge => "MOIRA-E-TOO-LARGE",
             Code::Io => "MOIRA-E-IO",
             Code::Changed => "MOIRA-E-CHANGED",
+            Code::Db => "MOIRA-E-DB",
+            Code::Config => "MOIRA-E-CONFIG",
+            Code::Clock => "MOIRA-E-CLOCK",
         }
     }
 }
@@ -56,9 +62,11 @@ impl fmt::Display for MoiraError {
 
 impl std::error::Error for MoiraError {}
 
-/// Control characters, Unicode format characters (category Cf: soft hyphen,
-/// zero-width and direction controls, tags) and U+FFFD. None of them may appear
-/// in an accepted path or unescaped in a message.
+/// Control characters, an explicit list of invisible format characters (soft
+/// hyphen, zero-width joiners and spaces, direction controls, tags) and U+FFFD.
+/// The list is deliberately broad, U+200C and U+200D included: a refused
+/// legitimate name is cheaper than an invisible one. None of them may appear in
+/// an accepted path or unescaped in a message.
 pub fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(

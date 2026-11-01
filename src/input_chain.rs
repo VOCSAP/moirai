@@ -25,25 +25,48 @@ pub fn check(p: &WinPath) -> Result<(), MoiraError> {
             ));
         }
         let final_str = final_path_of(&h, &prefix)?;
-        let same = parse_final(&final_str).is_some_and(|f| same_components(prefix.as_str(), f.as_str()));
-        if !same {
-            return Err(MoiraError::new(
-                Code::Reparse,
-                format!(
-                    "{} passes through a redirection at {} (it resolves to {}): a link, a subst drive or a short 8.3 name; use the real path",
-                    escape(p.as_str()),
-                    escape(prefix.as_str()),
-                    escape(&final_str)
-                ),
-            ));
-        }
+        compare_prefix(p, &prefix, &final_str)?;
     }
     Ok(())
 }
 
+/// A prefix must resolve to itself. A final path that is not a drive letter
+/// (mapped network drive, volume GUID) is `MOIRA-E-FS`; any other difference
+/// is `MOIRA-E-REPARSE`.
+fn compare_prefix(whole: &WinPath, prefix: &WinPath, final_str: &str) -> Result<(), MoiraError> {
+    let Some(resolved) = parse_final(final_str) else {
+        return Err(MoiraError::new(
+            Code::Fs,
+            format!(
+                "{} resolves at {} to {}, which is not a local drive-letter path (mapped network drive, UNC or volume GUID)",
+                escape(whole.as_str()),
+                escape(prefix.as_str()),
+                escape(final_str)
+            ),
+        ));
+    };
+    if same_components(prefix.as_str(), resolved.as_str()) {
+        return Ok(());
+    }
+    let why = if prefix.as_str().to_lowercase() == resolved.as_str().to_lowercase() {
+        "letter case differs outside ASCII; type the path with its exact case"
+    } else {
+        "it passes through a redirection (a link, a subst drive or a short 8.3 name); use the real path"
+    };
+    Err(MoiraError::new(
+        Code::Reparse,
+        format!(
+            "{} cannot be accepted at {} (it resolves to {}): {why}",
+            escape(whole.as_str()),
+            escape(prefix.as_str()),
+            escape(resolved.as_str())
+        ),
+    ))
+}
+
 /// Component-wise equality ignoring ASCII case only: folding other letters
 /// would depend on the volume's case table.
-fn same_components(a: &str, b: &str) -> bool {
+pub(crate) fn same_components(a: &str, b: &str) -> bool {
     let mut x = a.split('\\');
     let mut y = b.split('\\');
     loop {
@@ -69,6 +92,37 @@ mod tests {
         assert!(!same_components(r"Q:\a", r"C:\x\a"));
         assert!(!same_components(r"C:\a", r"C:\a\b"));
         assert!(!same_components("C:\\\u{e9}", "C:\\\u{c9}"));
+    }
+
+    fn wp(s: &str) -> WinPath {
+        WinPath::from_trusted(s.to_string())
+    }
+
+    #[test]
+    fn non_ascii_case_difference_has_its_own_message_under_the_reparse_code() {
+        let e = compare_prefix(&wp("C:\\\u{e9}a"), &wp("C:\\\u{e9}a"), "\\\\?\\C:\\\u{c9}a").unwrap_err();
+        assert_eq!(e.code(), Code::Reparse);
+        assert!(e.message().contains("letter case differs outside ASCII"), "{e}");
+    }
+
+    #[test]
+    fn ordinary_redirection_keeps_the_redirection_message() {
+        let e = compare_prefix(&wp(r"Q:\a"), &wp(r"Q:\a"), r"\\?\C:\x\a").unwrap_err();
+        assert_eq!(e.code(), Code::Reparse);
+        assert!(e.message().contains("redirection"), "{e}");
+    }
+
+    #[test]
+    fn final_path_that_is_not_a_drive_letter_is_refused_as_fs() {
+        for f in [r"\\?\UNC\server\share\a", r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\a"] {
+            let e = compare_prefix(&wp(r"Z:\a"), &wp(r"Z:\a"), f).unwrap_err();
+            assert_eq!(e.code(), Code::Fs, "{f}");
+        }
+    }
+
+    #[test]
+    fn matching_final_path_is_accepted_whatever_the_ascii_case() {
+        compare_prefix(&wp(r"C:\a\B"), &wp(r"C:\a\B"), r"\\?\C:\A\b").unwrap();
     }
 
     #[test]

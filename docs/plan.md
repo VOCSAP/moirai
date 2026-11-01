@@ -225,6 +225,11 @@ Après une suppression constatée, seuls les objets réellement supprimés sont 
 3. **Adaptation du garde de suppression** : messages de redirection, refus d'appeler `grant`, `forget` ou la configuration depuis un outil, protection de la base et de la configuration.
 4. **Lot d'activation** : câblage des hooks, retrait concerté des règles deny, rendre optionnelle la règle `rm-recursive` du plancher du shell d'agent. Le `soft_deny` actuel risque de bloquer aussi `moira rm` : à traiter à ce lot. Retour arrière : restaurer d'abord les règles deny.
 
+## Limites connues
+
+- **Retour à la table par défaut.** Un agent qui écrit sous le même compte peut ramener moira à la table intégrée : il faut supprimer `config.toml` et `state`, puis effacer la ligne `config_seen` de la base SQLite. Ces trois gestes laissent moira sans trace d'une configuration acceptée. La protection de la base et de la configuration contre l'écriture par un agent relève du garde de suppression (lot 3), pas de moira.
+- **Dossier de configuration supprimé en entier.** Quand la base ne porte aucun marqueur « vu » (aucune configuration n'a jamais été acceptée), supprimer tout le dossier équivaut à un premier démarrage : la table intégrée s'applique de nouveau et une base neuve est créée. Si une configuration avait été acceptée, le marqueur de la base la réclame et le démarrage est refusé (`MOIRA-E-CONFIG`) ; seul l'effacement conjoint de la base ramène au premier démarrage.
+
 ## 12. Questions encore ouvertes
 
 1. **Authentification de l'opérateur** pour `grant`, `forget`, la configuration et la base. Un agent tourne sous le même compte Windows ; un refus textuel dans le hook ne prouve pas l'identité. Défaut retenu : refus depuis tout appel d'outil en V1 ; une confirmation par fenêtre Windows sera étudiée en V2.

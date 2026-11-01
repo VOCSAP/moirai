@@ -4,9 +4,10 @@ use std::mem::{size_of, zeroed};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileAttributeTagInfo, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumePathNameW,
-    FILE_ATTRIBUTE_DIRECTORY,
+    CreateFileW, ExtendedFileIdType, FileAttributeTagInfo, FileIdInfo, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    GetVolumePathNameW, OpenFileById, FILE_ATTRIBUTE_DIRECTORY, FILE_ID_128, FILE_ID_DESCRIPTOR,
+    FILE_ID_DESCRIPTOR_0,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
@@ -36,6 +37,11 @@ impl Identity {
 
     pub fn from_bytes(bytes: [u8; 24]) -> Self {
         Identity(bytes)
+    }
+
+    /// `None` unless `bytes` is exactly 24 bytes (a database BLOB).
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        <[u8; 24]>::try_from(bytes).ok().map(Identity)
     }
 
     pub fn volume_serial(&self) -> u64 {
@@ -128,7 +134,15 @@ pub(crate) fn os_error(what: &str, p: &WinPath) -> MoiraError {
 
 /// Opens without following a final reparse point, sharing read, write and delete.
 pub(crate) fn open_handle(p: &WinPath, access: u32) -> Result<Handle, MoiraError> {
+    open_handle_with(p, access, false)
+}
+
+fn open_handle_with(p: &WinPath, access: u32, follow: bool) -> Result<Handle, MoiraError> {
     let wide = to_wide(&p.to_extended());
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
     let h = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -136,7 +150,7 @@ pub(crate) fn open_handle(p: &WinPath, access: u32) -> Result<Handle, MoiraError
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             std::ptr::null_mut(),
         )
     };
@@ -146,11 +160,16 @@ pub(crate) fn open_handle(p: &WinPath, access: u32) -> Result<Handle, MoiraError
     Ok(Handle(h))
 }
 
-/// Identity of the object behind an open handle (serial and FileId), refusing a null FileId.
+/// The only place a `FILE_ID_INFO` becomes an `Identity`; a null FileId is refused.
+fn identity_from_info(info: &FILE_ID_INFO, shown: &str) -> Result<Identity, MoiraError> {
+    check_file_id(&info.FileId.Identifier, shown)?;
+    Ok(Identity::new(info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+/// Identity of the object behind an open handle (serial and FileId).
 pub(crate) fn handle_identity(h: &Handle, p: &WinPath) -> Result<Identity, MoiraError> {
-    let id: FILE_ID_INFO = query(h, FileIdInfo, p)?;
-    check_file_id(&id.FileId.Identifier, p.as_str())?;
-    Ok(Identity::new(id.VolumeSerialNumber, id.FileId.Identifier))
+    let info: FILE_ID_INFO = query(h, FileIdInfo, p)?;
+    identity_from_info(&info, p.as_str())
 }
 
 fn query<T>(h: &Handle, class: i32, p: &WinPath) -> Result<T, MoiraError> {
@@ -236,9 +255,70 @@ fn fs_name_of(h: &Handle, p: &WinPath) -> Result<String, MoiraError> {
 /// Opens `p` without following a final reparse point and returns its physical
 /// identity. Refuses `MOIRA-E-FS` anything outside NTFS on a fixed drive.
 pub fn open(p: &WinPath) -> Result<Resolved, MoiraError> {
-    let h = open_handle(p, FILE_READ_ATTRIBUTES)?;
+    open_inner(p, false)
+}
 
-    let final_str = final_path_of(&h, p)?;
+/// Like [`open`] but follows a final reparse point: the identity and final path
+/// are those of the object the link designates.
+pub fn open_following(p: &WinPath) -> Result<Resolved, MoiraError> {
+    open_inner(p, true)
+}
+
+fn open_inner(p: &WinPath, follow: bool) -> Result<Resolved, MoiraError> {
+    let h = open_handle_with(p, FILE_READ_ATTRIBUTES, follow)?;
+    resolve_open(&h, p)
+}
+
+/// Opens the object with this identity on the volume holding `volume_root`,
+/// whatever its path is today. `None` when it is gone or the id is not valid
+/// on that volume; any other failure is an error.
+pub fn open_by_id(volume_root: &WinPath, id: &Identity) -> Result<Option<Resolved>, MoiraError> {
+    let hint = open_handle(volume_root, FILE_READ_ATTRIBUTES)?;
+    let desc = FILE_ID_DESCRIPTOR {
+        dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: ExtendedFileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            ExtendedFileId: FILE_ID_128 {
+                Identifier: id.file_id(),
+            },
+        },
+    };
+    let h = unsafe {
+        OpenFileById(
+            hint.0,
+            &desc,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        let e = io::Error::last_os_error();
+        if open_by_id_means_absent(e.raw_os_error()) {
+            return Ok(None);
+        }
+        return Err(MoiraError::new(
+            Code::Io,
+            format!("cannot open an object by id on {}: {e}", escape(volume_root.as_str())),
+        ));
+    }
+    let h = Handle(h);
+    let resolved = resolve_open(&h, volume_root)?;
+    Ok((resolved.identity == *id).then_some(resolved))
+}
+
+/// Not found (2), path not found (3) and invalid parameter (87, an id that
+/// names nothing on the volume) mean the object is gone. Every other failure,
+/// access denied included, is not proof of absence.
+pub(crate) fn open_by_id_means_absent(os_error: Option<i32>) -> bool {
+    matches!(os_error, Some(2) | Some(3) | Some(87))
+}
+
+/// Everything known about an open object. `p` only appears in messages and in
+/// the trailing-separator rule.
+fn resolve_open(h: &Handle, p: &WinPath) -> Result<Resolved, MoiraError> {
+    let final_str = final_path_of(h, p)?;
     let final_path = parse_final(&final_str).ok_or_else(|| {
         MoiraError::new(
             Code::Fs,
@@ -250,13 +330,10 @@ pub fn open(p: &WinPath) -> Result<Resolved, MoiraError> {
         )
     })?;
 
-    let mount = mount_point_of(&final_path, p)?;
-    let drive_type = unsafe { GetDriveTypeW(mount.as_ptr()) };
-    let fs_name = fs_name_of(&h, p)?;
-    let fs = volume_decision(p, &fs_name, drive_type)?;
+    let fs = read_volume(h, &final_path, p)?;
 
-    let identity = handle_identity(&h, p)?;
-    let (attrs, tag) = attribute_tag(&h, p)?;
+    let identity = handle_identity(h, p)?;
+    let (attrs, tag) = attribute_tag(h, p)?;
     let reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     let kind = if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
         Kind::Directory
@@ -277,6 +354,15 @@ pub fn open(p: &WinPath) -> Result<Resolved, MoiraError> {
         reparse_tag: reparse.then_some(tag),
         fs,
     })
+}
+
+/// Reads the real volume of an open object (file system name from the handle,
+/// drive type from the mount point holding it) and applies [`volume_decision`].
+fn read_volume(h: &Handle, final_path: &WinPath, p: &WinPath) -> Result<FsKind, MoiraError> {
+    let mount = mount_point_of(final_path, p)?;
+    let drive_type = unsafe { GetDriveTypeW(mount.as_ptr()) };
+    let fs_name = fs_name_of(h, p)?;
+    volume_decision(p, &fs_name, drive_type)
 }
 
 /// NUL-terminated mount point of the volume holding `final_path`, which is the
@@ -330,6 +416,52 @@ mod tests {
             assert_eq!(e.code(), Code::Fs, "{name} {drive}");
         }
         assert_eq!(volume_decision(&p, "NTFS", 3).unwrap(), FsKind::Ntfs);
+    }
+
+    fn info(serial: u64, fid: [u8; 16]) -> FILE_ID_INFO {
+        FILE_ID_INFO {
+            VolumeSerialNumber: serial,
+            FileId: windows_sys::Win32::Storage::FileSystem::FILE_ID_128 { Identifier: fid },
+        }
+    }
+
+    #[test]
+    fn identity_conversion_refuses_a_null_file_id_and_keeps_a_large_serial() {
+        let e = identity_from_info(&info(7, [0; 16]), "E:\\x").unwrap_err();
+        assert_eq!(e.code(), Code::Fs);
+        let mut fid = [0u8; 16];
+        fid[3] = 1;
+        let id = identity_from_info(&info(0xC0C4_D9BF_C4D9_B7BC, fid), "E:\\x").unwrap();
+        assert_eq!(id.volume_serial(), 0xC0C4_D9BF_C4D9_B7BC);
+        assert_eq!(id.file_id(), fid);
+    }
+
+    #[test]
+    fn real_volume_is_read_as_ntfs_on_a_fixed_drive() {
+        let dir = tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap();
+        let p = crate::path::normalize(dir.path().to_str().unwrap(), std::path::Path::new(r"C:\")).unwrap();
+        let h = open_handle(&p, FILE_READ_ATTRIBUTES).unwrap();
+        let fp = parse_final(&final_path_of(&h, &p).unwrap()).unwrap();
+        assert_eq!(read_volume(&h, &fp, &p).unwrap(), FsKind::Ntfs);
+    }
+
+    #[test]
+    fn only_not_found_and_invalid_id_count_as_absence() {
+        for gone in [2, 3, 87] {
+            assert!(open_by_id_means_absent(Some(gone)), "{gone}");
+        }
+        for other in [1, 5, 32, 1117, 1314] {
+            assert!(!open_by_id_means_absent(Some(other)), "{other}");
+        }
+        assert!(!open_by_id_means_absent(None));
+    }
+
+    #[test]
+    fn from_slice_accepts_exactly_24_bytes() {
+        let id = Identity::new(1, [2; 16]);
+        assert_eq!(Identity::from_slice(&id.to_bytes()), Some(id));
+        assert_eq!(Identity::from_slice(&[0u8; 23]), None);
+        assert_eq!(Identity::from_slice(&[0u8; 25]), None);
     }
 
     #[test]
