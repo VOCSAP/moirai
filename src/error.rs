@@ -1,0 +1,124 @@
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    Path,
+    Fs,
+    Reparse,
+    TooLarge,
+    Io,
+    Changed,
+}
+
+impl Code {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Code::Path => "MOIRA-E-PATH",
+            Code::Fs => "MOIRA-E-FS",
+            Code::Reparse => "MOIRA-E-REPARSE",
+            Code::TooLarge => "MOIRA-E-TOO-LARGE",
+            Code::Io => "MOIRA-E-IO",
+            Code::Changed => "MOIRA-E-CHANGED",
+        }
+    }
+}
+
+/// The message never contains a raw control character: callers pass any
+/// externally supplied text through [`escape`] first.
+#[derive(Debug)]
+pub struct MoiraError {
+    code: Code,
+    message: String,
+}
+
+impl MoiraError {
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
+        MoiraError {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn code(&self) -> Code {
+        self.code
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for MoiraError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.message)
+    }
+}
+
+impl std::error::Error for MoiraError {}
+
+/// Control characters, Unicode format characters (category Cf: soft hyphen,
+/// zero-width and direction controls, tags) and U+FFFD. None of them may appear
+/// in an accepted path or unescaped in a message.
+pub fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c as u32,
+            0xad | 0x61c
+                | 0x200b..=0x200f
+                | 0x2028..=0x202e
+                | 0x2060..=0x2064
+                | 0x2066..=0x2069
+                | 0xfeff
+                | 0xfffd
+                | 0xe0000..=0xe007f
+        )
+}
+
+/// Control characters and invisible or direction-changing format characters
+/// become `\xNN` (or `\u{...}` above 0xFF); everything else is kept.
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_invisible(c) {
+            let v = c as u32;
+            if v <= 0xff {
+                out.push_str(&format!("\\x{v:02x}"));
+            } else {
+                out.push_str(&format!("\\u{{{v:x}}}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_shows_form_feed_and_keeps_backslashes() {
+        assert_eq!(escape("C:\\a\u{c}b"), "C:\\a\\x0cb");
+    }
+
+    #[test]
+    fn escape_handles_code_points_above_latin1() {
+        assert_eq!(escape("\u{2028}"), "\\u{2028}");
+    }
+
+    #[test]
+    fn escape_covers_format_characters_and_the_replacement_character() {
+        for c in ['\u{ad}', '\u{61c}', '\u{200b}', '\u{202e}', '\u{2060}', '\u{2066}', '\u{feff}', '\u{fffd}', '\u{e0041}'] {
+            let shown = escape(&c.to_string());
+            assert!(shown.starts_with('\\'), "U+{:04X} -> {shown}", c as u32);
+        }
+        assert_eq!(escape("abc\u{e9}"), "abc\u{e9}");
+    }
+
+    #[test]
+    fn display_starts_with_the_stable_code() {
+        let e = MoiraError::new(Code::TooLarge, "too many");
+        assert_eq!(e.to_string(), "MOIRA-E-TOO-LARGE: too many");
+    }
+}
