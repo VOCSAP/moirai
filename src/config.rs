@@ -228,37 +228,14 @@ fn load_inner(
     now: i64,
     accept: bool,
 ) -> Result<Config, MoiraError> {
-    let file = dirs.config_file();
-    let st = state::read(&dirs.config_dir)?;
-    let seen_state = st.as_ref().and_then(|s| s.config_seen.clone());
-    let seen_db = registry.config_seen()?;
-
-    let (config, content_fp) = match std::fs::read(&file) {
-        Ok(bytes) => {
-            let fp = fnv1a_hex(&bytes);
-            let text = String::from_utf8(bytes).map_err(|_| cfg_err("the configuration file is not valid UTF-8"))?;
-            (build(&text, Source::File, folders)?, Some(fp))
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            if seen_state.is_some() || seen_db.is_some() {
-                return Err(cfg_err(format!(
-                    "the configuration file {} has disappeared after it was loaded; restore it (rm is refused until then)",
-                    escape(&file.display().to_string())
-                )));
-            }
-            (build(BUILTIN, Source::BuiltIn, folders)?, None)
-        }
-        Err(e) => {
-            return Err(cfg_err(format!(
-                "cannot read the configuration file {}: {e}",
-                escape(&file.display().to_string())
-            )))
-        }
-    };
-
-    let current = entries_for(&config.locations, &config.absent);
-    let in_state = st.as_ref().and_then(|s| s.locations.clone());
-    let in_db = registry.locations_seen()?;
+    let Evaluated {
+        config,
+        content_fp,
+        state: st,
+        in_state,
+        in_db,
+        current,
+    } = evaluate(folders, dirs, registry)?;
     if !accept {
         for prior in [in_state.as_deref(), in_db.as_deref()].into_iter().flatten() {
             match locations_change(prior, &current) {
@@ -294,6 +271,157 @@ fn load_inner(
     new_state.locations = Some(merged);
     state::write(&dirs.config_dir, &new_state)?;
     Ok(config)
+}
+
+struct Evaluated {
+    config: Config,
+    content_fp: Option<String>,
+    state: Option<state::State>,
+    in_state: Option<String>,
+    in_db: Option<String>,
+    current: String,
+}
+
+/// Everything `load` decides from, without writing anything.
+fn evaluate(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Result<Evaluated, MoiraError> {
+    let file = dirs.config_file();
+    let st = state::read(&dirs.config_dir)?;
+    let seen_state = st.as_ref().and_then(|s| s.config_seen.clone());
+    let seen_db = registry.config_seen()?;
+
+    let (config, content_fp) = match std::fs::read(&file) {
+        Ok(bytes) => {
+            let fp = fnv1a_hex(&bytes);
+            let text = String::from_utf8(bytes).map_err(|_| cfg_err("the configuration file is not valid UTF-8"))?;
+            (build(&text, Source::File, folders)?, Some(fp))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if seen_state.is_some() || seen_db.is_some() {
+                return Err(cfg_err(format!(
+                    "the configuration file {} has disappeared after it was loaded; restore it (rm is refused until then)",
+                    escape(&file.display().to_string())
+                )));
+            }
+            (build(BUILTIN, Source::BuiltIn, folders)?, None)
+        }
+        Err(e) => {
+            return Err(cfg_err(format!(
+                "cannot read the configuration file {}: {e}",
+                escape(&file.display().to_string())
+            )))
+        }
+    };
+
+    let current = entries_for(&config.locations, &config.absent);
+    let in_state = st.as_ref().and_then(|s| s.locations.clone());
+    let in_db = registry.locations_seen()?;
+    Ok(Evaluated {
+        config,
+        content_fp,
+        state: st,
+        in_state,
+        in_db,
+        current,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FingerprintState {
+    /// The identities recorded as accepted are the ones the location resolves to.
+    Accepted,
+    /// It now resolves to another object than the one accepted.
+    Changed,
+    /// Nothing is recorded for it: not followed, missing from disk, or not yet seen.
+    Absent,
+}
+
+impl FingerprintState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FingerprintState::Accepted => "accepted",
+            FingerprintState::Changed => "changed",
+            FingerprintState::Absent => "absent",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedLocation {
+    pub configured: String,
+    /// `None` when the path does not exist.
+    pub resolved: Option<String>,
+    pub mode: Option<Mode>,
+    pub applies: Option<Applies>,
+    pub trash: Option<TrashPolicy>,
+    pub fingerprint: FingerprintState,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    pub source: Source,
+    pub default: DefaultRule,
+    pub temp_mismatch: bool,
+    pub locations: Vec<CheckedLocation>,
+}
+
+impl CheckReport {
+    pub fn any_changed(&self) -> bool {
+        self.locations.iter().any(|l| l.fingerprint == FingerprintState::Changed)
+    }
+}
+
+/// Validates the configuration and reports each location against what was last
+/// accepted. Writes neither the database nor the state file.
+pub fn check(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Result<CheckReport, MoiraError> {
+    let ev = evaluate(folders, dirs, registry)?;
+    let priors: Vec<&str> = [ev.in_state.as_deref(), ev.in_db.as_deref()].into_iter().flatten().collect();
+    let state_of = |configured: &str, value: &str| {
+        let key = fnv1a_hex(configured.as_bytes());
+        let entry = format!("{key}={value}");
+        if priors.iter().any(|p| locations_change(p, &entry).is_some()) {
+            FingerprintState::Changed
+        } else if priors.iter().any(|p| parse_entries(p).iter().any(|(k, _)| *k == key)) {
+            FingerprintState::Accepted
+        } else {
+            FingerprintState::Absent
+        }
+    };
+    let mut locations: Vec<CheckedLocation> = ev
+        .config
+        .locations
+        .iter()
+        .map(|l| {
+            let tracked = l.mode != Mode::Protected || l.link.reparse_tag.is_some();
+            let value = format!(
+                "{}{}{}",
+                hex(&l.link.identity.to_bytes()),
+                hex(&l.target.identity.to_bytes()),
+                if l.redirected { REDIRECTED } else { "" }
+            );
+            CheckedLocation {
+                configured: l.configured.clone(),
+                resolved: Some(l.target.final_path.as_str().to_string()),
+                mode: Some(l.mode),
+                applies: (l.mode == Mode::Protected).then_some(l.applies),
+                trash: l.trash,
+                fingerprint: if tracked { state_of(&l.configured, &value) } else { FingerprintState::Absent },
+            }
+        })
+        .collect();
+    locations.extend(ev.config.absent.iter().map(|text| CheckedLocation {
+        configured: text.clone(),
+        resolved: None,
+        mode: None,
+        applies: None,
+        trash: None,
+        fingerprint: FingerprintState::Absent,
+    }));
+    Ok(CheckReport {
+        source: ev.config.source,
+        default: ev.config.default,
+        temp_mismatch: ev.config.temp_mismatch,
+        locations,
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {

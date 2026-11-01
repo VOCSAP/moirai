@@ -7,18 +7,27 @@ use std::path::PathBuf;
 
 pub const BUILD: &str = if cfg!(feature = "test-hooks") { "test-hooks" } else { "default" };
 
+/// How a redirection reads the environment; tests hand in their own.
 #[cfg(feature = "test-hooks")]
-fn armed() -> bool {
-    std::env::var("MOIRA_TEST").is_ok_and(|v| v == "1")
+type Get<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+#[cfg(feature = "test-hooks")]
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+#[cfg(feature = "test-hooks")]
+fn var_in(get: Get, name: &str) -> Option<String> {
+    if get("MOIRA_TEST").is_some_and(|v| v == "1") {
+        get(name).filter(|v| !v.is_empty())
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "test-hooks")]
 fn var(name: &str) -> Option<String> {
-    if armed() {
-        std::env::var(name).ok().filter(|v| !v.is_empty())
-    } else {
-        None
-    }
+    var_in(&process_env, name)
 }
 
 /// Names of the redirections currently in force, `none` when there is none.
@@ -28,6 +37,9 @@ pub fn active() -> String {
         ("now", now_override().is_some()),
         ("trash_root", trash_root().is_some()),
         ("fault", fault().is_some()),
+        ("fake_chain", fake_chain().is_some()),
+        ("fake_confirm", fake_confirm().is_some()),
+        ("confirm_timeout", confirm_timeout().is_some()),
     ];
     let names: Vec<&str> = on.iter().filter(|(_, v)| *v).map(|(n, _)| *n).collect();
     if names.is_empty() {
@@ -47,7 +59,40 @@ pub fn startup_check() -> Result<(), String> {
             exe.display()
         ));
     }
-    check_vars(std::env::vars())
+    check_vars(std::env::vars())?;
+    check_isolation(std::env::vars(), &home_under_user_temp)
+}
+
+/// Any redirection other than the arming variable must come with a data
+/// folder under the user's TEMP: a test binary never reaches the real database.
+#[cfg(feature = "test-hooks")]
+fn check_isolation(
+    vars: impl Iterator<Item = (String, String)>,
+    under_temp: &dyn Fn(&std::path::Path) -> bool,
+) -> Result<(), String> {
+    let vars: Vec<(String, String)> = vars
+        .map(|(k, v)| (k.to_ascii_uppercase(), v))
+        .filter(|(k, _)| k.starts_with("MOIRA_"))
+        .collect();
+    if vars.iter().all(|(k, _)| k == "MOIRA_TEST") {
+        return Ok(());
+    }
+    match vars.iter().find(|(k, v)| k == "MOIRA_HOME" && !v.is_empty()) {
+        None => Err("this build has test hooks; MOIRA_* redirections need MOIRA_HOME, so it refuses to start".into()),
+        Some((_, home)) if !under_temp(std::path::Path::new(home)) => {
+            Err("this build has test hooks; MOIRA_HOME must be under the user's TEMP, so it refuses to start".into())
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn home_under_user_temp(home: &std::path::Path) -> bool {
+    use crate::folders::{FolderSource, SystemFolders};
+    SystemFolders
+        .user_temp()
+        .ok()
+        .is_some_and(|temp| crate::paths::is_under(home, &temp).unwrap_or(false))
 }
 
 #[cfg(feature = "test-hooks")]
@@ -102,6 +147,44 @@ pub fn fault() -> Option<String> {
     None
 }
 
+/// Image paths standing for the parents of the process, nearest first. Tests
+/// run under a Claude Code session whose process is an ancestor of the
+/// binary; this lets them play another caller.
+#[cfg(feature = "test-hooks")]
+pub fn fake_chain() -> Option<Vec<String>> {
+    var("MOIRA_FAKE_CHAIN").map(|v| v.split(',').map(str::to_string).collect())
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub fn fake_chain() -> Option<Vec<String>> {
+    None
+}
+
+/// A file standing for the operator's console: the prompt is appended to
+/// `<file>.prompt`, and the line typed is the first line of `<file>`.
+#[cfg(feature = "test-hooks")]
+pub fn fake_confirm() -> Option<PathBuf> {
+    var("MOIRA_FAKE_CONFIRM").map(PathBuf::from)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub fn fake_confirm() -> Option<PathBuf> {
+    None
+}
+
+/// How long the operator has to type the code.
+#[cfg(feature = "test-hooks")]
+pub fn confirm_timeout() -> Option<std::time::Duration> {
+    var("MOIRA_CONFIRM_TIMEOUT_MS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub fn confirm_timeout() -> Option<std::time::Duration> {
+    None
+}
+
 /// Unix seconds.
 pub fn now() -> i64 {
     now_override().unwrap_or_else(system_now)
@@ -132,21 +215,21 @@ mod tests {
         v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>().into_iter()
     }
 
+    fn env(v: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name| v.iter().find(|(k, _)| *k == name).map(|(_, val)| val.to_string())
+    }
+
     #[test]
     fn variables_are_read_only_when_moira_test_is_one() {
-        std::env::remove_var("MOIRA_TEST");
-        std::env::set_var("MOIRA_NOW", "1234");
-        assert_ne!(now(), 1234);
-        std::env::set_var("MOIRA_TEST", "1");
-        assert_eq!(now(), 1234);
-        std::env::set_var("MOIRA_FAULT", "after_rename");
-        assert_eq!(fault().as_deref(), Some("after_rename"));
-        std::env::set_var("MOIRA_TEST", "0");
-        assert_eq!(fault(), None);
-        for k in ["MOIRA_TEST", "MOIRA_NOW", "MOIRA_FAULT"] {
-            std::env::remove_var(k);
-        }
-        assert!(now() > 1_600_000_000);
+        let unarmed = env(&[("MOIRA_NOW", "1234")]);
+        assert_eq!(var_in(&unarmed, "MOIRA_NOW"), None);
+        let armed = env(&[("MOIRA_TEST", "1"), ("MOIRA_NOW", "1234"), ("MOIRA_FAULT", "after_rename")]);
+        assert_eq!(var_in(&armed, "MOIRA_NOW").as_deref(), Some("1234"));
+        assert_eq!(var_in(&armed, "MOIRA_FAULT").as_deref(), Some("after_rename"));
+        let zero = env(&[("MOIRA_TEST", "0"), ("MOIRA_FAULT", "after_rename")]);
+        assert_eq!(var_in(&zero, "MOIRA_FAULT"), None);
+        let empty = env(&[("MOIRA_TEST", "1"), ("MOIRA_FAULT", "")]);
+        assert_eq!(var_in(&empty, "MOIRA_FAULT"), None);
     }
 
     #[test]
@@ -157,6 +240,22 @@ mod tests {
         assert!(check_vars(pairs(&[("MOIRA_HOME", "x"), ("MOIRA_TEST", "0")])).is_err());
         assert!(check_vars(pairs(&[("MOIRA_TEST", "1")])).is_ok());
         assert!(check_vars(pairs(&[("MOIRA_HOME", "x"), ("MOIRA_TEST", "1")])).is_ok());
+    }
+
+    #[test]
+    fn a_redirection_needs_a_home_under_temp_whether_or_not_claude_is_around() {
+        let under = |p: &std::path::Path| p.starts_with(r"C:\t");
+        assert!(check_isolation(pairs(&[("MOIRA_TEST", "1")]), &under).is_ok());
+        assert!(check_isolation(pairs(&[("PATH", "x")]), &under).is_ok());
+        for without_home in [
+            &[("MOIRA_TEST", "1"), ("MOIRA_FAKE_CHAIN", "x"), ("MOIRA_FAKE_CONFIRM", "y")][..],
+            &[("MOIRA_TEST", "1"), ("MOIRA_NOW", "5")],
+            &[("MOIRA_TEST", "1"), ("MOIRA_HOME", ""), ("MOIRA_NOW", "5")],
+        ] {
+            assert!(check_isolation(pairs(without_home), &under).is_err(), "{without_home:?}");
+        }
+        assert!(check_isolation(pairs(&[("MOIRA_TEST", "1"), ("MOIRA_HOME", r"C:\elsewhere")]), &under).is_err());
+        assert!(check_isolation(pairs(&[("moira_test", "1"), ("moira_home", r"C:\t\h"), ("MOIRA_NOW", "5")]), &under).is_ok());
     }
 
     #[test]
@@ -180,18 +279,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn variables_are_ignored_when_the_feature_is_off() {
-        std::env::set_var("MOIRA_TEST", "1");
-        std::env::set_var("MOIRA_NOW", "1234");
-        std::env::set_var("MOIRA_HOME", "C:\\ignored");
-        assert_ne!(now(), 1234);
+    fn redirections_are_absent_when_the_feature_is_off() {
         assert_eq!(home(), None);
         assert_eq!(trash_root(), None);
         assert_eq!(fault(), None);
+        assert_eq!(fake_chain(), None);
+        assert_eq!(fake_confirm(), None);
         assert!(startup_check().is_ok());
         assert_eq!(BUILD, "default");
-        for k in ["MOIRA_TEST", "MOIRA_NOW", "MOIRA_HOME"] {
-            std::env::remove_var(k);
-        }
+        assert_eq!(active(), "none");
     }
 }

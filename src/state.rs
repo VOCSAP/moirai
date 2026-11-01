@@ -95,10 +95,32 @@ fn write_with(
         let _ = std::fs::remove_file(&tmp);
         io("write", e)
     })?;
-    std::fs::rename(&tmp, &target).map_err(|e| {
+    rename_with(&tmp, &target, &|from, to| std::fs::rename(from, to)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io("replace", e)
     })
+}
+
+const ERROR_ACCESS_DENIED: i32 = 5;
+const RENAME_ATTEMPTS: u32 = 4;
+
+/// A rename over a file another process is reading at that instant fails with
+/// access denied; that error alone is retried, three more times at 50 ms.
+fn rename_with(
+    from: &Path,
+    to: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut attempt = 1;
+    loop {
+        match rename(from, to) {
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) && attempt < RENAME_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +129,44 @@ mod tests {
 
     fn dir() -> tempfile::TempDir {
         tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap()
+    }
+
+    fn flaky(
+        fail_times: u32,
+        code: i32,
+    ) -> (std::rc::Rc<std::cell::Cell<u32>>, impl Fn(&Path, &Path) -> std::io::Result<()>) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        let f = move |_: &Path, _: &Path| {
+            seen.set(seen.get() + 1);
+            if seen.get() <= fail_times {
+                Err(std::io::Error::from_raw_os_error(code))
+            } else {
+                Ok(())
+            }
+        };
+        (calls, f)
+    }
+
+    #[test]
+    fn rename_denied_up_to_three_times_succeeds_on_the_fourth_try() {
+        let (calls, f) = flaky(3, 5);
+        rename_with(Path::new("a"), Path::new("b"), &f).unwrap();
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn rename_denied_four_times_fails_after_four_tries() {
+        let (calls, f) = flaky(10, 5);
+        assert!(rename_with(Path::new("a"), Path::new("b"), &f).is_err());
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn rename_failing_for_another_reason_is_not_retried() {
+        let (calls, f) = flaky(10, 32);
+        assert!(rename_with(Path::new("a"), Path::new("b"), &f).is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

@@ -11,6 +11,11 @@ pub enum Code {
     Db,
     Config,
     Clock,
+    Scope,
+    ToolCall,
+    Protected,
+    Revoked,
+    NotConfirmed,
 }
 
 impl Code {
@@ -25,6 +30,11 @@ impl Code {
             Code::Db => "MOIRA-E-DB",
             Code::Config => "MOIRA-E-CONFIG",
             Code::Clock => "MOIRA-E-CLOCK",
+            Code::Scope => "MOIRA-E-SCOPE",
+            Code::ToolCall => "MOIRA-E-TOOL-CALL",
+            Code::Protected => "MOIRA-E-PROTECTED",
+            Code::Revoked => "MOIRA-E-REVOKED",
+            Code::NotConfirmed => "MOIRA-E-NOT-CONFIRMED",
         }
     }
 }

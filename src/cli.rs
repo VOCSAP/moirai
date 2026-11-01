@@ -1,0 +1,480 @@
+//! Argument parsing, the operator gate, and the commands that need no module
+//! of their own. Everything the process owns (environment, working directory,
+//! clock, process chain) comes in through [`Context`].
+
+use std::path::PathBuf;
+
+use crate::caller::{self, Env, ProcInfo};
+use crate::config::{self, Applies, Mode, TrashPolicy};
+use crate::confirm::{Action, Confirmer};
+use crate::error::{escape, Code, MoiraError};
+use crate::folders::FolderSource;
+use crate::paths::Dirs;
+use crate::registry::Registry;
+use crate::render::{self, PathFormat};
+use crate::{grant, ls, mktemp, startup};
+
+pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|wsl]\n\
+       moira grant <dir> [--session <uuid>]\n\
+       moira ls [--all] [--json]\n\
+       moira config check | config accept\n\
+       moira db init | clock reset\n\
+       moira paths";
+
+pub struct Context<'a> {
+    pub env: Env,
+    pub cwd: PathBuf,
+    pub folders: &'a dyn FolderSource,
+    /// `None` resolves the data folders from `folders` when a command needs them.
+    pub dirs: Option<Dirs>,
+    pub now: i64,
+    pub ancestors: &'a dyn Fn() -> Option<Vec<ProcInfo>>,
+    pub hosts: &'a dyn Fn() -> caller::HostPaths,
+    pub confirmer: &'a dyn Confirmer,
+    /// A named step at which a command must fail, for tests.
+    pub fault: Option<String>,
+}
+
+impl Context<'_> {
+    pub fn dirs(&self) -> Result<Dirs, MoiraError> {
+        match &self.dirs {
+            Some(d) => Ok(d.clone()),
+            None => Dirs::resolve(self.folders),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Failure {
+    pub code: u8,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Failure {
+    /// Exit 1: nothing was done, and the sentence says what to do.
+    pub fn refused(subject: &str, e: &MoiraError) -> Failure {
+        Failure {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!(
+                "moira: refused {}: {e}\n",
+                if subject.is_empty() { "(empty argument)".to_string() } else { escape(subject) }
+            ),
+        }
+    }
+
+    /// Exit 3: the command failed after it started to act.
+    pub fn internal(subject: &str, e: &MoiraError) -> Failure {
+        Failure {
+            code: 3,
+            stdout: String::new(),
+            stderr: format!("moira: error {}: {e}\n", escape(subject)),
+        }
+    }
+
+    pub fn usage(msg: &str) -> Failure {
+        Failure {
+            code: 2,
+            stdout: String::new(),
+            stderr: format!("moira: {msg}\n{USAGE}\n"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Mktemp { in_dir: Option<String>, format: PathFormat },
+    Grant { dir: String, session: Option<String> },
+    Ls { all: bool, json: bool },
+    ConfigCheck,
+    ConfigAccept,
+    DbInit,
+    ClockReset,
+}
+
+impl Command {
+    /// What the operator is shown before typing the code. `grant` shows its
+    /// resolved target and scope itself, once its own refusals are behind it.
+    fn action(&self) -> Option<Action> {
+        let (command, target, scope, effect) = match self {
+            Command::ConfigAccept => (
+                "config accept",
+                None,
+                None,
+                "records the identities the configured locations resolve to now as the accepted ones",
+            ),
+            Command::DbInit => (
+                "db init",
+                None,
+                None,
+                "recreates the vanished database; the rights, scopes and revocations it held are lost",
+            ),
+            Command::ClockReset => ("clock reset", None, None, "sets the recorded clock maximum to the current time"),
+            _ => return None,
+        };
+        Some(Action {
+            command: command.into(),
+            target,
+            scope,
+            effect: effect.into(),
+        })
+    }
+
+    /// Operator commands and `grant`: never from a tool call. The label is
+    /// what a refusal names.
+    fn operator_label(&self) -> Option<&str> {
+        match self {
+            Command::Grant { dir, .. } => Some(dir),
+            Command::ConfigAccept => Some("config accept"),
+            Command::DbInit => Some("db init"),
+            Command::ClockReset => Some("clock reset"),
+            _ => None,
+        }
+    }
+}
+
+pub fn parse(args: &[String]) -> Result<Command, String> {
+    let (name, rest) = args.split_first().ok_or("missing command")?;
+    match name.as_str() {
+        "mktemp" => {
+            let (mut in_dir, mut format) = (None, PathFormat::Win);
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--in" if in_dir.is_none() => in_dir = Some(it.next().ok_or("--in needs a folder")?.clone()),
+                    "--format" => {
+                        let v = it.next().ok_or("--format needs win, posix or wsl")?;
+                        format = PathFormat::parse(v).ok_or("--format takes win, posix or wsl")?;
+                    }
+                    other => return Err(format!("unexpected argument {}", escape(other))),
+                }
+            }
+            Ok(Command::Mktemp { in_dir, format })
+        }
+        "grant" => {
+            let (mut dir, mut session) = (None, None);
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--session" if session.is_none() => {
+                        let v = it.next().ok_or("--session needs a UUID")?;
+                        session = Some(crate::scope::parse_uuid(v).ok_or("--session takes a UUID")?);
+                    }
+                    other if !other.starts_with("--") && dir.is_none() => dir = Some(other.to_string()),
+                    other => return Err(format!("unexpected argument {}", escape(other))),
+                }
+            }
+            Ok(Command::Grant {
+                dir: dir.ok_or("grant needs a folder")?,
+                session,
+            })
+        }
+        "ls" => {
+            let (mut all, mut json) = (false, false);
+            for a in rest {
+                match a.as_str() {
+                    "--all" => all = true,
+                    "--json" => json = true,
+                    other => return Err(format!("unexpected argument {}", escape(other))),
+                }
+            }
+            Ok(Command::Ls { all, json })
+        }
+        "config" => match rest {
+            [a] if a == "check" => Ok(Command::ConfigCheck),
+            [a] if a == "accept" => Ok(Command::ConfigAccept),
+            _ => Err("config takes check or accept".into()),
+        },
+        "db" => match rest {
+            [a] if a == "init" => Ok(Command::DbInit),
+            _ => Err("db takes init".into()),
+        },
+        "clock" => match rest {
+            [a] if a == "reset" => Ok(Command::ClockReset),
+            _ => Err("clock takes reset".into()),
+        },
+        other => Err(format!("unknown command {}", escape(other))),
+    }
+}
+
+pub fn run(args: &[String], ctx: &Context) -> Result<String, Failure> {
+    let cmd = parse(args).map_err(|m| Failure::usage(&m))?;
+    if let Some(label) = cmd.operator_label() {
+        if caller::is_tool_call_in(&ctx.env, ctx.ancestors, ctx.hosts) {
+            return Err(Failure::refused(
+                label,
+                &MoiraError::new(
+                    Code::ToolCall,
+                    format!(
+                        "this command is for the operator and is refused unless it runs in a terminal started by {} \
+                         with no Claude Code process in between; a Claude Code tool call, a `!` command and a \
+                         detached or service launch are refused; run it in a separate terminal",
+                        caller::OPERATOR_HOSTS.join(", ")
+                    ),
+                ),
+            ));
+        }
+        if let Some(action) = cmd.action() {
+            ctx.confirmer.confirm(&action).map_err(|e| Failure::refused(label, &e))?;
+        }
+    }
+    match cmd {
+        Command::Mktemp { in_dir, format } => mktemp::run(ctx, in_dir.as_deref(), format),
+        Command::Grant { dir, session } => grant::run(ctx, &dir, session.as_deref()),
+        Command::Ls { all, json } => ls::run(ctx, all, json),
+        Command::ConfigCheck => config_check(ctx),
+        Command::ConfigAccept => config_accept(ctx),
+        Command::DbInit => db_init(ctx),
+        Command::ClockReset => clock_reset(ctx),
+    }
+}
+
+fn closed_pipe(e: &std::io::Error) -> bool {
+    const ERROR_BROKEN_PIPE: i32 = 109;
+    const ERROR_NO_DATA: i32 = 232;
+    e.kind() == std::io::ErrorKind::BrokenPipe || matches!(e.raw_os_error(), Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA))
+}
+
+/// Writes the outcome and returns the exit code. Writing never panics: a
+/// reader that went away (`| head`) does not change the code of a command that
+/// had already succeeded or failed.
+pub fn deliver(out: &mut dyn std::io::Write, err: &mut dyn std::io::Write, result: Result<String, Failure>) -> u8 {
+    match result {
+        Ok(text) => match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => 0,
+            Err(e) if closed_pipe(&e) => 0,
+            Err(_) => 3,
+        },
+        Err(f) => {
+            let _ = out.write_all(f.stdout.as_bytes()).and_then(|()| out.flush());
+            let _ = err.write_all(f.stderr.as_bytes()).and_then(|()| err.flush());
+            f.code
+        }
+    }
+}
+
+fn config_check(ctx: &Context) -> Result<String, Failure> {
+    let refuse = |e: MoiraError| Failure::refused("config check", &e);
+    let dirs = ctx.dirs().map_err(refuse)?;
+    let registry = open_for_reading(&dirs).map_err(refuse)?;
+    let report = config::check(ctx.folders, &dirs, &registry).map_err(refuse)?;
+
+    let source = match report.source {
+        config::Source::BuiltIn => "built-in",
+        config::Source::File => "file",
+    };
+    let mut out = format!(
+        "source: {source}\ndefault: mode={} trash={}\ntemp: {}\n",
+        mode_name(report.default.mode),
+        trash_name(Some(report.default.trash)),
+        if report.temp_mismatch { "mismatch" } else { "ok" }
+    );
+    for l in &report.locations {
+        out.push_str(&format!(
+            "{}\tresolved={}\tmode={}\tapplies={}\ttrash={}\tfingerprint={}\n",
+            escape(&l.configured),
+            l.resolved.as_deref().map_or("-".to_string(), escape),
+            l.mode.map_or("-", mode_name),
+            match l.applies {
+                Some(Applies::SelfOnly) => "self",
+                Some(Applies::Tree) => "tree",
+                None => "-",
+            },
+            trash_name(l.trash),
+            l.fingerprint.as_str()
+        ));
+    }
+    if report.any_changed() {
+        let mut f = Failure::refused(
+            "config check",
+            &MoiraError::new(
+                Code::Config,
+                "locations changed since last accepted; the operator must confirm (`moira config accept`)",
+            ),
+        );
+        f.stdout = out;
+        return Err(f);
+    }
+    Ok(out)
+}
+
+fn mode_name(m: Mode) -> &'static str {
+    match m {
+        Mode::Protected => "protected",
+        Mode::Touched => "touched",
+        Mode::Created => "created",
+    }
+}
+
+fn trash_name(t: Option<TrashPolicy>) -> String {
+    match t {
+        None => "-".into(),
+        Some(TrashPolicy::None) => "none".into(),
+        Some(TrashPolicy::Keep(s)) if s % 86_400 == 0 => format!("{}d", s / 86_400),
+        Some(TrashPolicy::Keep(s)) => format!("{}h", s / 3_600),
+    }
+}
+
+fn config_accept(ctx: &Context) -> Result<String, Failure> {
+    let refuse = |e: MoiraError| Failure::refused("config accept", &e);
+    let dirs = ctx.dirs().map_err(refuse)?;
+    let mut registry = Registry::open(&dirs.db_dir).map_err(refuse)?;
+    let cfg = config::accept_locations(ctx.folders, &dirs, &mut registry, ctx.now).map_err(refuse)?;
+    Ok(format!("accepted the identities of {} configured locations\n", cfg.locations.len()))
+}
+
+fn db_init(ctx: &Context) -> Result<String, Failure> {
+    let refuse = |e: MoiraError| Failure::refused("db init", &e);
+    let dirs = ctx.dirs().map_err(refuse)?;
+    if dirs.db_file().is_file() {
+        return Err(refuse(MoiraError::new(
+            Code::Db,
+            format!("the database {} exists; db init only recreates a vanished one", escape(&dirs.db_file().display().to_string())),
+        )));
+    }
+    Registry::create(&dirs.db_dir).map_err(refuse)?;
+    Ok(format!(
+        "recreated the database {}; rights, scopes and revocations it held are gone\n",
+        escape(&dirs.db_file().display().to_string())
+    ))
+}
+
+fn clock_reset(ctx: &Context) -> Result<String, Failure> {
+    let refuse = |e: MoiraError| Failure::refused("clock reset", &e);
+    let dirs = ctx.dirs().map_err(refuse)?;
+    let mut registry = Registry::open(&dirs.db_dir).map_err(refuse)?;
+    registry.reset_clock(ctx.now).map_err(refuse)?;
+    Ok(format!("clock maximum reset to {}\n", render::iso_utc(ctx.now)))
+}
+
+/// For the read-only commands. A machine where moira never ran has no database
+/// and no configuration folder: that is not a database that disappeared.
+pub(crate) fn open_for_reading(dirs: &Dirs) -> Result<Registry, MoiraError> {
+    if !dirs.db_file().is_file() && !dirs.config_dir.exists() {
+        return Err(MoiraError::new(Code::Db, "no moira database yet: nothing has been recorded"));
+    }
+    Registry::open_read_only(&dirs.db_dir)
+}
+
+/// Opens the database and loads the configuration, then checks the clock.
+pub(crate) fn started(ctx: &Context, subject: &str) -> Result<(startup::Started, Dirs), Failure> {
+    let refuse = |e: MoiraError| Failure::refused(subject, &e);
+    let dirs = ctx.dirs().map_err(refuse)?;
+    let st = startup::start(ctx.folders, &dirs, ctx.now).map_err(refuse)?;
+    st.registry.check_clock(ctx.now).map_err(refuse)?;
+    Ok((st, dirs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Command, String> {
+        parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn mktemp_takes_an_optional_folder_and_format() {
+        assert_eq!(p(&["mktemp"]).unwrap(), Command::Mktemp { in_dir: None, format: PathFormat::Win });
+        assert_eq!(
+            p(&["mktemp", "--in", "C:\\x", "--format", "wsl"]).unwrap(),
+            Command::Mktemp {
+                in_dir: Some("C:\\x".into()),
+                format: PathFormat::Wsl
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_formats_options_and_commands_are_usage_errors() {
+        for bad in [
+            &["mktemp", "--format", "dos"][..],
+            &["mktemp", "--in"],
+            &["mktemp", "--in", "a", "--in", "b"],
+            &["mktemp", "extra"],
+            &["grant"],
+            &["grant", "a", "b"],
+            &["grant", "a", "--session", "not-a-uuid"],
+            &["ls", "--nope"],
+            &["config"],
+            &["config", "wipe"],
+            &["db"],
+            &["clock", "set"],
+            &["rm"],
+            &[],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn session_is_normalized_to_lower_case() {
+        let c = p(&["grant", "C:\\x", "--session", "24E293C9-583C-4C8D-BFA3-6F2EB222DA33"]).unwrap();
+        assert_eq!(
+            c,
+            Command::Grant {
+                dir: "C:\\x".into(),
+                session: Some("24e293c9-583c-4c8d-bfa3-6f2eb222da33".into())
+            }
+        );
+    }
+
+    #[test]
+    fn only_grant_and_the_operator_commands_carry_an_operator_label() {
+        assert!(p(&["grant", "C:\\x"]).unwrap().operator_label().is_some());
+        for c in [&["config", "accept"][..], &["db", "init"], &["clock", "reset"]] {
+            assert!(p(c).unwrap().operator_label().is_some(), "{c:?}");
+        }
+        for c in [&["mktemp"][..], &["ls"], &["config", "check"]] {
+            assert!(p(c).unwrap().operator_label().is_none(), "{c:?}");
+        }
+    }
+
+    struct Broken(std::io::ErrorKind);
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    fn failure(code: u8) -> Failure {
+        Failure {
+            code,
+            stdout: "o".into(),
+            stderr: "e".into(),
+        }
+    }
+
+    #[test]
+    fn a_closed_pipe_keeps_the_exit_code_of_the_command() {
+        let broken = || Broken(std::io::ErrorKind::BrokenPipe);
+        assert_eq!(deliver(&mut broken(), &mut broken(), Ok("text".into())), 0);
+        assert_eq!(deliver(&mut broken(), &mut broken(), Err(failure(1))), 1);
+        assert_eq!(deliver(&mut broken(), &mut broken(), Err(failure(3))), 3);
+    }
+
+    #[test]
+    fn a_write_error_other_than_a_closed_pipe_fails_a_successful_command() {
+        let denied = || Broken(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(deliver(&mut denied(), &mut denied(), Ok("text".into())), 3);
+    }
+
+    #[test]
+    fn delivery_writes_both_streams() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(deliver(&mut out, &mut err, Err(failure(2))), 2);
+        assert_eq!((out.as_slice(), err.as_slice()), (b"o".as_slice(), b"e".as_slice()));
+    }
+
+    #[test]
+    fn trash_policies_print_back_in_the_configuration_form() {
+        assert_eq!(trash_name(Some(TrashPolicy::Keep(72 * 3_600))), "3d");
+        assert_eq!(trash_name(Some(TrashPolicy::Keep(5 * 3_600))), "5h");
+        assert_eq!(trash_name(Some(TrashPolicy::None)), "none");
+        assert_eq!(trash_name(None), "-");
+    }
+}

@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const MOIRA_VARS: [&str; 5] = ["MOIRA_HOME", "MOIRA_NOW", "MOIRA_TRASH_ROOT", "MOIRA_FAULT", "MOIRA_TEST"];
+const MOIRA_VARS: [&str; 8] =
+    ["MOIRA_HOME", "MOIRA_NOW", "MOIRA_TRASH_ROOT", "MOIRA_FAULT", "MOIRA_TEST", "MOIRA_FAKE_CHAIN", "MOIRA_FAKE_CONFIRM", "MOIRA_CONFIRM_TIMEOUT_MS"];
 
 #[cfg(not(feature = "test-hooks"))]
 fn default_binary() -> PathBuf {
@@ -182,16 +183,19 @@ mod with_hooks {
             .env("MOIRA_HOME", &outside)
             .output()
             .unwrap();
-        assert_eq!(refused.status.code(), Some(1), "{}", text(&refused).0);
-        assert!(text(&refused).1.contains("not under TEMP"), "{}", text(&refused).1);
+        assert_eq!(refused.status.code(), Some(2), "{}", text(&refused).0);
+        assert!(text(&refused).1.contains("TEMP"), "{}", text(&refused).1);
         assert!(!Path::new(&outside).exists());
 
+        // Outside a tool call the data folder must be under TEMP all the same.
         let free = hooked()
             .env("MOIRA_TEST", "1")
             .env_remove("CLAUDECODE")
             .env("MOIRA_HOME", &outside)
             .output()
             .unwrap();
-        assert!(free.status.success(), "{}", text(&free).1);
+        assert_eq!(free.status.code(), Some(2), "{}", text(&free).0);
+        assert!(text(&free).1.contains("TEMP"), "{}", text(&free).1);
+        assert!(!Path::new(&outside).exists());
     }
 }

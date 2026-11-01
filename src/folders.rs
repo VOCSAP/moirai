@@ -36,7 +36,7 @@ fn unavailable(what: &str, why: impl std::fmt::Display) -> MoiraError {
     MoiraError::new(Code::Config, format!("{what} is unavailable ({why}); no fallback to an environment variable is made"))
 }
 
-fn known_folder(id: &GUID, name: &str) -> Result<PathBuf, MoiraError> {
+pub(crate) fn known_folder(id: &GUID, name: &str) -> Result<PathBuf, MoiraError> {
     let mut out: *mut u16 = std::ptr::null_mut();
     let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut out) };
     if hr != S_OK || out.is_null() {
@@ -149,25 +149,33 @@ fn own_appdata(known: PathBuf, expected: &Path) -> Result<PathBuf, MoiraError> {
     }
 }
 
-fn verified_profile() -> Result<PathBuf, MoiraError> {
-    let real = token_profile()?;
-    check_profile_env(&real, std::env::var_os("USERPROFILE").as_deref())?;
-    Ok(real)
+/// The system folders, reading the process environment through `var` so that
+/// a test can hand in an environment instead of changing the real one.
+struct Folders<'a> {
+    var: &'a dyn Fn(&str) -> Option<std::ffi::OsString>,
 }
 
-impl FolderSource for SystemFolders {
+impl Folders<'_> {
+    fn verified_profile(&self) -> Result<PathBuf, MoiraError> {
+        let real = token_profile()?;
+        check_profile_env(&real, (self.var)("USERPROFILE").as_deref())?;
+        Ok(real)
+    }
+}
+
+impl FolderSource for Folders<'_> {
     fn profile(&self) -> Result<PathBuf, MoiraError> {
-        verified_profile()
+        self.verified_profile()
     }
 
     fn app_data(&self) -> Result<PathBuf, MoiraError> {
-        let real = verified_profile()?;
+        let real = self.verified_profile()?;
         let known = known_folder(&FOLDERID_RoamingAppData, "the roaming application data folder")?;
         own_appdata(known, &real.join("AppData").join("Roaming"))
     }
 
     fn local_app_data(&self) -> Result<PathBuf, MoiraError> {
-        let real = verified_profile()?;
+        let real = self.verified_profile()?;
         let known = known_folder(&FOLDERID_LocalAppData, "the local application data folder")?;
         own_appdata(known, &real.join("AppData").join("Local"))
     }
@@ -184,7 +192,33 @@ impl FolderSource for SystemFolders {
     }
 
     fn process_temp(&self) -> Option<PathBuf> {
-        std::env::var_os("TEMP").map(PathBuf::from)
+        (self.var)("TEMP").map(PathBuf::from)
+    }
+}
+
+fn process_var(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}
+
+impl FolderSource for SystemFolders {
+    fn profile(&self) -> Result<PathBuf, MoiraError> {
+        Folders { var: &process_var }.profile()
+    }
+
+    fn app_data(&self) -> Result<PathBuf, MoiraError> {
+        Folders { var: &process_var }.app_data()
+    }
+
+    fn local_app_data(&self) -> Result<PathBuf, MoiraError> {
+        Folders { var: &process_var }.local_app_data()
+    }
+
+    fn user_temp(&self) -> Result<PathBuf, MoiraError> {
+        Folders { var: &process_var }.user_temp()
+    }
+
+    fn process_temp(&self) -> Option<PathBuf> {
+        Folders { var: &process_var }.process_temp()
     }
 }
 
@@ -297,33 +331,32 @@ mod tests {
         }
     }
 
+    /// An environment holding exactly the given variables.
+    fn env_of(vars: Vec<(&'static str, std::ffi::OsString)>) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |name| vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    }
+
+    fn honest_env() -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        env_of(vec![("USERPROFILE", token_profile().unwrap().into_os_string())])
+    }
+
     #[test]
     fn real_app_data_folders_sit_in_the_token_profile() {
-        let _lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let real = token_profile().unwrap();
-        let roaming = SystemFolders.app_data().unwrap();
-        let local = SystemFolders.local_app_data().unwrap();
+        let env = honest_env();
+        let folders = Folders { var: &env };
+        let roaming = folders.app_data().unwrap();
+        let local = folders.local_app_data().unwrap();
         assert_eq!(identity_of(&roaming), identity_of(&real.join("AppData").join("Roaming")));
         assert_eq!(identity_of(&local), identity_of(&real.join("AppData").join("Local")));
     }
 
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn every_system_folder_refuses_a_diverted_profile_variable() {
-        let _lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let other = tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap();
-        let saved = std::env::var_os("USERPROFILE");
-        std::env::set_var("USERPROFILE", other.path());
-        let results = [
-            SystemFolders.profile().err(),
-            SystemFolders.app_data().err(),
-            SystemFolders.local_app_data().err(),
-        ];
-        match saved {
-            Some(v) => std::env::set_var("USERPROFILE", v),
-            None => std::env::remove_var("USERPROFILE"),
-        }
+        let env = env_of(vec![("USERPROFILE", other.path().as_os_str().to_os_string())]);
+        let folders = Folders { var: &env };
+        let results = [folders.profile().err(), folders.app_data().err(), folders.local_app_data().err()];
         for (i, e) in results.iter().enumerate() {
             let e = e.as_ref().unwrap_or_else(|| panic!("folder {i} accepted a diverted USERPROFILE"));
             assert_eq!(e.code(), Code::Config);
@@ -332,23 +365,20 @@ mod tests {
     }
 
     #[test]
-    fn token_profile_is_the_profile_the_environment_names() {
-        let _lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let real = token_profile().unwrap();
-        check_profile_env(&real, std::env::var_os("USERPROFILE").as_deref()).unwrap();
-    }
-
-    #[test]
     fn system_folders_resolve_and_tilde_ignores_home() {
-        let _lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let real = SystemFolders.profile().unwrap();
+        let env = env_of(vec![
+            ("USERPROFILE", token_profile().unwrap().into_os_string()),
+            ("HOME", r"C:\definitely\not\the\profile".into()),
+            ("TEMP", r"C:\somewhere\temp".into()),
+        ]);
+        let folders = Folders { var: &env };
+        let real = folders.profile().unwrap();
         assert!(real.is_dir());
-        std::env::set_var("HOME", r"C:\definitely\not\the\profile");
-        let expanded = expand_with("~", &mut |_| SystemFolders.profile()).unwrap();
-        std::env::remove_var("HOME");
+        let expanded = expand_with("~", &mut |_| folders.profile()).unwrap();
         assert_eq!(PathBuf::from(expanded), real);
-        assert!(SystemFolders.app_data().unwrap().is_absolute());
-        assert!(SystemFolders.local_app_data().unwrap().is_absolute());
-        assert!(SystemFolders.user_temp().unwrap().is_absolute());
+        assert!(folders.app_data().unwrap().is_absolute());
+        assert!(folders.local_app_data().unwrap().is_absolute());
+        assert!(folders.user_temp().unwrap().is_absolute());
+        assert_eq!(folders.process_temp(), Some(PathBuf::from(r"C:\somewhere\temp")));
     }
 }

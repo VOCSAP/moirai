@@ -72,6 +72,16 @@ fn db(e: rusqlite::Error) -> MoiraError {
     MoiraError::new(Code::Db, format!("database error: {e}"))
 }
 
+fn disappeared(file: &Path) -> MoiraError {
+    MoiraError::new(
+        Code::Db,
+        format!(
+            "the database {} disappeared; it is not recreated automatically, ask the operator to recreate it",
+            escape(&file.display().to_string())
+        ),
+    )
+}
+
 fn ident(row: &Row, idx: usize) -> rusqlite::Result<Identity> {
     let b: Vec<u8> = row.get(idx)?;
     Identity::from_slice(&b).ok_or_else(|| {
@@ -222,17 +232,31 @@ impl Registry {
                 )
             })?;
         } else if !file.is_file() {
-            return Err(MoiraError::new(
-                Code::Db,
-                format!(
-                    "the database {} disappeared; it is not recreated automatically, ask the operator to recreate it",
-                    escape(&file.display().to_string())
-                ),
-            ));
+            return Err(disappeared(&file));
         }
         let mut conn = Connection::open(file).map_err(db)?;
         setup_connection(&conn, busy)?;
         migrate(&mut conn)?;
+        Ok(Registry { conn })
+    }
+
+    /// For commands that must not write: the connection cannot, and a database
+    /// that would need a migration is refused instead of migrated.
+    pub fn open_read_only(db_dir: &Path) -> Result<Registry, MoiraError> {
+        let file = db_dir.join(DB_FILE);
+        if !file.is_file() {
+            return Err(disappeared(&file));
+        }
+        let conn = Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+        let latest = MIGRATIONS.len() as i64;
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)?;
+        if current != latest {
+            return Err(MoiraError::new(
+                Code::Db,
+                format!("the database is at schema version {current}, not {latest}; run a command that writes first, or upgrade moira"),
+            ));
+        }
         Ok(Registry { conn })
     }
 
@@ -358,6 +382,93 @@ impl Registry {
         })
     }
 
+    /// Writes the right and lifts, in the same short transaction, the
+    /// revocations of the right's scope on its identity or on its path (case
+    /// ignored). Returns the lifted ones.
+    pub fn put_right_lifting(&mut self, r: &Right) -> Result<Vec<Revocation>, MoiraError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (identity, scope) DO UPDATE SET
+                   path = excluded.path, origin = excluded.origin, created_at = excluded.created_at,
+                   last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at",
+                params![
+                    r.identity.to_bytes().as_slice(),
+                    r.path,
+                    r.scope,
+                    r.origin.as_str(),
+                    r.created_at,
+                    r.last_seen_at,
+                    r.expires_at
+                ],
+            )?;
+            let mut lifted = Vec::new();
+            {
+                let mut st = tx.prepare(
+                    "SELECT id, identity, path, scope, reason, created_at FROM revocations WHERE scope = ?1",
+                )?;
+                let rows = st.query_map([&r.scope], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        Revocation {
+                            identity: ident(row, 1)?,
+                            path: row.get(2)?,
+                            scope: row.get(3)?,
+                            reason: row.get(4)?,
+                            created_at: row.get(5)?,
+                        },
+                    ))
+                })?;
+                for row in rows {
+                    let (id, v) = row?;
+                    if v.identity == r.identity || v.path.eq_ignore_ascii_case(&r.path) {
+                        lifted.push((id, v));
+                    }
+                }
+            }
+            for (id, _) in &lifted {
+                tx.execute("DELETE FROM revocations WHERE id = ?1", [id])?;
+            }
+            Ok(lifted.into_iter().map(|(_, v)| v).collect())
+        })
+    }
+
+    /// Inserts the session unless one is already recorded, and returns the
+    /// recorded one: the first call of a session decides its scope.
+    pub fn adopt_session(&mut self, s: &Session) -> Result<Session, MoiraError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO sessions (session_id, scope, resolved_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (session_id) DO NOTHING",
+                params![s.session_id, s.scope, s.resolved_at],
+            )?;
+            tx.query_row(
+                "SELECT session_id, scope, resolved_at FROM sessions WHERE session_id = ?1",
+                [&s.session_id],
+                |r| {
+                    Ok(Session {
+                        session_id: r.get(0)?,
+                        scope: r.get(1)?,
+                        resolved_at: r.get(2)?,
+                    })
+                },
+            )
+        })
+    }
+
+    pub fn rights(&self) -> Result<Vec<Right>, MoiraError> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT identity, path, scope, origin, created_at, last_seen_at, expires_at
+                 FROM rights ORDER BY id",
+            )
+            .map_err(db)?;
+        let rows = st.query_map([], right_of_row).map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)
+    }
+
     pub fn rights_of(&self, identity: &Identity) -> Result<Vec<Right>, MoiraError> {
         let mut st = self
             .conn
@@ -367,20 +478,7 @@ impl Registry {
             )
             .map_err(db)?;
         let rows = st
-            .query_map([identity.to_bytes().as_slice()], |r| {
-                let origin: String = r.get(3)?;
-                Ok(Right {
-                    identity: ident(r, 0)?,
-                    path: r.get(1)?,
-                    scope: r.get(2)?,
-                    origin: Origin::parse(&origin).ok_or_else(|| {
-                        rusqlite::Error::FromSqlConversionFailure(3, Type::Text, "unknown origin".into())
-                    })?,
-                    created_at: r.get(4)?,
-                    last_seen_at: r.get(5)?,
-                    expires_at: r.get(6)?,
-                })
-            })
+            .query_map([identity.to_bytes().as_slice()], right_of_row)
             .map_err(db)?;
         rows.collect::<Result<_, _>>().map_err(db)
     }
@@ -577,6 +675,21 @@ impl Registry {
     }
 }
 
+fn right_of_row(r: &Row) -> rusqlite::Result<Right> {
+    let origin: String = r.get(3)?;
+    Ok(Right {
+        identity: ident(r, 0)?,
+        path: r.get(1)?,
+        scope: r.get(2)?,
+        origin: Origin::parse(&origin).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(3, Type::Text, "unknown origin".into())
+        })?,
+        created_at: r.get(4)?,
+        last_seen_at: r.get(5)?,
+        expires_at: r.get(6)?,
+    })
+}
+
 fn get_meta(tx: &Transaction, key: &str) -> rusqlite::Result<Option<String>> {
     tx.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()
@@ -623,6 +736,10 @@ fn setup_connection(conn: &Connection, busy: Duration) -> Result<(), MoiraError>
 /// opening a fresh database at once apply each migration once.
 fn migrate(conn: &mut Connection) -> Result<(), MoiraError> {
     let latest = MIGRATIONS.len() as i64;
+    let known: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)?;
+    if known == latest {
+        return Ok(());
+    }
     let tx = begin_write(conn).map_err(db)?;
     let current: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)?;
     if current > latest {
@@ -909,6 +1026,46 @@ mod tests {
         assert_eq!(holder.meta_get("k").unwrap(), None);
         waiter.meta_set("k", "v").unwrap();
         assert_eq!(holder.meta_get("k").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn a_read_only_registry_cannot_write() {
+        let d = dir();
+        drop(Registry::create(d.path()).unwrap());
+        let mut ro = Registry::open_read_only(d.path()).unwrap();
+        assert!(ro.meta_set("k", "v").is_err());
+        assert!(ro
+            .put_right(&Right {
+                identity: big(),
+                path: "p".into(),
+                scope: "s".into(),
+                origin: Origin::Grant,
+                created_at: 1,
+                last_seen_at: 1,
+                expires_at: 2,
+            })
+            .is_err());
+        assert_eq!(ro.meta_get("k").unwrap(), None);
+    }
+
+    #[test]
+    fn a_read_only_open_refuses_a_schema_that_is_not_the_current_one_without_migrating() {
+        let d = dir();
+        drop(Registry::create(d.path()).unwrap());
+        let conn = Connection::open(d.path().join(DB_FILE)).unwrap();
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        drop(conn);
+        let err = Registry::open_read_only(d.path()).err().expect("must refuse");
+        assert!(err.message().contains("schema version 0"), "{}", err.message());
+        let conn = Connection::open(d.path().join(DB_FILE)).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 0);
+    }
+
+    #[test]
+    fn a_read_only_open_of_a_missing_database_is_the_db_error() {
+        let d = dir();
+        assert_eq!(Registry::open_read_only(d.path()).err().unwrap().code(), Code::Db);
     }
 
     #[test]

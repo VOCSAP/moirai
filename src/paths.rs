@@ -66,7 +66,7 @@ fn guard_home(home: &Path, folders: &dyn FolderSource) -> Result<(), MoiraError>
 
 /// Whether `dir`, or its nearest existing ancestor, is `base` or inside it,
 /// decided by object identity.
-fn is_under(dir: &Path, base: &Path) -> Result<bool, MoiraError> {
+pub(crate) fn is_under(dir: &Path, base: &Path) -> Result<bool, MoiraError> {
     let text = |p: &Path| p.to_str().map(str::to_string);
     let bad = || MoiraError::new(Code::Config, "a folder path is not valid UTF-8");
     let mut cur = Some(path::normalize(&text(dir).ok_or_else(bad)?, Path::new("")).map_err(MoiraError::from)?);
