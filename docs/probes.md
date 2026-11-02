@@ -134,7 +134,7 @@ Conséquences pour la tranche B :
 - la création d'un dossier parent par `Write` n'est visible que par comparaison avec l'état noté au `Pre` (premier ancêtre absent), comme le prévoit le § 6.1 du plan ;
 - `MultiEdit` n'existe pas dans Claude Code 2.1.314 : aucun payload n'a pu être mesuré. Le matcher peut le garder sans effet.
 
-Reste à mesurer : l'échec à l'exécution d'`Edit` et de `NotebookEdit`, `is_interrupt: true`, `PowerShell` en arrière-plan ou en timeout, les lots d'appels parallèles d'écriture, et le comportement sans `CLAUDE_CODE_USE_POWERSHELL_TOOL`.
+Reste à mesurer : `PowerShell` en arrière-plan ou en timeout, et le comportement sans `CLAUDE_CODE_USE_POWERSHELL_TOOL`. L'échec à l'exécution d'`Edit` et de `NotebookEdit` et les lots d'appels parallèles d'écriture sont mesurés au § 7 ; `is_interrupt: true` y est consigné comme non obtenu.
 
 ## 6. Un serveur détaché survit à l'appel d'outil Bash qui l'a lancé
 
@@ -153,3 +153,58 @@ Sonde jetable (hors dépôt) : `launch` met `HANDLE_FLAG_INHERIT` à 0 sur les t
 | Seconde exécution, appel 3 (lancé après la fin de l'appel 2) : `tasklist` puis `curl` | le processus existe, `ok`, code de sortie 0 ; la sonde est ensuite arrêtée par son pid |
 
 Conséquence : le lanceur peut rendre la main aussitôt et le serveur reste joignable après l'appel. Le test de bout en bout du lot (`binary::the_launcher_starts_one_detached_server_and_stop_ends_it`) vérifie la fin de flux sur de vrais tubes ; sans la mise en non-héritage des poignées standard il dépasse son délai (mesuré : `the command and its pipes ended: Timeout`).
+
+## 7. Environnement et cwd du processus hook, payloads de session, restes du § 5
+
+`MESURÉ` le 2026-11-02, Claude Code 2.1.314, même méthode que le § 5 : hooks d'enregistrement sur `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SessionEnd`, `UserPromptSubmit` et `SessionStart`, dans un dossier jetable neuf avec ses propres réglages de projet, session lancée par `claude -p --setting-sources project --permission-mode acceptEdits`. Chaque appel de hook a écrit un fichier : payload stdin brut, cwd du processus, noms des variables `CLAUDE*`, valeur de `CLAUDE_CODE_SESSION_ID`, `CLAUDECODE` et `CLAUDE_CODE_ENTRYPOINT`. Le lanceur a retiré de l'environnement de la session sondée toutes les variables `CLAUDE*` héritées (sinon on mesure la valeur du lanceur) ; l'identifiant relevé dans les hooks différait de celui du lanceur. 77 fichiers sur 6 sessions retenues, toutes en `-p` : l'entrée est `sdk-cli`, une session interactive n'a pas été mesurée.
+
+### Identifiant de session et cwd
+
+| Mesure | Résultat |
+|---|---|
+| `CLAUDE_CODE_SESSION_ID`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT` dans l'environnement du hook | présentes aux 8 événements, y compris `SessionEnd` ; `CLAUDECODE=1`, `CLAUDE_CODE_ENTRYPOINT=sdk-cli` |
+| `CLAUDE_CODE_SESSION_ID` contre `session_id` du payload | égaux dans les 77 enregistrements |
+| cwd du processus hook contre `cwd` du payload | égaux dans les 77 enregistrements (le dossier du projet) |
+| Noms `CLAUDE*` de l'environnement d'un hook | `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_EFFORT`, `CLAUDE_ENV_FILE`, `CLAUDE_PID`, `CLAUDE_PROJECT_DIR` |
+
+Le jeu de noms varie selon l'événement : `CLAUDE_ENV_FILE` n'existe qu'à `SessionStart`, `CLAUDE_EFFORT` manque à `SessionStart`, à `UserPromptSubmit` et à `SessionEnd`, `CLAUDE_CODE_MESSAGING_SOCKET` et `CLAUDE_CODE_MESSAGING_TOKEN` manquent à `SessionEnd`. Les trois variables de la question (`CLAUDE_CODE_SESSION_ID`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`) sont présentes partout.
+
+Le cwd de Bash n'a pas pu être déplacé. Dans trois sessions, un `cd sub` (seul, ou suivi de `pwd` dans le même appel) a bien changé le dossier pendant l'appel, puis chaque appel a rendu `Shell cwd was reset to <dossier du projet>` dans `tool_response.stderr`, y compris avec `--add-dir` sur `sub`. Le `pwd` suivant, un `Write` de chemin relatif et les hooks ont tous vu le dossier du projet : payload `cwd` et cwd du processus hook n'ont jamais quitté la racine. La cause de la remise à zéro n'a pas été cherchée ; le cas « le cwd Bash persiste et le hook le suit » n'a donc **pas été mesuré**.
+
+### Payloads de session
+
+Champs communs (en plus de ceux du § 4) : `session_id`, `transcript_path`, `cwd`, `hook_event_name`. Les événements de session ne portent ni `tool_use_id` ni `tool_name`.
+
+| Événement | Champs propres | Valeurs vues |
+|---|---|---|
+| `SessionStart` | `source` | `"startup"` ; ni `prompt_id` ni `permission_mode` |
+| `UserPromptSubmit` | `prompt_id`, `permission_mode`, `prompt` | `prompt` en clair |
+| `Stop` | `prompt_id`, `permission_mode`, `effort` (`{level}`), `stop_hook_active`, `last_assistant_message`, `background_tasks` (`[]`), `session_crons` (`[]`) | `stop_hook_active: false` ; `true` à la relance forcée par un hook `Stop` qui a répondu `{"decision":"block"}` |
+| `SessionEnd` | `prompt_id`, `reason` | `"other"` dans tous les cas obtenus (fin normale, arrêt par Ctrl-Break) ; les autres valeurs n'ont pas été provoquées |
+
+`Stop` n'est pas émis quand un hook `PreToolUse` répond `{"continue": false}` (voir plus bas), alors que `SessionEnd` l'est.
+
+### Restes du § 5
+
+| Cas | Pre | PostToolUse | PostToolUseFailure | PostToolBatch |
+|---|---|---|---|---|
+| `Edit` sur un fichier en lecture seule (passe la validation après `Read`) | oui | non | oui : `error: "EPERM: operation not permitted, rename '<fichier>.tmp.<pid>.<hex>' -> '<fichier>'"`, `is_interrupt: false`, `duration_ms` | oui (chaîne = `error`) |
+| `Write` sur un fichier en lecture seule | oui | non | oui, même `error` | oui (chaîne = `error`) |
+| `NotebookEdit` sur un notebook en lecture seule (passe la validation après `Read`) | oui | **oui** : `tool_response.error` vaut le même `EPERM`, `original_file` et `updated_file` valent `""` | non | oui (chaîne = `error`) |
+
+`Edit`, `Write` et `NotebookEdit` écrivent un fichier temporaire voisin puis le renomment sur l'original ; c'est ce renommage qui échoue sur un fichier en lecture seule, et aucun fichier `.tmp` n'est resté dans le dossier. Pour `NotebookEdit`, l'échec d'exécution n'arrive **pas** en `PostToolUseFailure` : seul `tool_response.error` non vide le distingue d'un succès (§ 5 : `""` en cas de succès).
+
+Lot de quatre `Write` demandés dans un seul message (`p1`, `p2`, un fichier en lecture seule, `p3`) : le modèle a bien émis un lot unique, `PostToolBatch.tool_calls` en compte quatre dans l'ordre demandé, mais l'exécution est **sérialisée**. Ordre d'arrivée mesuré : Pre1, Post1, Pre2, Post2, Pre3, PostToolUseFailure3, Pre4, Post4, puis un seul `PostToolBatch` (entre 0,4 et 0,8 s d'un `Pre` au suivant). Une fenêtre se ferme donc avant que la suivante s'ouvre pour les écritures ; § 4 a vu l'inverse sur deux `Bash` parallèles, d'où l'obligation de rester sur la clé `(session_id, tool_use_id)`.
+
+`is_interrupt: true` : **non mesuré**. Aucune des voies essayées ne l'a produit :
+- un Ctrl-Break envoyé au processus pendant un appel `Bash` de 45 s : le processus s'arrête en environ 2 s, `SessionEnd` (`reason: "other"`) est émis, mais ni `PostToolUseFailure` ni `PostToolBatch` ni `Stop` ;
+- un hook `PreToolUse` qui répond `{"continue": false}` : l'appel `Bash` a quand même été exécuté (`PostToolUse` reçu, `interrupted: false`), la session s'est arrêtée ensuite, sans `PostToolBatch` ni `Stop`.
+
+Une interruption par l'utilisateur dans une session interactive n'est pas atteignable en `-p`. Un arrêt du processus pendant un appel laisse une fenêtre ouverte sans Post ni Batch. Ces essais d'interruption viennent de sessions distinctes des 6 sessions comptées plus haut.
+
+Conséquences pour la tranche B :
+- **`moira hook` doit prendre `session_id` et `cwd` dans le payload stdin**, pas dans l'environnement ni dans le cwd du processus. Dans les 77 enregistrements les deux sources sont égales, donc la mesure ne montre aucune divergence aujourd'hui ; le payload est néanmoins présent à tous les événements, alors que le jeu de variables d'environnement varie d'un événement à l'autre et que le cwd du processus hook n'a été observé qu'à la racine du projet. `moira rm` lit l'environnement et son propre cwd (`resolve_with`) : si le cwd d'un appel Bash pouvait différer de celui du projet, le hook et `rm` verraient deux portées. Ce cas n'a pas pu être produit (cwd Bash remis à zéro à chaque appel) : il reste ouvert, et la parade est de fermer sur toute divergence mesurable plutôt que de supposer l'égalité ;
+- les trois variables `CLAUDE_CODE_SESSION_ID`, `CLAUDECODE` et `CLAUDE_CODE_ENTRYPOINT` sont présentes dans l'environnement d'un hook sous `-p`. L'environnement d'un processus lancé par l'outil `Bash`, celui de `moira rm`, n'a **pas** été relevé par cette sonde : que `rm` y lise le même `CLAUDE_CODE_SESSION_ID` que le `session_id` du payload est une déduction, à mesurer avant l'activation des hooks ;
+- l'échec d'exécution de `Edit` et `Write` arrive en `PostToolUseFailure` et ferme la fenêtre sans droit ; celui de `NotebookEdit` arrive en `PostToolUse` avec `tool_response.error` non vide : le hook doit tester ce champ avant d'accorder un droit, sinon un échec serait pris pour un succès ;
+- les écritures d'un lot sont sérialisées avec leurs Pre et Post entrelacés, mais le `PostToolBatch` unique n'arrive qu'après le dernier : on ne s'en sert que comme filet pour les fenêtres sans Post (refus, permission) ;
+- une session arrêtée pendant un appel (Ctrl-Break) ne produit ni Post ni Batch : une fenêtre peut rester ouverte. Avec `continue: false`, le Post arrive mais pas le Batch. La fermeture des fenêtres orphelines (§ 6.3 du plan) doit s'appuyer sur `SessionEnd` ou sur l'expiration, jamais sur l'espoir d'un Post.
