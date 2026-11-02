@@ -251,6 +251,27 @@ pub fn decide(snap: &Snapshot, after: &Measure) -> Decision {
     }
 }
 
+/// The folder holding the observed file and the identity of that folder and of
+/// each of its ancestors, nearest first, all read by handle. A path through a
+/// link, an ancestor that is itself a reparse point, or a folder that is not
+/// the one the Pre noted, is an error.
+pub fn holder_chain(snap: &Snapshot) -> Result<(WinPath, Vec<Identity>), MoiraError> {
+    let holder = declared(&snap.target)?.parent().ok_or_else(|| fail("the observed file has no parent"))?;
+    let folder = plain_folder(&holder)?;
+    if snap.parent.as_deref().is_some_and(|noted| hex(&folder.identity) != noted) {
+        return Err(fail(format!(
+            "the folder holding {} is no longer the one seen at the Pre",
+            escape(snap.target.as_str())
+        )));
+    }
+    let chain = ancestry::chain(&folder.final_path)?;
+    if chain.iter().any(|r| r.reparse_tag.is_some()) {
+        return Err(fail(format!("{} has an ancestor that is a reparse point", escape(holder.as_str()))));
+    }
+    let ids = std::iter::once(&folder).chain(&chain).map(|r| r.identity).collect();
+    Ok((folder.final_path, ids))
+}
+
 /// The folder a decision gives a right on, once the location mode and every
 /// protection have been applied; `None` grants nothing. Read only.
 pub fn resolve_unit(
@@ -438,6 +459,20 @@ mod tests {
         std::fs::rename(root.join("d"), root.join("old")).unwrap();
         put_file(&target);
         assert!(measure(&s).is_err());
+    }
+
+    #[test]
+    fn the_holder_chain_refuses_a_folder_other_than_the_one_the_pre_noted() {
+        let (_d, root) = temp();
+        let target = root.join("d").join("f.txt");
+        put_file(&target);
+        let s = snapshot(target.to_str().unwrap(), now_filetime()).unwrap();
+        let (holder, ids) = holder_chain(&s).unwrap();
+        assert_eq!(holder.as_str(), root.join("d").to_str().unwrap());
+        assert_eq!(hex(&ids[0]), s.parent.clone().unwrap());
+        std::fs::rename(root.join("d"), root.join("old")).unwrap();
+        put_file(&target);
+        assert!(holder_chain(&s).is_err());
     }
 
     fn put_file(p: &Path) {

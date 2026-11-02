@@ -10,7 +10,7 @@ Principes : un binaire one-shot lancé à chaque appel d'outil, sans démon ni r
 
 ## Statut
 
-Tranche A livrée : résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`. Tranche B2 livrée : `moira hook` tient les fenêtres Pre/Post des outils d'écriture et accorde un droit (origine `hook`) sur ce que le disque montre entre le Pre et le Post, jamais sur la foi de l'événement ; les autres droits naissent de `mktemp` ou de `grant`. Prochaines étapes (voir le plan, § Lots) : B3 (renouvellement des droits couvrants, expiration), tranche C (observation Bash/PowerShell), puis adaptation du garde de suppression et lot d'activation.
+Tranche A livrée : résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`. Tranche B3 livrée : `moira hook` tient les fenêtres Pre/Post des outils d'écriture, accorde un droit (origine `hook`) et prolonge de 24 h les droits valides du scope qui couvrent le fichier écrit, sur ce que le disque montre entre le Pre et le Post, jamais sur la foi de l'événement ; un droit expiré n'est jamais réactivé ; les autres droits naissent de `mktemp` ou de `grant`. Prochaines étapes (voir le plan, § Lots) : tranche C (observation Bash/PowerShell), puis adaptation du garde de suppression et lot d'activation.
 
 Mesures de lancement : [`docs/measures.md`](docs/measures.md). Elles varient avec la charge du poste : selon les générations, la cible de latence de `rm` sur 10 fichiers est tenue ou dépassée.
 

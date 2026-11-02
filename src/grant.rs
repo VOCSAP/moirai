@@ -77,10 +77,10 @@ pub fn run(ctx: &Context, dir: &str, session: Option<&str>) -> Result<String, Fa
     // folder and the scope as they resolved, not as they were typed.
     let lifting = revocations.iter().filter(|v| lifted_by_this(v)).count();
     let effect = if lifting == 0 {
-        "lets that scope delete this folder and everything in it with moira for 24 hours".to_string()
+        "lets that scope delete this folder and everything in it with moira until 24 hours after the last write moira observes in it, or 24 hours from now if none".to_string()
     } else {
         format!(
-            "lets that scope delete this folder and everything in it with moira for 24 hours, and lifts {lifting} revocation(s) on it"
+            "lets that scope delete this folder and everything in it with moira until 24 hours after the last write moira observes in it, or 24 hours from now if none, and lifts {lifting} revocation(s) on it"
         )
     };
     let shown = Action {

@@ -138,6 +138,7 @@ const LS: &str = "`ls`";
 const HOOK_PRE: &str = "`hook PreToolUse`, Write payload";
 const HOOK_POST: &str = "`hook PostToolUse`, Write payload";
 const HOOK_POST_GRANT: &str = "`hook PostToolUse`, Write that created a folder (right granted)";
+const HOOK_POST_RENEW: &str = "`hook PostToolUse`, Write of a new file in a folder with a valid right (right renewed)";
 /// The `rm` rows of 10 files, with how the paragraph names each.
 const RM_10: [(&str, &str); 3] = [
     ("`rm`, deletion mode, 10 files, beside the parent", "en mode suppression, à côté du parent"),
@@ -288,6 +289,24 @@ fn launch_times() {
     let granted = run(&rig, &[os("ls")]).1.lines().filter(|l| l.contains("\thook\t")).count();
     assert_eq!(granted, LAUNCHES, "every sampled Post granted its folder");
 
+    let renewed = PathBuf::from(mktemp_in(&rig, &rig.plain).to_str().unwrap().replace('/', "\\"));
+    let db = rusqlite::Connection::open(rig.home.join("moira.db")).unwrap();
+    db.execute("UPDATE rights SET last_seen_at = 0 WHERE path = ?1", [renewed.to_str().unwrap()]).unwrap();
+    let mut renew_n = 0u32;
+    rows.push(sample(HOOK_POST_RENEW, || {
+        renew_n += 1;
+        let id = format!("toolu_renew_{renew_n}");
+        let file = renewed.join(format!("renewed-{renew_n}.txt"));
+        hook_on(&rig, "PreToolUse", &id, &file);
+        std::fs::write(&file, "x").unwrap();
+        hook_on(&rig, "PostToolUse", &id, &file)
+    }));
+    let seen: i64 = db
+        .query_row("SELECT last_seen_at FROM rights WHERE path = ?1", [renewed.to_str().unwrap()], |r| r.get(0))
+        .unwrap();
+    assert!(seen > 0, "the sampled Posts renewed the right of their folder");
+    drop(db);
+
     let mut doc = String::from(
         "# Mesures de lancement\n\n\
          Produit par `tests/measures.rs` (test ignoré), sur le binaire de release compilé avec `test-hooks`. \
@@ -297,7 +316,9 @@ fn launch_times() {
          que le binaire installé ne paie pas. Les lignes `hook` lancent `moira hook <événement>` avec, sur stdin, la \
          charge utile d'un appel `Write` (environ 4 Ko) ; le temps inclut son écriture, et `PostToolUse` ferme la \
          fenêtre qu'un `PreToolUse` non mesuré vient d'ouvrir. La ligne « right granted » mesure un `PostToolUse` \
-         qui constate la création d'un dossier et inscrit le droit dans `moira.db`.\n\n\
+         qui constate la création d'un dossier et inscrit le droit dans `moira.db` ; la ligne « right renewed » \
+         mesure un `PostToolUse` qui constate un nouveau fichier dans un dossier déjà couvert par un droit valide \
+         et en prolonge l'échéance dans `moira.db`.\n\n\
          Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution \
          du scope, moins de 25 ms avec la table `sessions`.\n\n",
     );

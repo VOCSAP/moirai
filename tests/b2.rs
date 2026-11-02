@@ -538,7 +538,7 @@ fn a_path_under_a_revocation_grants_nothing() {
 }
 
 #[test]
-fn an_existing_right_is_left_as_it_is_whatever_its_state() {
+fn an_existing_right_is_never_granted_again_whatever_its_state() {
     let rig = Rig::new();
     let valid = (rig.at("touch/V"), real_now() + 3_600);
     let expired = (rig.at("touch/X"), 6_000);
@@ -565,6 +565,13 @@ fn an_existing_right_is_left_as_it_is_whatever_its_state() {
     let mut after = rig.rights();
     after.sort_by(|a, b| a.path.cmp(&b.path));
     before.sort_by(|a, b| a.path.cmp(&b.path));
+    let renewal = |rights: &mut Vec<Right>| {
+        let v = rights.iter_mut().find(|r| r.path.ends_with("\\V")).unwrap();
+        (v.last_seen_at, v.expires_at) = (0, 0);
+    };
+    assert!(after.iter().find(|r| r.path.ends_with("\\V")).unwrap().expires_at > valid.1, "a valid row is renewed");
+    renewal(&mut after);
+    renewal(&mut before);
     assert_eq!(after, before);
 }
 
@@ -841,7 +848,7 @@ fn a_post_that_would_find_the_right_already_there_writes_nothing() {
         origin: Origin::Grant,
         created_at: 5,
         last_seen_at: 5,
-        expires_at: real_now() + 3_600,
+        expires_at: 6,
         moved_in_floor: None,
     };
     Registry::open(&rig.home).unwrap().put_right(&existing).unwrap();

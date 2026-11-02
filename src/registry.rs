@@ -15,6 +15,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOCK_WRITE_STEP: i64 = 60;
 /// A clock this far behind the recorded maximum is refused.
 const CLOCK_BACKWARD_LIMIT: i64 = 300;
+/// Validity of a right after its last sighting.
+pub const RIGHT_SECS: i64 = 86_400;
 
 /// Append-only: entry `i` takes the database from version `i` to `i + 1`.
 /// An existing entry is never edited; a change goes in a new entry.
@@ -209,6 +211,15 @@ pub struct Revocation {
     pub scope: String,
     pub reason: String,
     pub created_at: i64,
+}
+
+/// What a Post observed: the folder holding the written file, with the
+/// identities of that folder and of its physical ancestors.
+pub struct Renewal<'a> {
+    pub scope: &'a str,
+    pub identities: &'a [Identity],
+    pub path: &'a str,
+    pub now: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,8 +422,13 @@ impl Registry {
     }
 
     /// Operator action: the recorded maximum becomes `now`, forward or backward.
+    /// No right stays valid for longer than a day from `now`: an expiry dated by
+    /// a clock that ran ahead does not outlive the reset.
     pub fn reset_clock(&mut self, now: i64) -> Result<(), MoiraError> {
-        self.meta_set("max_now", &now.to_string())
+        self.write(|tx| {
+            set_meta(tx, "max_now", &now.to_string())?;
+            tx.execute("UPDATE rights SET expires_at = ?1 WHERE expires_at > ?1", [now + RIGHT_SECS]).map(|_| ())
+        })
     }
 
     pub fn config_seen(&self) -> Result<Option<String>, MoiraError> {
@@ -607,22 +623,68 @@ impl Registry {
     }
 
     pub fn revocations(&self) -> Result<Vec<Revocation>, MoiraError> {
-        let mut st = self
-            .conn
-            .prepare("SELECT identity, path, scope, reason, created_at FROM revocations ORDER BY id")
-            .map_err(db)?;
-        let rows = st
-            .query_map([], |r| {
-                Ok(Revocation {
-                    identity: ident(r, 0)?,
-                    path: r.get(1)?,
-                    scope: r.get(2)?,
-                    reason: r.get(3)?,
-                    created_at: r.get(4)?,
-                })
-            })
-            .map_err(db)?;
-        rows.collect::<Result<_, _>>().map_err(db)
+        revocations_in(&self.conn).map_err(db)
+    }
+
+    /// One short transaction for what a Post observed: the right it earns,
+    /// inserted unless a row exists for its identity and scope, and the renewal.
+    /// `grant` carries the right with the identities of its folder and of that
+    /// folder's ancestors; a revocation of any scope covering them, read in this
+    /// transaction, stops the insertion.
+    /// Renewal extends to `now + 24 h` every right of `scope` that is still valid
+    /// (`expires_at > now`, the bound excluded) on one of `identities`, the
+    /// folder of the observed file and its physical ancestors. It never inserts,
+    /// never shortens, never touches `created_at`, and does nothing when a
+    /// revocation of any scope covers the observed folder or when `now` is
+    /// behind the recorded clock maximum: a clock that stepped back must not
+    /// bring a right that has expired in real time back to life.
+    pub fn put_and_renew(
+        &mut self,
+        grant: Option<(&Right, &[Identity])>,
+        renewal: Option<&Renewal>,
+    ) -> Result<(), MoiraError> {
+        self.write(|tx| {
+            let revocations = revocations_in(tx)?;
+            if let Some(r) = renewal {
+                let max_now: i64 = match get_meta(tx, "max_now")? {
+                    None => 0,
+                    Some(v) => v.parse().map_err(|_| {
+                        rusqlite::Error::FromSqlConversionFailure(0, Type::Text, "max_now is not an integer".into())
+                    })?,
+                };
+                if r.now >= max_now && guards::covering_revocation(&revocations, r.identities, r.path, &|_| false).is_none()
+                {
+                    for id in r.identities {
+                        tx.execute(
+                            "UPDATE rights SET last_seen_at = max(last_seen_at, ?3), expires_at = max(expires_at, ?4)
+                             WHERE scope = ?1 AND identity = ?2 AND expires_at > ?3",
+                            params![r.scope, id.to_bytes().as_slice(), r.now, r.now + RIGHT_SECS],
+                        )?;
+                    }
+                }
+            }
+            let grant = grant
+                .filter(|(g, chain)| guards::covering_revocation(&revocations, chain, &g.path, &|_| false).is_none())
+                .map(|(g, _)| g);
+            if let Some(g) = grant {
+                tx.execute(
+                    "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT (identity, scope) DO NOTHING",
+                    params![
+                        g.identity.to_bytes().as_slice(),
+                        g.path,
+                        g.scope,
+                        g.origin.as_str(),
+                        g.created_at,
+                        g.last_seen_at,
+                        g.expires_at,
+                        g.moved_in_floor
+                    ],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub fn put_scope(&mut self, s: &ScopeRow) -> Result<(), MoiraError> {
@@ -1037,6 +1099,20 @@ fn right_of_row(r: &Row) -> rusqlite::Result<Right> {
         expires_at: r.get(6)?,
         moved_in_floor: r.get(7)?,
     })
+}
+
+fn revocations_in(conn: &Connection) -> rusqlite::Result<Vec<Revocation>> {
+    let mut st = conn.prepare("SELECT identity, path, scope, reason, created_at FROM revocations ORDER BY id")?;
+    let rows = st.query_map([], |r| {
+        Ok(Revocation {
+            identity: ident(r, 0)?,
+            path: r.get(1)?,
+            scope: r.get(2)?,
+            reason: r.get(3)?,
+            created_at: r.get(4)?,
+        })
+    })?;
+    rows.collect()
 }
 
 fn get_meta(tx: &Transaction, key: &str) -> rusqlite::Result<Option<String>> {
@@ -1836,5 +1912,132 @@ mod tests {
         let d = dir();
         let mut r = Registry::create(d.path()).unwrap();
         assert_eq!(r.delete_trash("nope").unwrap_err().code(), Code::Partial);
+    }
+
+    fn held(n: u8, scope: &str, expires_at: i64) -> Right {
+        Right {
+            identity: Identity::new(1, [n; 16]),
+            path: format!(r"C:\r{n}"),
+            scope: scope.into(),
+            origin: Origin::Grant,
+            created_at: 10,
+            last_seen_at: 10,
+            expires_at,
+            moved_in_floor: None,
+        }
+    }
+
+    fn renew(r: &mut Registry, ids: &[u8], now: i64) {
+        let identities: Vec<Identity> = ids.iter().map(|n| Identity::new(1, [*n; 16])).collect();
+        r.put_and_renew(None, Some(&Renewal { scope: "s", identities: &identities, path: r"C:\r1\x", now })).unwrap();
+    }
+
+    fn expiry(r: &Registry, n: u8, scope: &str) -> (i64, i64, i64) {
+        let row = r.rights_of(&Identity::new(1, [n; 16])).unwrap().into_iter().find(|x| x.scope == scope).unwrap();
+        (row.created_at, row.last_seen_at, row.expires_at)
+    }
+
+    #[test]
+    fn a_renewal_extends_valid_rights_of_the_scope_on_the_chain_and_nothing_else() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        for right in [held(1, "s", 500), held(2, "s", 500), held(3, "s", 500), held(1, "other", 500)] {
+            r.put_right(&right).unwrap();
+        }
+        renew(&mut r, &[1, 2], 100);
+        assert_eq!(expiry(&r, 1, "s"), (10, 100, 100 + RIGHT_SECS));
+        assert_eq!(expiry(&r, 2, "s"), (10, 100, 100 + RIGHT_SECS));
+        assert_eq!(expiry(&r, 3, "s"), (10, 10, 500), "off the chain");
+        assert_eq!(expiry(&r, 1, "other"), (10, 10, 500), "another scope");
+        assert_eq!(r.rights().unwrap().len(), 4, "a renewal inserts nothing");
+    }
+
+    #[test]
+    fn a_renewal_never_shortens_and_never_reaches_a_right_at_or_past_its_expiry() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        for right in [held(1, "s", 100 + RIGHT_SECS + 5), held(2, "s", 100), held(3, "s", 99)] {
+            r.put_right(&right).unwrap();
+        }
+        renew(&mut r, &[1, 2, 3], 100);
+        assert_eq!(expiry(&r, 1, "s"), (10, 100, 100 + RIGHT_SECS + 5));
+        assert_eq!(expiry(&r, 2, "s"), (10, 10, 100), "expiry instant: the bound is excluded");
+        assert_eq!(expiry(&r, 3, "s"), (10, 10, 99));
+    }
+
+    #[test]
+    fn a_revocation_of_any_scope_on_the_chain_or_above_the_path_stops_the_renewal() {
+        for rev in [revocation(Identity::new(1, [2; 16]), r"C:\elsewhere"), revocation(Identity::new(1, [9; 16]), r"C:\r1")] {
+            let d = dir();
+            let mut r = Registry::create(d.path()).unwrap();
+            r.put_right(&held(1, "s", 500)).unwrap();
+            r.put_revocation(&rev).unwrap();
+            renew(&mut r, &[1, 2], 100);
+            assert_eq!(expiry(&r, 1, "s"), (10, 10, 500), "{rev:?}");
+        }
+    }
+
+    #[test]
+    fn a_grant_and_a_renewal_of_one_post_land_in_one_commit() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.put_right(&held(1, "s", 500)).unwrap();
+        let ids = [Identity::new(1, [1; 16]), Identity::new(1, [4; 16])];
+        let new = held(4, "s", 100 + RIGHT_SECS);
+        r.put_and_renew(Some((&new, &ids[1..])), Some(&Renewal { scope: "s", identities: &ids, path: r"C:\r1\r4", now: 100 }))
+            .unwrap();
+        assert_eq!(expiry(&r, 1, "s").2, 100 + RIGHT_SECS);
+        assert_eq!(expiry(&r, 4, "s"), (10, 10, 100 + RIGHT_SECS));
+    }
+
+    #[test]
+    fn a_renewal_behind_the_recorded_clock_extends_nothing_and_never_moves_last_seen_back() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.put_right(&held(1, "s", 500)).unwrap();
+        r.put_right(&Right { last_seen_at: 90, ..held(2, "s", 500) }).unwrap();
+        r.reset_clock(200).unwrap();
+        renew(&mut r, &[1, 2], 150);
+        assert_eq!(expiry(&r, 1, "s"), (10, 10, 500));
+        r.reset_clock(100).unwrap();
+        renew(&mut r, &[1, 2], 100);
+        assert_eq!(expiry(&r, 1, "s"), (10, 100, 100 + RIGHT_SECS), "at the recorded maximum");
+        r.put_right(&Right { last_seen_at: 400, ..held(3, "s", 500) }).unwrap();
+        renew(&mut r, &[3], 100);
+        assert_eq!(expiry(&r, 3, "s"), (10, 400, 100 + RIGHT_SECS));
+    }
+
+    #[test]
+    fn a_revocation_written_before_the_commit_stops_the_insertion_of_the_right() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let ids = [Identity::new(1, [4; 16]), Identity::new(1, [1; 16])];
+        let new = held(4, "s", 100 + RIGHT_SECS);
+        r.put_revocation(&revocation(ids[1], r"C:\elsewhere")).unwrap();
+        r.put_and_renew(Some((&new, &ids)), None).unwrap();
+        assert!(r.rights().unwrap().is_empty(), "revoked ancestor");
+        let d2 = dir();
+        let mut r = Registry::create(d2.path()).unwrap();
+        r.put_revocation(&revocation(Identity::new(1, [9; 16]), r"C:\r4")).unwrap();
+        r.put_and_renew(Some((&new, &ids)), None).unwrap();
+        assert!(r.rights().unwrap().is_empty(), "revoked path above");
+        let d3 = dir();
+        let mut r = Registry::create(d3.path()).unwrap();
+        r.put_and_renew(Some((&new, &ids)), None).unwrap();
+        assert_eq!(r.rights().unwrap().len(), 1, "control");
+    }
+
+    #[test]
+    fn a_clock_reset_brings_back_every_expiry_dated_beyond_a_day_from_the_new_now() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        for right in [held(1, "s", 1_000 + 10 * RIGHT_SECS), held(2, "s", 1_000 + RIGHT_SECS), held(3, "s", 700)] {
+            r.put_right(&right).unwrap();
+        }
+        r.reset_clock(1_000).unwrap();
+        assert_eq!(expiry(&r, 1, "s").2, 1_000 + RIGHT_SECS);
+        assert_eq!(expiry(&r, 2, "s").2, 1_000 + RIGHT_SECS);
+        assert_eq!(expiry(&r, 3, "s").2, 700);
+        assert_eq!(r.max_now().unwrap(), 1_000);
     }
 }

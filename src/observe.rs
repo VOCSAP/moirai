@@ -16,11 +16,10 @@ use crate::cli::{Context, Failure};
 use crate::config;
 use crate::error::{escape, Code, MoiraError};
 use crate::protect::ProtectSet;
-use crate::registry::{Origin, Registry, Right};
+use crate::guards;
+use crate::registry::{Origin, Registry, Renewal, Right, RIGHT_SECS};
 use crate::scope::{self, GitProgram};
 use crate::windows::{self, NewWindow, Post, State, Window, WindowStore};
-
-const RIGHT_SECS: i64 = 86_400;
 
 const EVENTS: [&str; 8] = [
     "PreToolUse",
@@ -221,10 +220,11 @@ fn declared_path(p: &Payload) -> Result<&str, MoiraError> {
         .ok_or_else(|| rejected(format!("the payload declares no {key}")))
 }
 
-/// Turns a window this Post closed into a right, when the disk shows a change
-/// that earns one. Nothing is written to the main database before a unit is
-/// known; the session is committed before the right, which goes under the
-/// scope the commit returns.
+/// Turns a window this Post closed into a right and into the renewal of the
+/// rights covering the written file, when the disk shows a change. Nothing is
+/// written to the main database before one of the two is known; the session is
+/// committed first, and both go under the scope the commit returns, in one
+/// transaction.
 fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), MoiraError> {
     let Some(text) = w.snapshot.as_deref() else { return Ok(()) };
     let snap: Snapshot = serde_json::from_str(text).map_err(|_| rejected("the snapshot of the window is unreadable"))?;
@@ -244,12 +244,23 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
     if !dirs.db_file().is_file() {
         return Err(MoiraError::new(Code::Db, "no moira database yet: no right is granted"));
     }
+    let (holder, ids) = acquire::holder_chain(&snap)?;
+    let holder = holder.as_str();
     let seen = Registry::open_read_only(&dirs.db_dir)?;
     seen.check_clock(ctx.now)?;
     let loaded = config::load_read_only(ctx.folders, &dirs, &seen)?;
     let protect = ProtectSet::build(&loaded, &seen, &dirs)?;
     let revocations = seen.revocations()?;
-    if acquire::resolve_unit(&decision, &loaded, &protect, &revocations)?.is_none() {
+    let rights = seen.rights()?;
+    let renewable = guards::covering_revocation(&revocations, &ids, holder, &|_| false).is_none()
+        && ctx.now >= seen.max_now()?;
+    let covered = |scope: Option<&str>| {
+        renewable
+            && rights
+                .iter()
+                .any(|r| r.expires_at > ctx.now && ids.contains(&r.identity) && scope.is_none_or(|s| r.scope == s))
+    };
+    if acquire::resolve_unit(&decision, &loaded, &protect, &revocations)?.is_none() && !covered(None) {
         return Ok(());
     }
     // Everything the write below would refuse is refused here, on a read-only
@@ -257,8 +268,11 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
     // is protected as it will be once recorded.
     let resolved = scope::resolve_payload(&seen, session, &cwd, &ctx.env, &GitProgram::system)?;
     let protect = ProtectSet::build_with(&loaded, &seen, &dirs, resolved.unrecorded())?;
-    let Some(unit) = acquire::resolve_unit(&decision, &loaded, &protect, &revocations)? else { return Ok(()) };
-    if seen.rights_of(&unit.identity)?.iter().any(|r| r.scope == resolved.key) {
+    let earns = match acquire::resolve_unit(&decision, &loaded, &protect, &revocations)? {
+        Some(unit) => !seen.rights_of(&unit.identity)?.iter().any(|r| r.scope == resolved.key),
+        None => false,
+    };
+    if !earns && !covered(Some(&resolved.key)) {
         return Ok(());
     }
     drop(seen);
@@ -270,18 +284,27 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
     // Rebuilt after the commit: a repository seen for the first time now protects its root.
     let protect = ProtectSet::build(&loaded, &registry, &dirs)?;
     let revocations = registry.revocations()?;
-    let Some(unit) = acquire::resolve_unit(&decision, &loaded, &protect, &revocations)? else { return Ok(()) };
-    registry.put_right_if_absent(&Right {
-        identity: unit.identity,
-        path: unit.final_path.as_str().to_string(),
-        scope: scope.key,
-        origin: Origin::Hook,
-        created_at: ctx.now,
-        last_seen_at: ctx.now,
-        expires_at: ctx.now + RIGHT_SECS,
-        moved_in_floor: matches!(decision, Decision::Creation(_)).then_some(snap.opened as i64),
-    })?;
-    Ok(())
+    let unit = if earns { acquire::resolve_unit(&decision, &loaded, &protect, &revocations)? } else { None };
+    // The unit is the holder folder or one of its ancestors: its chain is the
+    // tail of the holder's. A unit outside it is not granted.
+    let new_right = unit.and_then(|unit| {
+        let from = ids.iter().position(|i| *i == unit.identity)?;
+        let right = Right {
+            identity: unit.identity,
+            path: unit.final_path.as_str().to_string(),
+            scope: scope.key.clone(),
+            origin: Origin::Hook,
+            created_at: ctx.now,
+            last_seen_at: ctx.now,
+            expires_at: ctx.now + RIGHT_SECS,
+            moved_in_floor: matches!(decision, Decision::Creation(_)).then_some(snap.opened as i64),
+        };
+        Some((right, &ids[from..]))
+    });
+    registry.put_and_renew(
+        new_right.as_ref().map(|(r, chain)| (r, *chain)),
+        Some(&Renewal { scope: &scope.key, identities: &ids, path: holder, now: ctx.now }),
+    )
 }
 
 /// `None` when no window was ever opened: there is then nothing to close.
