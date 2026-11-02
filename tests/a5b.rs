@@ -229,7 +229,11 @@ impl World {
     fn incremental(&self, now: i64) {
         let confirmer = Record::new(true);
         let ctx = self.context(&confirmer, now, Some("incremental_unbounded"), &session_env(), &operator_chain);
-        moira::purge::incremental(&ctx, std::time::Instant::now());
+        // The fault is compiled out without `test-hooks`, which leaves the
+        // 200 ms budget in force; a start an hour ahead keeps the budget out of
+        // reach in both builds, whatever the load of the parallel tests.
+        let just_started = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        moira::purge::incremental(&ctx, just_started);
     }
     /// The same, when the process has already run past its budget.
     fn incremental_past_the_budget(&self) {

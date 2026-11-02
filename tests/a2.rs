@@ -1,6 +1,9 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::sync::{RwLock, RwLockReadGuard};
 
 use moira::config::{self, Mode, Source, TrashPolicy};
 use moira::startup;
@@ -66,6 +69,28 @@ impl FolderSource for Fake {
     }
 }
 
+/// A `subst` drive is visible to the whole logon session and every
+/// `ProtectSet::build` enumerates the drives, so the test that creates one
+/// holds this for writing and every other world holds it for reading.
+static DRIVES: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    static HELD: RefCell<Weak<RwLockReadGuard<'static, ()>>> = const { RefCell::new(Weak::new()) };
+}
+
+/// One read guard per test thread, shared by its worlds: a second `read()` on a
+/// thread that already holds one deadlocks once a writer is queued.
+fn shared_drives() -> Rc<RwLockReadGuard<'static, ()>> {
+    HELD.with(|held| {
+        if let Some(guard) = held.borrow().upgrade() {
+            return guard;
+        }
+        let guard = Rc::new(DRIVES.read().unwrap_or_else(|e| e.into_inner()));
+        *held.borrow_mut() = Rc::downgrade(&guard);
+        guard
+    })
+}
+
 /// `reg` comes before `sb`: fields drop in order, and the database files must
 /// be closed before the sandbox folder is removed.
 struct World {
@@ -73,6 +98,7 @@ struct World {
     fake: Fake,
     dirs: Dirs,
     sb: Sandbox,
+    _drives: Option<Rc<RwLockReadGuard<'static, ()>>>,
 }
 
 impl World {
@@ -92,6 +118,13 @@ impl World {
 }
 
 fn world() -> World {
+    World {
+        _drives: Some(shared_drives()),
+        ..world_without_drive_lock()
+    }
+}
+
+fn world_without_drive_lock() -> World {
     let sb = sandbox();
     let root = sb.root.clone();
     for d in ["profile/.claude", "temp", "app", "local", "cfg", "db"] {
@@ -109,7 +142,7 @@ fn world() -> World {
         db_dir: root.join("db"),
     };
     let reg = Registry::create(&dirs.db_dir).unwrap();
-    World { reg, fake, dirs, sb }
+    World { reg, fake, dirs, sb, _drives: None }
 }
 
 fn symlink_dir(link: &Path, target: &Path) -> bool {
@@ -1193,7 +1226,8 @@ impl Drop for SubstGuard {
 
 #[test]
 fn location_appearing_behind_a_subst_drive_is_refused() {
-    let mut w = world();
+    let _drives = DRIVES.write().unwrap_or_else(|e| e.into_inner());
+    let mut w = world_without_drive_lock();
     let victim = w.sb.root.join("x");
     std::fs::create_dir_all(victim.join("scratch")).unwrap();
     let Some(letter) = ('H'..='Z').rev().find(|c| !Path::new(&format!("{c}:\\")).exists()) else {
