@@ -208,3 +208,32 @@ Conséquences pour la tranche B :
 - l'échec d'exécution de `Edit` et `Write` arrive en `PostToolUseFailure` et ferme la fenêtre sans droit ; celui de `NotebookEdit` arrive en `PostToolUse` avec `tool_response.error` non vide : le hook doit tester ce champ avant d'accorder un droit, sinon un échec serait pris pour un succès ;
 - les écritures d'un lot sont sérialisées avec leurs Pre et Post entrelacés, mais le `PostToolBatch` unique n'arrive qu'après le dernier : on ne s'en sert que comme filet pour les fenêtres sans Post (refus, permission) ;
 - une session arrêtée pendant un appel (Ctrl-Break) ne produit ni Post ni Batch : une fenêtre peut rester ouverte. Avec `continue: false`, le Post arrive mais pas le Batch. La fermeture des fenêtres orphelines (§ 6.3 du plan) doit s'appuyer sur `SessionEnd` ou sur l'expiration, jamais sur l'espoir d'un Post.
+
+## 8. Identifiant de session à la reprise (`--resume`, `--continue`, `--fork-session`)
+
+`MESURÉ` le 2026-11-02, Claude Code 2.1.314, même méthode que les § 5 et § 7 : dossier jetable neuf avec ses propres réglages de projet, hooks d'enregistrement sur `SessionStart`, `UserPromptSubmit`, `Stop` et `SessionEnd`, sessions lancées par `claude -p --setting-sources project --permission-mode acceptEdits` après retrait de toutes les variables `CLAUDE*` héritées (aucune ne restait). Chaque appel de hook a enregistré le payload stdin brut et la valeur de `CLAUDE_CODE_SESSION_ID` ; le dossier de travail était le dossier jetable à chaque lancement. Cinq sessions `-p` successives dans le même dossier, 20 enregistrements. `claude --help` propose `--fork-session` (créer un nouvel identifiant à la reprise, avec `--resume` ou `--continue`).
+
+| Cas | Commande | `session_id` (payload) | `CLAUDE_CODE_SESSION_ID` | `source` de `SessionStart` | `transcript_path` |
+|---|---|---|---|---|---|
+| (a) | `claude -p "<prompt>"` | S1 | S1 | `"startup"` | T1, fichier `<S1>.jsonl` |
+| (b) | `claude -p --resume S1 "<prompt>"` | S1, **identique** | S1 | `"resume"` | T1, **identique** |
+| (c) | `claude -p --continue "<prompt>"` | S1, **identique** | S1 | `"resume"` | T1, **identique** |
+| (d1) | `claude -p --resume S1 --fork-session "<prompt>"` | S2, **nouveau** | S2 | `"fork"` | T2, **nouveau** (`<S2>.jsonl`) |
+| (d2) | `claude -p --continue --fork-session "<prompt>"` | S3, **nouveau** | S3 | `"fork"` | T3, **nouveau** (`<S3>.jsonl`) |
+
+Dans les 20 enregistrements, `session_id` du payload et `CLAUDE_CODE_SESSION_ID` sont égaux, aux quatre événements, y compris `SessionEnd`. Dans chaque session, `session_id` et `transcript_path` sont les mêmes aux quatre événements. Le payload de `SessionStart` ne porte aucun champ d'identifiant parent : après un `fork`, rien dans le payload ne relie S2 à S1.
+
+Précisions :
+- le cas (c) a repris S1 parce que S1 était alors la session la plus récente du dossier ; (d2) a été lancé après (d1) et a dupliqué la session la plus récente, c'est-à-dire S2 et non S1 (le transcript de S3 contient le prompt de (d1)) ;
+- une reprise ajoute au transcript existant : après les cinq lancements, le dossier des transcripts contient trois fichiers, un par identifiant distinct ;
+- `source` ne prend que trois valeurs ici (`startup`, `resume`, `fork`) ; d'autres valeurs éventuelles n'ont pas été provoquées.
+
+Non mesuré :
+- le mode interactif (`claude --resume` sans `-p`, ou `/resume` dans une session ouverte) : il n'est pas atteignable en `-p`. Rien n'autorise à conclure qu'il se comporte comme (b) ; la mesure se fait dans une session interactive ;
+- la reprise par nom de session (`-n`), `--from-pr`, `--session-id` imposé, et la reprise depuis un autre dossier que celui d'origine ;
+- la reprise après `/clear` ou après une compaction.
+
+Conséquences pour la tranche B :
+- un droit hors dépôt git, lié à la session (défaut du § 12.2 du plan), **survit à `--resume` et à `--continue` en `-p`** : l'identifiant ne change pas, donc la clé du droit reste valable tant que le droit n'est pas expiré ;
+- il **ne survit pas à `--fork-session`** : la session dupliquée porte un identifiant neuf, sans lien lisible avec l'ancien dans le payload. Un droit de session accordé avant le fork ne couvre pas la session forkée : c'est un refus fermé, pas une extension de droit ;
+- pour les reprises interactives la question reste ouverte (non mesurée) : supposer qu'elles gardent l'identifiant serait une déduction, pas une mesure.
