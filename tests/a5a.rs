@@ -1431,7 +1431,7 @@ fn a_deleting_row_recovery_cannot_finish_warns_each_call_and_restore_refuses_it_
         .insert_trash(&TrashRow {
             id: id.into(),
             trash_dir: now.identity,
-            object: Identity::new(now.identity.volume_serial(), [5; 16]),
+            object: now.identity,
             original_path: now.final_path.as_str().to_string(),
             parent: r(&w.temp()).identity,
             scope: format!("session:{SESSION_A}"),

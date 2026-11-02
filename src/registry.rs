@@ -924,6 +924,53 @@ impl Registry {
         })?;
         Registry::one_row(n, &row.id, "was not claimed by this restore")
     }
+
+    /// `moved`, or `purging` with a dead owner, to `purging` owned by `(pid, start)`,
+    /// only if the row still has the state and owner it was read with.
+    pub fn claim_for_purge(&mut self, row: &TrashRow, pid: i64, start: i64) -> Result<(), MoiraError> {
+        let n = self.write(|tx| {
+            tx.execute(
+                "UPDATE trash SET state = 'purging', owner_pid = ?5, owner_start = ?6
+                 WHERE id = ?1 AND state = ?2 AND owner_pid IS ?3 AND owner_start IS ?4",
+                params![row.id, row.state.as_str(), row.owner_pid, row.owner_start, pid, start],
+            )
+        })?;
+        Registry::one_row(n, &row.id, "was not in the state the purge read")
+    }
+
+    /// A purge that stopped before deleting anything gives the row back as `moved`, with the reason.
+    pub fn release_purge(&mut self, id: &str, pid: i64, start: i64, note: &str) -> Result<(), MoiraError> {
+        let n = self.write(|tx| {
+            tx.execute(
+                "UPDATE trash SET state = 'moved', owner_pid = NULL, owner_start = NULL, note = ?4
+                 WHERE id = ?1 AND state = 'purging' AND owner_pid = ?2 AND owner_start = ?3",
+                params![id, pid, start, note],
+            )
+        })?;
+        Registry::one_row(n, id, "was not claimed by this purge")
+    }
+
+    /// Records why a purge that had started deleting could not finish; the row stays `purging`.
+    pub fn note_purging(&mut self, id: &str, pid: i64, start: i64, note: &str) -> Result<(), MoiraError> {
+        let n = self.write(|tx| {
+            tx.execute(
+                "UPDATE trash SET note = ?4 WHERE id = ?1 AND state = 'purging' AND owner_pid = ?2 AND owner_start = ?3",
+                params![id, pid, start, note],
+            )
+        })?;
+        Registry::one_row(n, id, "was not claimed by this purge")
+    }
+
+    /// Records why a purge did not claim the row, which keeps the state and owner it was read with.
+    pub fn note_unclaimed(&mut self, row: &TrashRow, note: &str) -> Result<(), MoiraError> {
+        let n = self.write(|tx| {
+            tx.execute(
+                "UPDATE trash SET note = ?5 WHERE id = ?1 AND state = ?2 AND owner_pid IS ?3 AND owner_start IS ?4",
+                params![row.id, row.state.as_str(), row.owner_pid, row.owner_start, note],
+            )
+        })?;
+        Registry::one_row(n, &row.id, "was not in the state the purge read")
+    }
 }
 
 fn right_of_row(r: &Row) -> rusqlite::Result<Right> {

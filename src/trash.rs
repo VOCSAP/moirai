@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::io::{ErrorKind, Write};
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -10,13 +10,17 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, UNICODE_STRING};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
 };
-use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER};
+use windows_sys::Win32::Security::{
+    AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation, TokenUser,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    FileBasicInfo, GetFileInformationByHandleEx, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE,
+    FileBasicInfo, GetFileInformationByHandleEx, SetFileInformationByHandle, DELETE, FILE_ALL_ACCESS,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -348,6 +352,182 @@ pub(crate) fn entry_place(row: &TrashRow, original: &WinPath) -> Result<Option<W
     Ok(identity::open_by_id(&root, &row.trash_dir)?.map(|t| t.final_path.join_trusted(&row.id)))
 }
 
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+/// OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, and no INHERITED_ACE.
+const INHERIT_BOTH: u8 = 0x03;
+const SE_DACL_PROTECTED: u16 = 0x1000;
+const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+
+/// `create_dir` gives the folder the default owner of the token: the user, or
+/// Administrators for an elevated one. LocalSystem is accepted too.
+fn owner_is_acceptable(owner: &str, user: &str) -> bool {
+    owner == user || owner == LOCAL_SYSTEM_SID || owner == ADMINISTRATORS_SID
+}
+
+/// Whether the folder behind `h` carries exactly the DACL `create_dir` sets:
+/// protected, and two allow entries of full control inherited down, one for
+/// LocalSystem and one for the current user, and nothing else; and whether
+/// its owner is one `create_dir` produces.
+fn has_trash_dacl(h: &Handle) -> Result<bool, MoiraError> {
+    let unreadable = |what: &str| MoiraError::new(Code::Io, format!("cannot read the access list of the folder ({what})"));
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            h.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(unreadable(&format!("error {rc}")));
+    }
+    let verdict = (|| {
+        let (mut control, mut revision) = (0u16, 0u32);
+        if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+            return Err(unreadable("control bits"));
+        }
+        if control & SE_DACL_PROTECTED == 0 || dacl.is_null() {
+            return Ok(false);
+        }
+        let mut info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = size_of::<ACL_SIZE_INFORMATION>() as u32;
+        if unsafe { GetAclInformation(dacl, &mut info as *mut _ as *mut c_void, size, AclSizeInformation) } == 0 {
+            return Err(unreadable("entry count"));
+        }
+        if info.AceCount != 2 {
+            return Ok(false);
+        }
+        let mut seen = Vec::new();
+        for i in 0..info.AceCount {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
+                return Err(unreadable("entry"));
+            }
+            let header = unsafe { &*(ace as *const ACE_HEADER) };
+            let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags != INHERIT_BOTH || allowed.Mask != FILE_ALL_ACCESS {
+                return Ok(false);
+            }
+            let sid = unsafe { (ace as *const u8).add(offset_of!(ACCESS_ALLOWED_ACE, SidStart)) } as *mut c_void;
+            let mut text: *mut u16 = std::ptr::null_mut();
+            if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+                return Err(unreadable("subject"));
+            }
+            seen.push(wide_to_string(text));
+            unsafe { LocalFree(text as *mut c_void) };
+        }
+        let user = user_sid().map_err(|e| MoiraError::new(Code::Io, format!("cannot read the current user: {e}")))?;
+        if owner.is_null() {
+            return Ok(false);
+        }
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(owner, &mut text) } == 0 {
+            return Err(unreadable("owner"));
+        }
+        let owner_text = wide_to_string(text);
+        unsafe { LocalFree(text as *mut c_void) };
+        let mut wanted = [LOCAL_SYSTEM_SID.to_string(), user.clone()];
+        wanted.sort();
+        seen.sort();
+        Ok(seen == wanted && owner_is_acceptable(&owner_text, &user))
+    })();
+    unsafe { LocalFree(sd) };
+    verdict
+}
+
+/// The folder at the trash location of `letter`, as `adopt` requires it to be.
+fn adoptable(ctx: &Context, reg: &Registry, letter: char) -> Result<(WinPath, Resolved, Option<Identity>), MoiraError> {
+    let refused = |why: String| MoiraError::new(Code::NoTrash, why);
+    let root = WinPath::from_root(letter);
+    let path = location(ctx, &root)?;
+    match std::fs::symlink_metadata(path.to_extended()) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(refused(format!("there is no folder at {}; the next trash-mode `moira rm` creates the trash", escape(path.as_str()))))
+        }
+        Err(e) => return Err(refused(format!("cannot examine {}: {e}", escape(path.as_str())))),
+    }
+    input_chain::check(&path).map_err(|e| refused(e.message().to_string()))?;
+    let found = identity::open(&path).map_err(|e| refused(e.message().to_string()))?;
+    if found.kind != Kind::Directory || found.reparse_tag.is_some() {
+        return Err(refused(format!("{} is not a plain folder", escape(path.as_str()))));
+    }
+    let h = identity::open_handle(&path, FILE_READ_ATTRIBUTES | READ_CONTROL).map_err(|e| refused(e.message().to_string()))?;
+    let (attrs, _) = identity::attribute_tag(&h, &path)?;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 || identity::handle_identity(&h, &path)? != found.identity {
+        return Err(refused(format!("{} changed while it was examined", escape(path.as_str()))));
+    }
+    if !has_trash_dacl(&h)? {
+        return Err(refused(format!(
+            "{} does not carry the access list moira sets on the trash it creates (protected, full control for the \
+             current user and LocalSystem only); moira never changes an access list: move the folder away, and the \
+             next trash-mode `moira rm` creates a fresh trash",
+            escape(path.as_str())
+        )));
+    }
+    let serial = found.identity.volume_serial();
+    let known = reg.registered_trashes()?.into_iter().find(|(s, _)| *s == serial).map(|(_, i)| i);
+    if let Some(other) = known.filter(|k| *k != found.identity) {
+        if identity::open_by_id(&root, &other)?.is_some() {
+            return Err(refused(format!(
+                "another folder registered as the trash of {letter}: still exists; move this folder away, or remove the other one, \
+                 and the next trash-mode `moira rm` uses the registered trash"
+            )));
+        }
+    }
+    Ok((path, found, known))
+}
+
+/// Records an existing folder as the trash of a volume, and lists what it
+/// holds that no row accounts for. Operator only; every refusal comes before
+/// the code is asked for.
+pub fn adopt(ctx: &Context, drive: &str) -> Result<String, Failure> {
+    const ADOPT: &str = "trash adopt";
+    let refuse = |e: MoiraError| Failure::refused(drive, &e);
+    let letter = drive.chars().next().unwrap_or('C');
+    let (mut st, _dirs) = started(ctx, ADOPT)?;
+
+    let (path, found, _) = adoptable(ctx, &st.registry, letter).map_err(refuse)?;
+    let action = Action {
+        command: ADOPT.into(),
+        target: Some(path.as_str().to_string()),
+        scope: None,
+        effect: format!("records this folder as the trash of {drive}; children without a record are listed and never purged"),
+    };
+    ctx.confirmer.confirm(&action).map_err(refuse)?;
+    let (path, again, known) = adoptable(ctx, &st.registry, letter).map_err(refuse)?;
+    if again.identity != found.identity {
+        return Err(refuse(MoiraError::new(
+            Code::NoTrash,
+            format!("{} was replaced while the confirmation was pending", escape(path.as_str())),
+        )));
+    }
+    st.registry.register_trash(&found.identity, known.as_ref()).map_err(refuse)?;
+
+    let rows: std::collections::HashSet<String> =
+        st.registry.trash_rows().map_err(refuse)?.into_iter().filter(|r| r.trash_dir == found.identity).map(|r| r.id).collect();
+    let mut unrecorded: Vec<String> = std::fs::read_dir(path.to_extended())
+        .map_err(|e| Failure::internal(drive, &MoiraError::new(Code::Io, format!("cannot list {}: {e}", escape(path.as_str())))))?
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !rows.contains(n))
+        .collect();
+    unrecorded.sort();
+    let mut out = format!("adopted {} as the trash of {drive}\n", escape(path.as_str()));
+    for name in unrecorded {
+        out.push_str(&format!("unrecorded {}\n", escape(path.join_trusted(&name).as_str())));
+    }
+    Ok(out)
+}
+
 /// A row recovery cannot move again: intent or staged, with a reason noted.
 pub(crate) fn is_stuck(row: &TrashRow, notes: &std::collections::HashMap<String, String>) -> bool {
     matches!(row.state, TrashState::Intent | TrashState::Staged) && notes.contains_key(&row.id)
@@ -598,4 +778,20 @@ pub fn restore(ctx: &Context, id: &str) -> Result<String, Failure> {
         return Err(Failure::internal(id, &e));
     }
     Ok(format!("restored {} from {}\n", escape(original.as_str()), escape(&row.id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_user_localsystem_and_administrators_may_own_an_adopted_trash() {
+        let user = "S-1-5-21-1-2-3-1001";
+        for owner in [user, "S-1-5-18", "S-1-5-32-544"] {
+            assert!(owner_is_acceptable(owner, user), "{owner}");
+        }
+        for owner in ["S-1-5-19", "S-1-1-0", "S-1-5-21-1-2-3-1002", ""] {
+            assert!(!owner_is_acceptable(owner, user), "{owner}");
+        }
+    }
 }

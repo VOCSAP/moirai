@@ -12,12 +12,14 @@ use crate::folders::FolderSource;
 use crate::paths::Dirs;
 use crate::registry::Registry;
 use crate::render::{self, PathFormat};
-use crate::{grant, ls, mktemp, rm, startup, trash};
+use crate::{grant, ls, mktemp, purge, rm, startup, trash};
 
 pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|wsl]\n\
        moira rm [--] <path>...\n\
        moira trash ls [--all] [--json]\n\
        moira trash restore <id>\n\
+       moira trash adopt <letter>:\n\
+       moira purge\n\
        moira grant <dir> [--session <uuid>]\n\
        moira ls [--all] [--json]\n\
        moira config check | config accept\n\
@@ -95,6 +97,9 @@ pub enum Command {
     Ls { all: bool, json: bool },
     TrashLs { all: bool, json: bool },
     TrashRestore { id: String },
+    /// `drive` is a letter and a colon, in upper case.
+    TrashAdopt { drive: String },
+    Purge,
     ConfigCheck,
     ConfigAccept,
     DbInit,
@@ -135,6 +140,7 @@ impl Command {
         match self {
             Command::Grant { dir, .. } => Some(dir),
             Command::TrashRestore { id } => Some(id),
+            Command::TrashAdopt { drive } => Some(drive),
             Command::ConfigAccept => Some("config accept"),
             Command::DbInit => Some("db init"),
             Command::ClockReset => Some("clock reset"),
@@ -228,7 +234,17 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     Err(format!("{} is not a trash entry id (16 characters of a-z and 2-7)", escape(id)))
                 }
             }
-            _ => Err("trash takes ls or restore <id>".into()),
+            Some((sub, [drive])) if sub == "adopt" => match drive.as_bytes() {
+                [letter, b':'] if letter.is_ascii_alphabetic() => Ok(Command::TrashAdopt {
+                    drive: drive.to_ascii_uppercase(),
+                }),
+                _ => Err(format!("{} is not a drive letter and a colon, like C:", escape(drive))),
+            },
+            _ => Err("trash takes ls, restore <id> or adopt <letter>:".into()),
+        },
+        "purge" => match rest {
+            [] => Ok(Command::Purge),
+            [a, ..] => Err(format!("unexpected argument {}", escape(a))),
         },
         "config" => match rest {
             [a] if a == "check" => Ok(Command::ConfigCheck),
@@ -275,6 +291,8 @@ pub fn run(args: &[String], ctx: &Context) -> Result<String, Failure> {
         Command::Ls { all, json } => ls::run(ctx, all, json),
         Command::TrashLs { all, json } => trash::ls(ctx, all, json),
         Command::TrashRestore { id } => trash::restore(ctx, &id),
+        Command::TrashAdopt { drive } => trash::adopt(ctx, &drive),
+        Command::Purge => purge::run(ctx),
         Command::ConfigCheck => config_check(ctx),
         Command::ConfigAccept => config_accept(ctx),
         Command::DbInit => db_init(ctx),
@@ -528,6 +546,19 @@ mod tests {
         assert!(p(&["trash", "restore", "abcdefghijklmnop"]).unwrap().operator_label().is_some());
         assert!(p(&["trash", "ls"]).unwrap().operator_label().is_none());
         assert!(USAGE.contains("trash restore") && USAGE.contains("trash ls"));
+    }
+
+    #[test]
+    fn purge_takes_nothing_and_is_no_operator_command_while_trash_adopt_is_one() {
+        assert_eq!(p(&["purge"]).unwrap(), Command::Purge);
+        assert!(p(&["purge"]).unwrap().operator_label().is_none());
+        assert!(p(&["purge", "x"]).is_err());
+        assert_eq!(p(&["trash", "adopt", "d:"]).unwrap(), Command::TrashAdopt { drive: "D:".into() });
+        assert_eq!(p(&["trash", "adopt", "D:"]).unwrap().operator_label(), Some("D:"));
+        for bad in [&["trash", "adopt"][..], &["trash", "adopt", "D"], &["trash", "adopt", "D:\\"], &["trash", "adopt", "1:"]] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+        assert!(USAGE.contains("moira purge") && USAGE.contains("moira trash adopt <letter>:"));
     }
 
     struct Broken(std::io::ErrorKind);

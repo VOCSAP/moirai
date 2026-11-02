@@ -5,8 +5,10 @@ use moira::cli::{self, Context};
 use moira::folders::SystemFolders;
 use moira::hooks;
 use moira::paths::Dirs;
+use moira::purge;
 
 fn main() -> ExitCode {
+    let started_at = std::time::Instant::now();
     if let Err(msg) = hooks::startup_check() {
         eprintln!("moira: {msg}");
         return ExitCode::from(2);
@@ -14,11 +16,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(String::as_str) {
         Some("paths") => paths(),
-        _ => command(&args),
+        _ => command(&args, started_at),
     }
 }
 
-fn command(args: &[String]) -> ExitCode {
+fn command(args: &[String], started_at: std::time::Instant) -> ExitCode {
     let ancestors = || match hooks::fake_chain() {
         Some(names) => Some(
             names
@@ -46,7 +48,11 @@ fn command(args: &[String]) -> ExitCode {
         fault: hooks::fault(),
         trash_root: hooks::trash_root(),
     };
-    deliver(cli::run(args, &ctx))
+    let code = deliver(cli::run(args, &ctx));
+    if args.first().map(String::as_str) == Some("rm") {
+        purge::incremental(&ctx, started_at);
+    }
+    code
 }
 
 fn deliver(result: Result<String, cli::Failure>) -> ExitCode {

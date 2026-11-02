@@ -58,6 +58,8 @@ struct Plan {
     right: Right,
     entry_count: usize,
     keep: Option<Keep>,
+    /// A deletion-mode target detaches into this registered trash when it still holds at stage time.
+    into_trash: Option<trash::Site>,
 }
 
 struct Staged {
@@ -218,6 +220,13 @@ fn authorize(az: &Az, operand: &str) -> Result<Plan, MoiraError> {
         }),
     };
 
+    let into_trash = match keep {
+        Some(_) => None,
+        None => trash::check(ctx, az.trash_regs, &target.final_path, target.identity.volume_serial())
+            .ok()
+            .filter(|site| site.identity.is_some()),
+    };
+
     if right.origin == Origin::Mktemp
         && right.identity != target.identity
         && created_ticks(&target.final_path)? < filetime(right.created_at - SLACK_SECS)
@@ -233,6 +242,7 @@ fn authorize(az: &Az, operand: &str) -> Result<Plan, MoiraError> {
         target,
         right,
         keep,
+        into_trash,
     })
 }
 
@@ -340,6 +350,12 @@ fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result
             }
         }
     }
+    if ctx.fault.as_deref() == Some("rm_replace_trash") {
+        for site in plans.iter().filter_map(|p| p.into_trash.as_ref()) {
+            let _ = std::fs::rename(site.path.to_extended(), format!("{}.swapped", site.path.to_extended()));
+            let _ = std::fs::create_dir(site.path.to_extended());
+        }
+    }
     let mut staged: Vec<Staged> = Vec::new();
     for plan in plans {
         let operand = plan.operand.clone();
@@ -388,7 +404,8 @@ fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result
             out.push_str(&format!("trashed {} as {}\n", escape(s.original.as_str()), s.id));
             continue;
         }
-        let allowed: HashSet<Identity> = tree.into_iter().collect();
+        let mut allowed: HashSet<Identity> = tree.into_iter().collect();
+        allowed.retain(|i| !az.protect.is_protected(i));
         match detach::delete_tree(&s.detached, s.plan.target.kind, &allowed) {
             Ok(()) => {
                 if let Err(e) = reg.delete_trash(&s.id) {
@@ -414,7 +431,7 @@ fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result
 }
 
 /// Records the intent, then detaches the target by handle.
-fn stage(reg: &mut Registry, ctx: &Context, scope: &str, plan: Plan) -> Result<Staged, MoiraError> {
+fn stage(reg: &mut Registry, ctx: &Context, scope: &str, mut plan: Plan) -> Result<Staged, MoiraError> {
     let original = plan.target.final_path.clone();
     let parent_path = original
         .parent()
@@ -430,9 +447,20 @@ fn stage(reg: &mut Registry, ctx: &Context, scope: &str, plan: Plan) -> Result<S
         Some(fixed) => fixed.to_string(),
         None => random_id()?,
     };
-    // A trash-mode target goes under the trash, as `<id>`; any other waits beside its place.
-    let (dest_path, dest, name, state, trash_dir, purge_after) = match &plan.keep {
-        None => (
+    // A trash-mode target goes under the trash, as `<id>`. A deletion-mode one
+    // waits in a registered trash that still holds, otherwise beside its place.
+    let existing = match (&plan.keep, &plan.into_trash) {
+        (None, Some(site)) => trash::ensure(reg, site, ctx.fault.as_deref()).ok(),
+        _ => None,
+    };
+    let into_trash = existing.is_some();
+    if let (true, Some(dir)) = (ctx.fault.as_deref() == Some("rm_replace_trash_late"), &existing) {
+        let _ = std::fs::rename(dir.path.to_extended(), format!("{}.swapped", dir.path.to_extended()));
+        let _ = std::fs::create_dir(dir.path.to_extended());
+    }
+    let (dest_path, dest, name, state, trash_dir, purge_after) = match (&plan.keep, existing) {
+        (None, Some(dir)) => (dir.path, dir.identity, id.clone(), TrashState::Staged, dir.identity, ctx.now),
+        (None, None) => (
             parent_path.clone(),
             parent.identity,
             format!("{DETACHED_PREFIX}{id}"),
@@ -440,7 +468,7 @@ fn stage(reg: &mut Registry, ctx: &Context, scope: &str, plan: Plan) -> Result<S
             plan.target.identity,
             ctx.now,
         ),
-        Some(keep) => {
+        (Some(keep), _) => {
             let dir = trash::ensure(reg, &keep.site, ctx.fault.as_deref())?;
             (dir.path, dir.identity, id.clone(), TrashState::Intent, dir.identity, ctx.now + keep.secs)
         }
@@ -462,6 +490,11 @@ fn stage(reg: &mut Registry, ctx: &Context, scope: &str, plan: Plan) -> Result<S
     })?;
     if let Err(e) = detach::rename_into(&original, &plan.target.identity, &dest_path, &dest, &name) {
         let _ = reg.delete_trash(&id);
+        // A trash that stopped holding is never a reason to refuse a deletion-mode operand.
+        if into_trash && e.code() == Code::Changed {
+            plan.into_trash = None;
+            return stage(reg, ctx, scope, plan);
+        }
         return Err(e);
     }
     Ok(Staged {
@@ -477,7 +510,7 @@ fn stage(reg: &mut Registry, ctx: &Context, scope: &str, plan: Plan) -> Result<S
 }
 
 /// A test stands in for a process that acts between the checks and the removal.
-fn wait_for(flag: &str) {
+pub(crate) fn wait_for(flag: &str) {
     for _ in 0..1200 {
         if Path::new(flag).exists() {
             return;
@@ -641,8 +674,9 @@ fn put_back(reg: &mut Registry, row: &TrashRow) -> Result<Step, String> {
 fn finish_deleting(reg: &mut Registry, protect: &ProtectSet, revocations: &[Revocation], row: &TrashRow) -> Result<(), String> {
     let text = |e: MoiraError| e.to_string();
     let original = path::normalize(&row.original_path, Path::new(r"C:\")).map_err(|e| e.to_string())?;
-    let parent = original.parent().ok_or("the recorded place has no parent")?;
-    let detached = parent.join_trusted(&format!("{DETACHED_PREFIX}{}", row.id));
+    let detached = trash::entry_place(row, &original)
+        .map_err(text)?
+        .ok_or("the trash cannot be found by its identity; the next call tries again")?;
     match std::fs::symlink_metadata(detached.to_extended()) {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => return reg.delete_trash(&row.id).map_err(text),
@@ -652,7 +686,7 @@ fn finish_deleting(reg: &mut Registry, protect: &ProtectSet, revocations: &[Revo
     if found.identity != row.object {
         return Err("the detached object is not the recorded one".into());
     }
-    let allowed: HashSet<Identity> = reg.trash_entries(&row.id).map_err(text)?.into_iter().collect();
+    let mut allowed: HashSet<Identity> = reg.trash_entries(&row.id).map_err(text)?.into_iter().collect();
     let entries = walk::walk(&found, &Limits::default()).map_err(text)?;
     if let Some(e) = entries.iter().find(|e| e.reparse_tag.is_some()) {
         return Err(format!("{} is a junction or a link", escape(e.path.as_str())));
@@ -673,6 +707,8 @@ fn finish_deleting(reg: &mut Registry, protect: &ProtectSet, revocations: &[Revo
     if let Some(e) = entries.iter().find(|e| !allowed.contains(&e.identity)) {
         return Err(format!("{} is not among the objects that were being removed", escape(e.path.as_str())));
     }
+    // The row's own placeholder (a row beside its place stores its object as its trash) is the one protected object that may go.
+    allowed.retain(|i| protect.kind_of(i).is_none() || (row.trash_dir == row.object && *i == row.object));
     detach::delete_tree(&detached, found.kind, &allowed).map_err(text)?;
     reg.delete_trash(&row.id).map_err(text)
 }

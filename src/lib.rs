@@ -16,6 +16,7 @@ pub mod mktemp;
 pub mod path;
 pub mod paths;
 pub mod protect;
+pub mod purge;
 pub mod random;
 pub mod registry;
 pub mod render;
