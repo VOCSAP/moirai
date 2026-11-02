@@ -17,7 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUG
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
 use crate::cli::{self, Context, Failure};
-use crate::config::{self, DocDefault, DocLocation, Document, Mode};
+use crate::config::{self, DocDefault, DocLocation, DocRights, Document, Mode};
 use crate::detach;
 use crate::error::{escape, Code, MoiraError};
 use crate::folders::{FolderSource, SystemFolders};
@@ -467,7 +467,8 @@ fn url_decode(s: &str) -> Option<String> {
 }
 
 /// `base`, `default_mode`, `default_trash`, then `path`, `mode`, `applies`,
-/// `trash` for each row, in that order and no other key.
+/// `trash` for each row, then `rights_duration` and `rights_renew`,
+/// in that order and no other key.
 fn parse_form(body: &[u8]) -> Result<(String, Document), FormError> {
     let text = std::str::from_utf8(body).map_err(|_| "the form is not UTF-8")?;
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -475,6 +476,14 @@ fn parse_form(body: &[u8]) -> Result<(String, Document), FormError> {
         let (k, v) = part.split_once('=').unwrap_or((part, ""));
         pairs.push((url_decode(k).ok_or("malformed form")?, url_decode(v).ok_or("malformed form")?));
     }
+    let tail = match pairs.as_slice() {
+        [.., (a, _), (b, _)] if a == "rights_duration" && b == "rights_renew" => {
+            let renew = pairs.pop().map(|(_, v)| v).unwrap_or_default();
+            let duration = pairs.pop().map(|(_, v)| v).unwrap_or_default();
+            (duration, renew)
+        }
+        _ => return Err("the form does not carry the rights fields".into()),
+    };
     let head = ["base", "default_mode", "default_trash"];
     if pairs.len() < head.len() || pairs.iter().zip(head).any(|((k, _), h)| k != h) || (pairs.len() - head.len()) & 3 != 0 {
         return Err("the form does not have the expected fields in order".into());
@@ -500,7 +509,22 @@ fn parse_form(body: &[u8]) -> Result<(String, Document), FormError> {
             trash: if row[3].1.is_empty() { None } else { Some(normalize_trash(&row[3].1)?) },
         });
     }
-    Ok((base, Document { locations, default }))
+    let (duration, renew) = tail;
+    let renew_grant = match renew.as_str() {
+        "true" => true,
+        "false" => false,
+        _ => return Err("rights_renew is neither true nor false".into()),
+    };
+    let duration = normalize_trash(&duration).map_err(|_| {
+        MoiraError::new(
+            Code::Config,
+            format!("rights duration {} is not a duration such as \"72h\" or \"3d\"", escape(&duration)),
+        )
+    })?;
+    // The default policy is the absence of the table, so a page that saves it
+    // unchanged does not add one.
+    let rights = (duration != config::DEFAULT_RIGHT_DURATION || renew_grant).then_some(DocRights { duration, renew_grant });
+    Ok((base, Document { locations, default, rights }))
 }
 
 #[derive(Debug)]
@@ -659,11 +683,16 @@ fn document_json(d: &Document) -> String {
             )
         })
         .collect();
+    let (duration, renew_grant) = d
+        .rights
+        .as_ref()
+        .map_or((config::DEFAULT_RIGHT_DURATION, false), |r| (r.duration.as_str(), r.renew_grant));
     format!(
-        "{{\"locations\":[{}],\"default\":{{\"mode\":{},\"trash\":{}}}}}",
+        "{{\"locations\":[{}],\"default\":{{\"mode\":{},\"trash\":{}}},\"rights\":{{\"duration\":{},\"renew_grant\":{renew_grant}}}}}",
         rows.join(","),
         json_str(d.default.mode.as_str()),
-        json_str(&d.default.trash)
+        json_str(&d.default.trash),
+        json_str(duration)
     )
 }
 
@@ -1309,7 +1338,7 @@ mod tests {
         for bad in ["%+1", "%1+", "%-1", "%g1", "%1", "%", "%0x", "% 1"] {
             assert_eq!(url_decode(bad), None, "{bad:?}");
         }
-        assert!(parse_form(b"base=%+1&default_mode=touched&default_trash=1h").is_err());
+        assert!(parse_form(b"base=%+1&default_mode=touched&default_trash=1h&rights_duration=24h&rights_renew=false").is_err());
     }
 
     #[test]
@@ -1320,15 +1349,15 @@ mod tests {
         for bad in ["+72h", "-1h", "1.5h", "72", "h", "72H", "7 2h", "none ", "None", "\u{661}h", "72m"] {
             assert_eq!(normalize_trash(bad).unwrap_err().code(), Code::Config, "{bad:?}");
         }
-        let (_, d) = parse_form(b"base=&default_mode=touched&default_trash=0072h&path=a&mode=created&applies=&trash=007d").unwrap();
+        let (_, d) = parse_form(b"base=&default_mode=touched&default_trash=0072h&path=a&mode=created&applies=&trash=007d&rights_duration=24h&rights_renew=false").unwrap();
         assert_eq!(d.default.trash, "72h");
         assert_eq!(d.locations[0].trash.as_deref(), Some("7d"));
         assert!(matches!(
-            parse_form(b"base=&default_mode=touched&default_trash=%2B72h"),
+            parse_form(b"base=&default_mode=touched&default_trash=%2B72h&rights_duration=24h&rights_renew=false"),
             Err(FormError::Invalid(_))
         ));
         assert!(matches!(
-            parse_form(b"base=&default_mode=touched&default_trash=1h&path=a&mode=created&applies=&trash=-1h"),
+            parse_form(b"base=&default_mode=touched&default_trash=1h&path=a&mode=created&applies=&trash=-1h&rights_duration=24h&rights_renew=false"),
             Err(FormError::Invalid(_))
         ));
     }
@@ -1336,7 +1365,7 @@ mod tests {
     #[test]
     fn the_form_is_decoded_in_order_and_nothing_else_is_accepted() {
         let (base, doc) = parse_form(
-            b"base=ab12&default_mode=created&default_trash=72h&path=C%3A%5Cx+y%C3%A9&mode=protected&applies=self&trash=&path=%2Fz&mode=touched&applies=&trash=none",
+            b"base=ab12&default_mode=created&default_trash=72h&path=C%3A%5Cx+y%C3%A9&mode=protected&applies=self&trash=&path=%2Fz&mode=touched&applies=&trash=none&rights_duration=24h&rights_renew=false",
         )
         .unwrap();
         assert_eq!(base, "ab12");
@@ -1345,16 +1374,24 @@ mod tests {
         assert_eq!(doc.locations[0].trash, None);
         assert_eq!(doc.locations[1].trash.as_deref(), Some("none"));
         assert_eq!(doc.default.mode, Mode::Created);
-        assert!(parse_form(b"base=&default_mode=touched&default_trash=1h").unwrap().1.locations.is_empty());
+        assert!(parse_form(b"base=&default_mode=touched&default_trash=1h&rights_duration=24h&rights_renew=false").unwrap().1.locations.is_empty());
+        for missing in [
+            &b"base=&default_mode=touched&default_trash=1h"[..],
+            b"base=&default_mode=touched&default_trash=1h&rights_duration=24h",
+            b"base=&default_mode=touched&default_trash=1h&rights_renew=false",
+            b"base=&default_mode=touched&default_trash=1h&rights_renew=false&rights_duration=24h",
+        ] {
+            assert!(matches!(parse_form(missing), Err(FormError::Malformed(_))), "{}", String::from_utf8_lossy(missing));
+        }
         for bad in [
             &b""[..],
-            b"default_mode=touched&default_trash=1h&base=",
-            b"base=&default_mode=odd&default_trash=1h",
-            b"base=&default_mode=touched&default_trash=1h&path=a&mode=touched&trash=&applies=",
-            b"base=&default_mode=touched&default_trash=1h&path=a&mode=odd&applies=&trash=",
-            b"base=&default_mode=touched&default_trash=1h&path=a&mode=touched&applies=up&trash=",
-            b"base=%zz&default_mode=touched&default_trash=1h",
-            b"base=%ff&default_mode=touched&default_trash=1h",
+            b"default_mode=touched&default_trash=1h&base=&rights_duration=24h&rights_renew=false",
+            b"base=&default_mode=odd&default_trash=1h&rights_duration=24h&rights_renew=false",
+            b"base=&default_mode=touched&default_trash=1h&path=a&mode=touched&trash=&applies=&rights_duration=24h&rights_renew=false",
+            b"base=&default_mode=touched&default_trash=1h&path=a&mode=odd&applies=&trash=&rights_duration=24h&rights_renew=false",
+            b"base=&default_mode=touched&default_trash=1h&path=a&mode=touched&applies=up&trash=&rights_duration=24h&rights_renew=false",
+            b"base=%zz&default_mode=touched&default_trash=1h&rights_duration=24h&rights_renew=false",
+            b"base=%ff&default_mode=touched&default_trash=1h&rights_duration=24h&rights_renew=false",
         ] {
             assert!(parse_form(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }

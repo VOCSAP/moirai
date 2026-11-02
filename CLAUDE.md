@@ -4,9 +4,9 @@ Ce fichier guide les agents qui travaillent dans ce dépôt.
 
 ## Projet
 
-`moira` est un CLI Windows en Rust. Il tient le registre des dossiers que les agents Claude Code créent ou modifient, et n'autorise une suppression récursive (`moira rm`) que sur ces dossiers, tant que le droit est valide (24 h après le dernier constat). Le plan qui fait foi est [`docs/plan.md`](docs/plan.md) ; ses décisions O1 à O13 sont celles de l'opérateur et ne se rouvrent pas sans lui.
+`moira` est un CLI Windows en Rust. Il tient le registre des dossiers que les agents Claude Code créent ou modifient, et n'autorise une suppression récursive (`moira rm`) que sur ces dossiers, tant que le droit est valide (dernier constat + `[rights] duration` de `config.toml`, 24 h par défaut, jamais réglable par l'environnement ; une écriture constatée ne prolonge un droit de `grant` que si `renew_grant = true`). Le plan qui fait foi est [`docs/plan.md`](docs/plan.md) ; ses décisions O1 à O13 sont celles de l'opérateur et ne se rouvrent pas sans lui.
 
-État : conception arrêtée, sondes du lot 1 mesurées ([`docs/probes.md`](docs/probes.md)), tranche A livrée (résolveur, registre, corbeille, `rm`, `mktemp`, `grant`, `ls`, `trash ls/restore/adopt`, `purge`, `config check/accept`, `db init`, `clock reset`). Tranches B1, B2 et B3 livrées : `moira hook <événement>` tient les fenêtres Write/Edit/MultiEdit/NotebookEdit dans `windows.db` et, à un Post réussi qui a fermé sa fenêtre, accorde un droit d'origine `hook` et renouvelle de 24 h les droits valides du scope qui couvrent physiquement le fichier, sur le seul changement que le disque montre entre le Pre et le Post (jamais sur la foi du payload, forgeable) ; un droit expiré n'est jamais réactivé (O13). Suite selon [`docs/plan.md`](docs/plan.md) § 11 : tranche C (Bash/PowerShell), adaptation du garde de suppression, puis lot d'activation.
+État : conception arrêtée, sondes du lot 1 mesurées ([`docs/probes.md`](docs/probes.md)), tranche A livrée (résolveur, registre, corbeille, `rm`, `mktemp`, `grant`, `ls`, `trash ls/restore/adopt`, `purge`, `config check/accept`, `db init`, `clock reset`). Tranches B1, B2 et B3 livrées : `moira hook <événement>` tient les fenêtres Write/Edit/MultiEdit/NotebookEdit dans `windows.db` et, à un Post réussi qui a fermé sa fenêtre, accorde un droit d'origine `hook` et renouvelle (durée configurée, hors droits `grant` par défaut) les droits valides du scope qui couvrent physiquement le fichier, sur le seul changement que le disque montre entre le Pre et le Post (jamais sur la foi du payload, forgeable) ; un droit expiré n'est jamais réactivé (O13). Suite selon [`docs/plan.md`](docs/plan.md) § 11 : tranche C (Bash/PowerShell), adaptation du garde de suppression, puis lot d'activation.
 
 ## Commandes
 
@@ -38,6 +38,7 @@ probes/target/release/trash_root.exe C D    # corbeille à la racine des volumes
 
 ## Invariants
 
+- **Contenu de la configuration non verrouillé** : `moira config accept` ne fixe que l'identité des emplacements. Un changement de mode, de `trash`, des emplacements ou de `[rights]` prend effet sans confirmation (voir « Limites connues » du plan).
 - **Échec fermé** : configuration illisible, chemin non résolu, reparse point, droit absent ou expiré, tout doute donne un refus. Jamais de repli sur une comparaison textuelle de chemins.
 - **Identité physique** : un chemin se ramène à une forme Windows, puis l'identité vient du handle (numéro de série du volume + FileId). Depuis WSL, l'inode de `/mnt/<lettre>` n'est pas le FileId (mesuré : FileId + 2) ; on traduit le chemin et on résout côté Windows.
 - **Jamais de suppression d'une racine de zone, d'un ancêtre d'objet protégé, ni de la racine d'un dépôt principal.**

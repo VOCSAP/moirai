@@ -15,8 +15,6 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOCK_WRITE_STEP: i64 = 60;
 /// A clock this far behind the recorded maximum is refused.
 const CLOCK_BACKWARD_LIMIT: i64 = 300;
-/// Validity of a right after its last sighting.
-pub const RIGHT_SECS: i64 = 86_400;
 
 /// Append-only: entry `i` takes the database from version `i` to `i + 1`.
 /// An existing entry is never edited; a change goes in a new entry.
@@ -220,6 +218,9 @@ pub struct Renewal<'a> {
     pub identities: &'a [Identity],
     pub path: &'a str,
     pub now: i64,
+    pub duration: i64,
+    /// Whether a right of origin `grant` is extended too.
+    pub renew_grant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,12 +423,12 @@ impl Registry {
     }
 
     /// Operator action: the recorded maximum becomes `now`, forward or backward.
-    /// No right stays valid for longer than a day from `now`: an expiry dated by
-    /// a clock that ran ahead does not outlive the reset.
-    pub fn reset_clock(&mut self, now: i64) -> Result<(), MoiraError> {
+    /// No right stays valid for longer than `duration` from `now`: an expiry
+    /// dated by a clock that ran ahead does not outlive the reset.
+    pub fn reset_clock(&mut self, now: i64, duration: i64) -> Result<(), MoiraError> {
         self.write(|tx| {
             set_meta(tx, "max_now", &now.to_string())?;
-            tx.execute("UPDATE rights SET expires_at = ?1 WHERE expires_at > ?1", [now + RIGHT_SECS]).map(|_| ())
+            tx.execute("UPDATE rights SET expires_at = ?1 WHERE expires_at > ?1", [now + duration]).map(|_| ())
         })
     }
 
@@ -631,9 +632,10 @@ impl Registry {
     /// `grant` carries the right with the identities of its folder and of that
     /// folder's ancestors; a revocation of any scope covering them, read in this
     /// transaction, stops the insertion.
-    /// Renewal extends to `now + 24 h` every right of `scope` that is still valid
-    /// (`expires_at > now`, the bound excluded) on one of `identities`, the
-    /// folder of the observed file and its physical ancestors. It never inserts,
+    /// Renewal extends to `now + duration` every right of `scope` that is still
+    /// valid (`expires_at > now`, the bound excluded) on one of `identities`, the
+    /// folder of the observed file and its physical ancestors; a right of origin
+    /// `grant` only when the renewal says so. It never inserts,
     /// never shortens, never touches `created_at`, and does nothing when a
     /// revocation of any scope covers the observed folder or when `now` is
     /// behind the recorded clock maximum: a clock that stepped back must not
@@ -657,8 +659,8 @@ impl Registry {
                     for id in r.identities {
                         tx.execute(
                             "UPDATE rights SET last_seen_at = max(last_seen_at, ?3), expires_at = max(expires_at, ?4)
-                             WHERE scope = ?1 AND identity = ?2 AND expires_at > ?3",
-                            params![r.scope, id.to_bytes().as_slice(), r.now, r.now + RIGHT_SECS],
+                             WHERE scope = ?1 AND identity = ?2 AND expires_at > ?3 AND (?5 OR origin <> 'grant')",
+                            params![r.scope, id.to_bytes().as_slice(), r.now, r.now + r.duration, r.renew_grant],
                         )?;
                     }
                 }
@@ -1187,6 +1189,8 @@ fn migrate(conn: &mut Connection) -> Result<(), MoiraError> {
 mod tests {
     use super::*;
 
+    const RIGHT_SECS: i64 = 86_400;
+
     fn dir() -> tempfile::TempDir {
         tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap()
     }
@@ -1464,7 +1468,7 @@ mod tests {
         let mut r = Registry::create(d.path()).unwrap();
         r.advance_clock(10_000).unwrap();
         r.check_clock(100).unwrap_err();
-        r.reset_clock(100).unwrap();
+        r.reset_clock(100, RIGHT_SECS).unwrap();
         assert_eq!(r.max_now().unwrap(), 100);
         r.check_clock(100).unwrap();
     }
@@ -1929,7 +1933,12 @@ mod tests {
 
     fn renew(r: &mut Registry, ids: &[u8], now: i64) {
         let identities: Vec<Identity> = ids.iter().map(|n| Identity::new(1, [*n; 16])).collect();
-        r.put_and_renew(None, Some(&Renewal { scope: "s", identities: &identities, path: r"C:\r1\x", now })).unwrap();
+        renew_with(r, &identities, now, true);
+    }
+
+    fn renew_with(r: &mut Registry, identities: &[Identity], now: i64, renew_grant: bool) {
+        let renewal = Renewal { scope: "s", identities, path: r"C:\r1\x", now, duration: RIGHT_SECS, renew_grant };
+        r.put_and_renew(None, Some(&renewal)).unwrap();
     }
 
     fn expiry(r: &Registry, n: u8, scope: &str) -> (i64, i64, i64) {
@@ -1966,6 +1975,21 @@ mod tests {
     }
 
     #[test]
+    fn a_renewal_leaves_a_grant_alone_unless_it_is_told_to_renew_grants() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        for right in [held(1, "s", 500), Right { origin: Origin::Hook, ..held(2, "s", 500) }] {
+            r.put_right(&right).unwrap();
+        }
+        let ids = [Identity::new(1, [1; 16]), Identity::new(1, [2; 16])];
+        renew_with(&mut r, &ids, 100, false);
+        assert_eq!(expiry(&r, 1, "s"), (10, 10, 500), "grant");
+        assert_eq!(expiry(&r, 2, "s"), (10, 100, 100 + RIGHT_SECS), "hook");
+        renew_with(&mut r, &ids, 100, true);
+        assert_eq!(expiry(&r, 1, "s"), (10, 100, 100 + RIGHT_SECS));
+    }
+
+    #[test]
     fn a_revocation_of_any_scope_on_the_chain_or_above_the_path_stops_the_renewal() {
         for rev in [revocation(Identity::new(1, [2; 16]), r"C:\elsewhere"), revocation(Identity::new(1, [9; 16]), r"C:\r1")] {
             let d = dir();
@@ -1984,8 +2008,8 @@ mod tests {
         r.put_right(&held(1, "s", 500)).unwrap();
         let ids = [Identity::new(1, [1; 16]), Identity::new(1, [4; 16])];
         let new = held(4, "s", 100 + RIGHT_SECS);
-        r.put_and_renew(Some((&new, &ids[1..])), Some(&Renewal { scope: "s", identities: &ids, path: r"C:\r1\r4", now: 100 }))
-            .unwrap();
+        let renewal = Renewal { scope: "s", identities: &ids, path: r"C:\r1\r4", now: 100, duration: RIGHT_SECS, renew_grant: true };
+        r.put_and_renew(Some((&new, &ids[1..])), Some(&renewal)).unwrap();
         assert_eq!(expiry(&r, 1, "s").2, 100 + RIGHT_SECS);
         assert_eq!(expiry(&r, 4, "s"), (10, 10, 100 + RIGHT_SECS));
     }
@@ -1996,10 +2020,10 @@ mod tests {
         let mut r = Registry::create(d.path()).unwrap();
         r.put_right(&held(1, "s", 500)).unwrap();
         r.put_right(&Right { last_seen_at: 90, ..held(2, "s", 500) }).unwrap();
-        r.reset_clock(200).unwrap();
+        r.reset_clock(200, RIGHT_SECS).unwrap();
         renew(&mut r, &[1, 2], 150);
         assert_eq!(expiry(&r, 1, "s"), (10, 10, 500));
-        r.reset_clock(100).unwrap();
+        r.reset_clock(100, RIGHT_SECS).unwrap();
         renew(&mut r, &[1, 2], 100);
         assert_eq!(expiry(&r, 1, "s"), (10, 100, 100 + RIGHT_SECS), "at the recorded maximum");
         r.put_right(&Right { last_seen_at: 400, ..held(3, "s", 500) }).unwrap();
@@ -2034,7 +2058,7 @@ mod tests {
         for right in [held(1, "s", 1_000 + 10 * RIGHT_SECS), held(2, "s", 1_000 + RIGHT_SECS), held(3, "s", 700)] {
             r.put_right(&right).unwrap();
         }
-        r.reset_clock(1_000).unwrap();
+        r.reset_clock(1_000, RIGHT_SECS).unwrap();
         assert_eq!(expiry(&r, 1, "s").2, 1_000 + RIGHT_SECS);
         assert_eq!(expiry(&r, 2, "s").2, 1_000 + RIGHT_SECS);
         assert_eq!(expiry(&r, 3, "s").2, 700);

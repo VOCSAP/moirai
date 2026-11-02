@@ -550,7 +550,7 @@ fn an_existing_right_is_never_granted_again_whatever_its_state() {
             identity: id_of(dir),
             path: dir.to_str().unwrap().to_string(),
             scope: format!("session:{S1}"),
-            origin: Origin::Grant,
+            origin: Origin::Mktemp,
             created_at: 5_000,
             last_seen_at: 5_000,
             expires_at: *expires_at,
@@ -619,7 +619,7 @@ fn an_unusable_environment_grants_nothing_with_one_line_and_exit_zero() {
             }
         })),
         ("clock behind the recorded one", Box::new(|r| {
-            Registry::open(&r.home).unwrap().reset_clock(real_now() + 100_000).unwrap();
+            Registry::open(&r.home).unwrap().reset_clock(real_now() + 100_000, 86_400).unwrap();
         })),
     ];
     for (name, spoil) in cases {

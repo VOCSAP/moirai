@@ -13,8 +13,6 @@ use crate::registry::{Origin, Revocation, Right};
 use crate::render;
 use crate::scope::{self, Scope};
 
-const RIGHT_SECS: i64 = 86_400;
-
 pub fn run(ctx: &Context, dir: &str, session: Option<&str>) -> Result<String, Failure> {
     let refuse = |e: MoiraError| Failure::refused(dir, &e);
 
@@ -76,11 +74,24 @@ pub fn run(ctx: &Context, dir: &str, session: Option<&str>) -> Result<String, Fa
     // Everything that can refuse has been decided: the operator is shown the
     // folder and the scope as they resolved, not as they were typed.
     let lifting = revocations.iter().filter(|v| lifted_by_this(v)).count();
+    let secs = st.config.rights.duration_secs;
+    let span = if secs % 86_400 == 0 && secs >= 2 * 86_400 {
+        format!("{} days", secs / 86_400)
+    } else if secs == 3_600 {
+        "1 hour".to_string()
+    } else {
+        format!("{} hours", secs / 3_600)
+    };
+    let observed = if st.config.rights.renew_grant {
+        format!("until {span} after the last write moira observes in it, or {span} from now if none")
+    } else {
+        format!("until {span} from now, and a write moira observes in it does not extend that")
+    };
     let effect = if lifting == 0 {
-        "lets that scope delete this folder and everything in it with moira until 24 hours after the last write moira observes in it, or 24 hours from now if none".to_string()
+        format!("lets that scope delete this folder and everything in it with moira {observed}")
     } else {
         format!(
-            "lets that scope delete this folder and everything in it with moira until 24 hours after the last write moira observes in it, or 24 hours from now if none, and lifts {lifting} revocation(s) on it"
+            "lets that scope delete this folder and everything in it with moira {observed}, and lifts {lifting} revocation(s) on it"
         )
     };
     let shown = Action {
@@ -98,7 +109,7 @@ pub fn run(ctx: &Context, dir: &str, session: Option<&str>) -> Result<String, Fa
         origin: Origin::Grant,
         created_at: ctx.now,
         last_seen_at: ctx.now,
-        expires_at: ctx.now + RIGHT_SECS,
+        expires_at: ctx.now + secs,
         moved_in_floor: None,
     };
     let lifted = st.registry.put_right_lifting(&right).map_err(refuse)?;

@@ -692,6 +692,23 @@ legend.lbl { float: none; }
             </div>
           </div>
         </section>
+
+        <section class="section" aria-labelledby="h-rights">
+          <div class="section-head">
+            <h2 class="section-title" id="h-rights">Droits</h2>
+            <p class="section-sub">Durée de chaque droit de suppression et renouvellement des droits donnés par <code>moira grant</code>.</p>
+          </div>
+          <div class="controls">
+            <div class="field">
+              <label class="lbl" for="rights-duration">Durée</label>
+              <input class="in" type="text" id="rights-duration" autocomplete="off" spellcheck="false" aria-describedby="rights-hint">
+              <p class="hint" id="rights-hint">De 1h à 30d, par exemple 24h, 72h ou 3d. S'applique aux droits accordés ou renouvelés ensuite.</p>
+            </div>
+            <div class="field">
+              <label class="seg-opt"><input type="checkbox" id="rights-renew"><span>Une écriture constatée prolonge aussi les droits donnés par grant</span></label>
+            </div>
+          </div>
+        </section>
       </fieldset>
     </form>
 
@@ -884,6 +901,7 @@ legend.lbl { float: none; }
     testHooks: false,
     rows: [],
     def: { mode: 'created', trash: parseTrash('72h') },
+    rights: { duration: '24h', renew: false },
     snapshot: '',
     dirty: false,
     check: null,
@@ -927,7 +945,7 @@ legend.lbl { float: none; }
   }
 
   function takeSnapshot() {
-    return JSON.stringify([S.def.mode, trashText(S.def.trash), S.rows.map(rowFields)]);
+    return JSON.stringify([S.def.mode, trashText(S.def.trash), S.rows.map(rowFields), S.rights.duration, S.rights.renew]);
   }
 
   function enc(v) { return encodeURIComponent(v); }
@@ -938,6 +956,7 @@ legend.lbl { float: none; }
       var f = rowFields(r);
       parts.push(['path', f[0]], ['mode', f[1]], ['applies', f[2]], ['trash', f[3]]);
     });
+    parts.push(['rights_duration', S.rights.duration], ['rights_renew', S.rights.renew ? 'true' : 'false']);
     return parts.map(function (kv) { return enc(kv[0]) + '=' + enc(kv[1]); }).join('&');
   }
 
@@ -1136,6 +1155,25 @@ legend.lbl { float: none; }
           onEdit();
         }
       });
+    });
+  }
+
+  /* ---------- rights ---------- */
+
+  function renderRights() {
+    var d = $('rights-duration');
+    if (d.value !== S.rights.duration) d.value = S.rights.duration;
+    $('rights-renew').checked = S.rights.renew;
+  }
+
+  function bindRights() {
+    $('rights-duration').addEventListener('input', function () {
+      S.rights.duration = $('rights-duration').value.trim();
+      onEdit();
+    });
+    $('rights-renew').addEventListener('change', function () {
+      S.rights.renew = $('rights-renew').checked;
+      onEdit();
     });
   }
 
@@ -1378,9 +1416,12 @@ legend.lbl { float: none; }
       });
       var dd = doc.default || {};
       S.def = { mode: str(dd.mode), trash: parseTrash(str(dd.trash)) };
+      var rr = doc.rights || {};
+      S.rights = { duration: str(rr.duration), renew: rr.renew_grant === true };
       S.view = 'editor';
       renderRows(null);
       renderDefault();
+      renderRights();
       S.snapshot = takeSnapshot();
       S.dirty = false;
     } else {
@@ -1508,6 +1549,7 @@ legend.lbl { float: none; }
 
   function boot() {
     bindDefaultMode();
+    bindRights();
     $('btn-save').addEventListener('click', save);
     $('btn-stop').addEventListener('click', guarded('stop', stop));
     $('btn-reload').addEventListener('click', guarded('reload', load));

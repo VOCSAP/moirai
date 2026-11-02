@@ -3,14 +3,14 @@
 `moira` est un CLI Windows qui tient le registre de ce que les agents Claude Code créent ou modifient, et qui autorise une suppression récursive seulement sur ces dossiers.
 
 - **Clotho** : les hooks constatent une création ou une modification et ouvrent un droit.
-- **Lachésis** : le droit dure 24 h après le dernier constat.
+- **Lachésis** : le droit dure 24 h (réglable, `[rights]`) après le dernier constat.
 - **Atropos** : `moira rm` supprime, seulement si le droit est valide.
 
 Principes : un binaire one-shot lancé à chaque appel d'outil, sans démon ni réseau, à une exception : la page de configuration est le seul port en écoute et le seul processus durable : boucle locale seulement, temporaire, lancée à la demande, jamais consultée par rm, mktemp ni les hooks ; échec fermé (en cas de doute, `moira rm` refuse) ; l'autorisation repose sur l'identité physique du chemin (volume + index de fichier), pas sur sa forme textuelle.
 
 ## Statut
 
-Tranche A livrée : résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`. Tranche B3 livrée : `moira hook` tient les fenêtres Pre/Post des outils d'écriture, accorde un droit (origine `hook`) et prolonge de 24 h les droits valides du scope qui couvrent le fichier écrit, sur ce que le disque montre entre le Pre et le Post, jamais sur la foi de l'événement ; un droit expiré n'est jamais réactivé ; les autres droits naissent de `mktemp` ou de `grant`. Prochaines étapes (voir le plan, § Lots) : tranche C (observation Bash/PowerShell), puis adaptation du garde de suppression et lot d'activation.
+Tranche A livrée : résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`. Tranche B3 livrée : `moira hook` tient les fenêtres Pre/Post des outils d'écriture, accorde un droit (origine `hook`) et prolonge de la durée des droits les droits valides du scope qui couvrent le fichier écrit (sauf ceux de `grant`, par défaut), sur ce que le disque montre entre le Pre et le Post, jamais sur la foi de l'événement ; un droit expiré n'est jamais réactivé ; les autres droits naissent de `mktemp` ou de `grant`. Prochaines étapes (voir le plan, § Lots) : tranche C (observation Bash/PowerShell), puis adaptation du garde de suppression et lot d'activation.
 
 Mesures de lancement : [`docs/measures.md`](docs/measures.md). Elles varient avec la charge du poste : selon les générations, la cible de latence de `rm` sur 10 fichiers est tenue ou dépassée.
 
@@ -34,6 +34,29 @@ moira hook <event>
 `moira hook` est lancé par les hooks de Claude Code, avec le JSON de l'événement sur stdin ; il sort toujours en code 0.
 
 `grant`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur : ils demandent la saisie d'un code affiché sur la console et sont refusés depuis un appel d'outil.
+
+## Configuration
+
+`config.toml` liste les emplacements et la règle par défaut ; la table `[rights]` est optionnelle :
+
+```toml
+schema = 1
+
+[[location]]
+path = "%TEMP%"
+mode = "touched"
+trash = "none"
+
+[default]
+mode = "created"
+trash = "72h"
+
+[rights]
+duration = "24h"      # durée de chaque droit et de chaque renouvellement, de 1h à 30d
+renew_grant = false   # true : une écriture constatée prolonge aussi les droits donnés par `grant`
+```
+
+Sans `[rights]`, ces deux valeurs s'appliquent. Elles ne se règlent que dans ce fichier (ou par `moira config ui`), jamais par une variable d'environnement ; une valeur invalide rend la configuration invalide. Le contenu de ce fichier n'est pas verrouillé par `moira config accept` : voir « Limites connues » dans le plan.
 
 ## Documents
 

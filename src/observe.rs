@@ -17,7 +17,7 @@ use crate::config;
 use crate::error::{escape, Code, MoiraError};
 use crate::protect::ProtectSet;
 use crate::guards;
-use crate::registry::{Origin, Registry, Renewal, Right, RIGHT_SECS};
+use crate::registry::{Origin, Registry, Renewal, Right};
 use crate::scope::{self, GitProgram};
 use crate::windows::{self, NewWindow, Post, State, Window, WindowStore};
 
@@ -249,6 +249,7 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
     let seen = Registry::open_read_only(&dirs.db_dir)?;
     seen.check_clock(ctx.now)?;
     let loaded = config::load_read_only(ctx.folders, &dirs, &seen)?;
+    let policy = loaded.rights;
     let protect = ProtectSet::build(&loaded, &seen, &dirs)?;
     let revocations = seen.revocations()?;
     let rights = seen.rights()?;
@@ -258,7 +259,12 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
         renewable
             && rights
                 .iter()
-                .any(|r| r.expires_at > ctx.now && ids.contains(&r.identity) && scope.is_none_or(|s| r.scope == s))
+                .any(|r| {
+                    r.expires_at > ctx.now
+                        && ids.contains(&r.identity)
+                        && scope.is_none_or(|s| r.scope == s)
+                        && (policy.renew_grant || r.origin != Origin::Grant)
+                })
     };
     if acquire::resolve_unit(&decision, &loaded, &protect, &revocations)?.is_none() && !covered(None) {
         return Ok(());
@@ -296,14 +302,21 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
             origin: Origin::Hook,
             created_at: ctx.now,
             last_seen_at: ctx.now,
-            expires_at: ctx.now + RIGHT_SECS,
+            expires_at: ctx.now + policy.duration_secs,
             moved_in_floor: matches!(decision, Decision::Creation(_)).then_some(snap.opened as i64),
         };
         Some((right, &ids[from..]))
     });
     registry.put_and_renew(
         new_right.as_ref().map(|(r, chain)| (r, *chain)),
-        Some(&Renewal { scope: &scope.key, identities: &ids, path: holder, now: ctx.now }),
+        Some(&Renewal {
+            scope: &scope.key,
+            identities: &ids,
+            path: holder,
+            now: ctx.now,
+            duration: policy.duration_secs,
+            renew_grant: policy.renew_grant,
+        }),
     )
 }
 

@@ -63,7 +63,8 @@ impl Rig {
                  [[location]]\npath = '{}'\nmode = \"touched\"\ntrash = \"none\"\n\
                  [[location]]\npath = '{}'\nmode = \"created\"\ntrash = \"none\"\n\
                  [[location]]\npath = '{}'\nmode = \"protected\"\napplies = \"tree\"\n\
-                 [default]\nmode = \"created\"\ntrash = \"none\"\n",
+                 [default]\nmode = \"created\"\ntrash = \"none\"\n\
+                 [rights]\nrenew_grant = true\n",
                 at("touch"),
                 at("created"),
                 at("prot")
@@ -453,7 +454,7 @@ fn a_clock_far_behind_the_recorded_one_renews_and_grants_nothing() {
     let rig = Rig::new();
     let t = real_now();
     let seeded = rig.seed(&rig.at("touch/D"), &scope_of(S1), Origin::Grant, t + 3_600);
-    Registry::open(&rig.home).unwrap().reset_clock(t + 100_000).unwrap();
+    Registry::open(&rig.home).unwrap().reset_clock(t + 100_000, 86_400).unwrap();
     silent(&rig.pre_at(t, S1, "t1", &rig.at("touch/D/f.txt")));
     put(&rig.at("touch/D/f.txt"), "x");
     one_line(&rig.post_at(t, S1, "t1", &rig.at("touch/D/f.txt")));
@@ -465,7 +466,7 @@ fn a_clock_stepped_back_within_the_tolerance_does_not_bring_an_expired_right_bac
     let rig = Rig::new();
     let t = real_now();
     let seeded = rig.seed(&rig.at("touch/D"), &scope_of(S1), Origin::Grant, t);
-    Registry::open(&rig.home).unwrap().reset_clock(t + 200).unwrap();
+    Registry::open(&rig.home).unwrap().reset_clock(t + 200, 86_400).unwrap();
     rig.write_at(t - 50, "w1", &rig.at("touch/D/f.txt"), "x");
     assert_eq!(rig.rights(), [seeded]);
     rig.rm_refused_at(t + 250, &rig.at("touch/D"));

@@ -18,7 +18,6 @@ use crate::render::{self, PathFormat};
 use crate::scope;
 
 const SUBJECT: &str = "mktemp";
-const RIGHT_SECS: i64 = 86_400;
 /// Further attempts after a name collision.
 const RETRIES: usize = 3;
 pub(crate) const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -99,7 +98,7 @@ pub fn run(ctx: &Context, in_dir: Option<&str>, format: PathFormat) -> Result<St
         origin: Origin::Mktemp,
         created_at: ctx.now,
         last_seen_at: ctx.now,
-        expires_at: ctx.now + RIGHT_SECS,
+        expires_at: ctx.now + st.config.rights.duration_secs,
         moved_in_floor: None,
     };
     let recorded = if crate::fault_is!(ctx.fault.as_deref(), "mktemp_record") {

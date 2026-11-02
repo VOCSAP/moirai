@@ -109,6 +109,14 @@ struct RawConfig {
     #[serde(default)]
     location: Vec<RawLocation>,
     default: Option<RawDefault>,
+    rights: Option<RawRights>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRights {
+    duration: Option<String>,
+    renew_grant: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,10 +164,32 @@ pub struct DefaultRule {
     pub trash: TrashPolicy,
 }
 
+/// How long a right lives, and whether an observed write extends the rights
+/// the operator handed out with `grant`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RightsPolicy {
+    pub duration_secs: i64,
+    pub renew_grant: bool,
+}
+
+pub const DEFAULT_RIGHT_DURATION: &str = "24h";
+const MIN_RIGHT_SECS: u64 = 3_600;
+const MAX_RIGHT_SECS: u64 = 30 * 86_400;
+
+impl Default for RightsPolicy {
+    fn default() -> RightsPolicy {
+        RightsPolicy {
+            duration_secs: 86_400,
+            renew_grant: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub locations: Vec<Location>,
     pub default: DefaultRule,
+    pub rights: RightsPolicy,
     pub source: Source,
     pub profile: PathBuf,
     /// The process TEMP does not designate the same folder as
@@ -203,8 +233,9 @@ fn parse_trash(s: &str) -> Result<TrashPolicy, MoiraError> {
         "d" => 86_400,
         _ => 0,
     };
+    let ascii_digits = digits.bytes().all(|b| b.is_ascii_digit());
     match digits.parse::<u64>() {
-        Ok(n) if secs_per > 0 && n > 0 => n
+        Ok(n) if ascii_digits && secs_per > 0 && n > 0 => n
             .checked_mul(secs_per)
             .filter(|secs| *secs <= MAX_TRASH_SECS)
             .map(TrashPolicy::Keep)
@@ -214,6 +245,24 @@ fn parse_trash(s: &str) -> Result<TrashPolicy, MoiraError> {
             escape(s)
         ))),
     }
+}
+
+fn parse_right_duration(s: &str) -> Result<i64, MoiraError> {
+    match parse_trash(s) {
+        Ok(TrashPolicy::Keep(n)) if (MIN_RIGHT_SECS..=MAX_RIGHT_SECS).contains(&n) => Ok(n as i64),
+        _ => Err(cfg_err(format!(
+            "rights duration {} is not a duration between 1h and 30d such as \"72h\" or \"3d\"",
+            escape(s)
+        ))),
+    }
+}
+
+fn rights_policy(raw: Option<RawRights>) -> Result<RightsPolicy, MoiraError> {
+    let Some(r) = raw else { return Ok(RightsPolicy::default()) };
+    Ok(RightsPolicy {
+        duration_secs: parse_right_duration(r.duration.as_deref().unwrap_or(DEFAULT_RIGHT_DURATION))?,
+        renew_grant: r.renew_grant.unwrap_or(false),
+    })
 }
 
 pub fn load(dirs: &Dirs, registry: &mut Registry, now: i64) -> Result<Config, MoiraError> {
@@ -409,6 +458,7 @@ pub struct CheckedLocation {
 pub struct CheckReport {
     pub source: Source,
     pub default: DefaultRule,
+    pub rights: RightsPolicy,
     pub temp_mismatch: bool,
     pub locations: Vec<CheckedLocation>,
 }
@@ -440,9 +490,11 @@ pub fn check_text(report: &CheckReport) -> String {
         Source::File => "file",
     };
     let mut out = format!(
-        "source: {source}\ndefault: mode={} trash={}\ntemp: {}\n",
+        "source: {source}\ndefault: mode={} trash={}\nrights: duration={} renew_grant={}\ntemp: {}\n",
         mode_name(report.default.mode),
         trash_name(Some(report.default.trash)),
+        trash_name(Some(TrashPolicy::Keep(report.rights.duration_secs as u64))),
+        report.rights.renew_grant,
         if report.temp_mismatch { "mismatch" } else { "ok" }
     );
     for l in &report.locations {
@@ -508,6 +560,7 @@ pub fn check(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Re
     Ok(CheckReport {
         source: ev.config.source,
         default: ev.config.default,
+        rights: ev.config.rights,
         temp_mismatch: ev.config.temp_mismatch,
         locations,
     })
@@ -599,13 +652,13 @@ fn merge_entries(priors: &[Option<&str>], current: &str) -> String {
 }
 
 /// TOML and schema shape: no resolution, no check of the values.
-fn parse_raw(body: &str) -> Result<(Vec<RawLocation>, RawDefault), MoiraError> {
+fn parse_raw(body: &str) -> Result<(Vec<RawLocation>, RawDefault, Option<RawRights>), MoiraError> {
     let raw: RawConfig = toml::from_str(body).map_err(|e| cfg_err(format!("the configuration is malformed: {e}")))?;
     if raw.schema != 1 {
         return Err(cfg_err(format!("unknown configuration schema {}; this moira reads schema 1", raw.schema)));
     }
     let default = raw.default.ok_or_else(|| cfg_err("the configuration has no [default] section"))?;
-    Ok((raw.location, default))
+    Ok((raw.location, default, raw.rights))
 }
 
 /// The configuration as the file spells it, in file order.
@@ -613,6 +666,14 @@ fn parse_raw(body: &str) -> Result<(Vec<RawLocation>, RawDefault), MoiraError> {
 pub struct Document {
     pub locations: Vec<DocLocation>,
     pub default: DocDefault,
+    /// `None` when the file has no `[rights]` table.
+    pub rights: Option<DocRights>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocRights {
+    pub duration: String,
+    pub renew_grant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,8 +691,12 @@ pub struct DocDefault {
 }
 
 pub fn parse_document(text: &str) -> Result<Document, MoiraError> {
-    let (locations, default) = parse_raw(text)?;
+    let (locations, default, rights) = parse_raw(text)?;
     Ok(Document {
+        rights: rights.map(|r| DocRights {
+            duration: r.duration.unwrap_or_else(|| DEFAULT_RIGHT_DURATION.to_string()),
+            renew_grant: r.renew_grant.unwrap_or(false),
+        }),
         locations: locations
             .into_iter()
             .map(|l| DocLocation {
@@ -692,6 +757,9 @@ pub fn emit(doc: &Document) -> String {
         doc.default.mode.as_str(),
         toml_string(&doc.default.trash)
     ));
+    if let Some(r) = &doc.rights {
+        out.push_str(&format!("\n[rights]\nduration = {}\nrenew_grant = {}\n", toml_string(&r.duration), r.renew_grant));
+    }
     out
 }
 
@@ -705,10 +773,11 @@ pub fn content_fingerprint(bytes: &[u8]) -> String {
 }
 
 fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Config, MoiraError> {
-    let (raw_locations, raw_default) = parse_raw(body)?;
+    let (raw_locations, raw_default, raw_rights) = parse_raw(body)?;
     if raw_default.mode == Mode::Protected {
         return Err(cfg_err("[default] mode cannot be \"protected\""));
     }
+    let rights = rights_policy(raw_rights)?;
     let default = DefaultRule {
         mode: raw_default.mode,
         trash: parse_trash(&raw_default.trash)?,
@@ -749,6 +818,7 @@ fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Confi
     Ok(Config {
         locations,
         default,
+        rights,
         source,
         temp_mismatch: temp_mismatch(folders),
         absent,
@@ -1049,5 +1119,69 @@ mod tests {
         assert_eq!(raw.schema, 1);
         assert_eq!(raw.location.len(), 5);
         assert_eq!(raw.default.unwrap().trash, "72h");
+        assert!(raw.rights.is_none());
+    }
+
+    fn policy(rights: &str) -> Result<RightsPolicy, MoiraError> {
+        let body = format!("schema = 1\n[default]\nmode = \"created\"\ntrash = \"72h\"\n{rights}");
+        let (_, _, raw) = parse_raw(&body)?;
+        rights_policy(raw)
+    }
+
+    fn with_duration(d: &str) -> Result<RightsPolicy, MoiraError> {
+        policy(&format!("[rights]\nduration = \"{d}\"\n"))
+    }
+
+    #[test]
+    fn without_a_rights_table_the_policy_is_a_day_and_grants_are_not_renewed() {
+        let defaults = RightsPolicy { duration_secs: 86_400, renew_grant: false };
+        assert_eq!(policy("").unwrap(), defaults);
+        assert_eq!(policy("[rights]\n").unwrap(), defaults);
+        assert_eq!(RightsPolicy::default(), defaults);
+        assert_eq!(builtin_document().rights, None);
+    }
+
+    #[test]
+    fn a_sign_before_the_digits_is_refused_and_leading_zeros_are_read_as_the_number() {
+        for bad in ["+24h", "+1d", "+0h"] {
+            assert!(parse_trash(bad).is_err(), "{bad}");
+            assert!(with_duration(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_trash("0024h").unwrap(), TrashPolicy::Keep(24 * 3_600));
+        assert_eq!(with_duration("0024h").unwrap().duration_secs, 24 * 3_600);
+        assert_eq!(parse_trash("none").unwrap(), TrashPolicy::None);
+    }
+
+    #[test]
+    fn right_durations_between_an_hour_and_thirty_days_are_accepted() {
+        for (text, secs) in [("72h", 72 * 3_600), ("3d", 3 * 86_400), ("1h", 3_600), ("30d", 30 * 86_400), ("720h", 30 * 86_400)] {
+            assert_eq!(with_duration(text).unwrap().duration_secs, secs, "{text}");
+        }
+    }
+
+    #[test]
+    fn right_durations_outside_the_bounds_or_unparsable_invalidate_the_configuration() {
+        for text in ["59m", "31d", "721h", "0h", "-1h", "abc", "none", "", "1", "h", "+0h"] {
+            let e = with_duration(text).unwrap_err();
+            assert_eq!(e.code(), Code::Config, "{text}");
+        }
+    }
+
+    #[test]
+    fn renew_grant_is_a_boolean_and_nothing_else_is_a_rights_key() {
+        assert!(policy("[rights]\nrenew_grant = true\n").unwrap().renew_grant);
+        assert!(!policy("[rights]\nrenew_grant = false\n").unwrap().renew_grant);
+        for bad in ["renew_grant = \"yes\"", "renew_grant = 1", "extra = 1", "duration = 72"] {
+            assert!(policy(&format!("[rights]\n{bad}\n")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_rights_table_survives_the_canonical_rewrite() {
+        let text = "schema = 1\n[default]\nmode = \"created\"\ntrash = \"72h\"\n[rights]\nduration = \"3d\"\nrenew_grant = true\n";
+        let doc = parse_document(text).unwrap();
+        assert_eq!(doc.rights, Some(DocRights { duration: "3d".into(), renew_grant: true }));
+        assert_eq!(parse_document(&emit(&doc)).unwrap(), doc);
+        assert!(!emit(&builtin_document()).contains("[rights]"));
     }
 }

@@ -1239,7 +1239,7 @@ fn config_accept_fixes_changed_locations() {
 fn clock_reset_fixes_a_clock_that_ran_ahead() {
     let w = world();
     w.start();
-    w.registry().reset_clock(NOW + 100_000).unwrap();
+    w.registry().reset_clock(NOW + 100_000, 86_400).unwrap();
     expect_code(w.run(&session_env(SESSION_A), w.root(), &["mktemp"]), Code::Clock, 1);
     expect_code(granted(&w, &w.dir("work/x"), SESSION_A), Code::Clock, 1);
     w.run(&plain_env(), w.root(), &["clock", "reset"]).unwrap();

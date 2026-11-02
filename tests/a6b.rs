@@ -109,6 +109,10 @@ fn urlencode(s: &str) -> String {
 struct Row<'a>(&'a str, &'a str, &'a str, &'a str);
 
 fn form(base: &str, default_mode: &str, default_trash: &str, rows: &[Row]) -> String {
+    form_rights(base, default_mode, default_trash, rows, "24h", "false")
+}
+
+fn form_rights(base: &str, default_mode: &str, default_trash: &str, rows: &[Row], duration: &str, renew: &str) -> String {
     let mut out = format!("base={}&default_mode={}&default_trash={}", urlencode(base), default_mode, urlencode(default_trash));
     for Row(path, mode, applies, trash) in rows {
         out.push_str(&format!(
@@ -119,6 +123,7 @@ fn form(base: &str, default_mode: &str, default_trash: &str, rows: &[Row]) -> St
             urlencode(trash)
         ));
     }
+    out.push_str(&format!("&rights_duration={}&rights_renew={renew}", urlencode(duration)));
     out
 }
 
@@ -258,6 +263,7 @@ fn configured() -> (World, std::path::PathBuf) {
             mode: Mode::Created,
             trash: "72h".into(),
         },
+        rights: None,
     };
     std::fs::write(w.config_file(), config::emit(&doc)).unwrap();
     {
@@ -268,6 +274,88 @@ fn configured() -> (World, std::path::PathBuf) {
 }
 
 // -------------------------------------------------------------------- the tests
+
+#[test]
+fn the_page_shows_the_effective_rights_policy_defaults_included() {
+    let (w, _) = configured();
+    let srv = Srv::start(w);
+    let doc = srv.document();
+    assert_eq!(doc["document"]["rights"]["duration"], "24h");
+    assert_eq!(doc["document"]["rights"]["renew_grant"], false);
+    assert!(doc["check"]["text"].as_str().unwrap().contains("rights: duration=1d renew_grant=false\n"), "{doc}");
+}
+
+#[test]
+fn a_save_with_a_rights_policy_writes_the_table_and_the_rewrite_keeps_it() {
+    let (w, plain) = configured();
+    let srv = Srv::start(w);
+    let base = srv.document()["fingerprint"].as_str().unwrap().to_string();
+    let plain_text = plain.to_str().unwrap();
+    let rows = [Row(plain_text, "touched", "", "none")];
+    let saved = srv.post_form(&form_rights(&base, "created", "72h", &rows, "0072h", "true"));
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let text = std::fs::read_to_string(srv.w.config_file()).unwrap();
+    assert!(text.ends_with("\n[rights]\nduration = \"72h\"\nrenew_grant = true\n"), "{text}");
+    let doc = srv.document();
+    assert_eq!(doc["canonical"], true);
+    assert_eq!(doc["document"]["rights"]["duration"], "72h");
+    assert_eq!(doc["document"]["rights"]["renew_grant"], true);
+    assert!(doc["check"]["text"].as_str().unwrap().contains("rights: duration=3d renew_grant=true\n"));
+
+    let again = srv.post_form(&form_rights(doc["fingerprint"].as_str().unwrap(), "created", "72h", &rows, "72h", "true"));
+    assert_eq!(again.json()["status"], "unchanged", "{}", again.body);
+}
+
+#[test]
+fn saving_the_default_policy_adds_no_table() {
+    let (w, plain) = configured();
+    let srv = Srv::start(w);
+    let base = srv.document()["fingerprint"].as_str().unwrap().to_string();
+    let rows = [Row(plain.to_str().unwrap(), "touched", "", "none")];
+    let r = srv.post_form(&form_rights(&base, "created", "72h", &rows, "24h", "false"));
+    assert_eq!(r.json()["status"], "unchanged", "{}", r.body);
+    assert!(!std::fs::read_to_string(srv.w.config_file()).unwrap().contains("[rights]"));
+}
+
+#[test]
+fn a_form_without_the_rights_fields_is_refused_and_keeps_the_table_of_the_file() {
+    let (w, plain) = configured();
+    let srv = Srv::start(w);
+    let base = srv.document()["fingerprint"].as_str().unwrap().to_string();
+    let rows = [Row(plain.to_str().unwrap(), "touched", "", "none")];
+    let saved = srv.post_form(&form_rights(&base, "created", "72h", &rows, "1h", "true"));
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let before = std::fs::read(srv.w.config_file()).unwrap();
+    let fp = saved.json()["fingerprint"].as_str().unwrap().to_string();
+
+    let full = form(&fp, "created", "72h", &rows);
+    let bare = full.split("&rights_duration=").next().unwrap();
+    let only_duration = format!("{bare}&rights_duration=24h");
+    let only_renew = format!("{bare}&rights_renew=false");
+    let swapped = format!("{bare}&rights_renew=false&rights_duration=24h");
+    for posted in [bare, only_duration.as_str(), only_renew.as_str(), swapped.as_str()] {
+        let r = srv.post_form(posted);
+        assert_eq!(r.status, 400, "{posted}: {}", r.body);
+        assert_eq!(std::fs::read(srv.w.config_file()).unwrap(), before, "{posted}");
+    }
+}
+
+#[test]
+fn the_page_refuses_an_invalid_rights_policy_and_leaves_the_file_alone() {
+    let (w, plain) = configured();
+    let before = std::fs::read(w.config_file()).unwrap();
+    let srv = Srv::start(w);
+    let base = srv.document()["fingerprint"].as_str().unwrap().to_string();
+    let rows = [Row(plain.to_str().unwrap(), "touched", "", "none")];
+    for bad in ["59m", "31d", "0h", "-1h", "+0h", "+24h", "abc", "none", "", "721h"] {
+        let r = srv.post_form(&form_rights(&base, "created", "72h", &rows, bad, "false"));
+        assert_eq!(r.status, 422, "{bad}: {}", r.body);
+        assert_eq!(std::fs::read(srv.w.config_file()).unwrap(), before, "{bad}");
+    }
+    let r = srv.post_form(&form_rights(&base, "created", "72h", &rows, "72h", "maybe"));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(std::fs::read(srv.w.config_file()).unwrap(), before);
+}
 
 #[test]
 fn the_page_carries_a_fresh_nonce_on_every_inline_script_and_style_and_every_security_header() {
@@ -511,6 +599,7 @@ fn a_save_writes_exactly_the_emitted_document_and_the_same_save_again_writes_not
             mode: Mode::Touched,
             trash: "3d".into(),
         },
+        rights: None,
     };
     let text = config::emit(&expected);
     assert_eq!(std::fs::read_to_string(srv.w.config_file()).unwrap(), text);
@@ -850,6 +939,7 @@ fn configured_two() -> (World, std::path::PathBuf, std::path::PathBuf) {
             mode: Mode::Created,
             trash: "72h".into(),
         },
+        rights: None,
     };
     std::fs::write(w.config_file(), config::emit(&doc)).unwrap();
     {

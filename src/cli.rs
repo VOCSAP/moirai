@@ -407,7 +407,8 @@ fn clock_reset(ctx: &Context) -> Result<String, Failure> {
     let refuse = |e: MoiraError| Failure::refused("clock reset", &e);
     let dirs = ctx.dirs().map_err(refuse)?;
     let mut registry = Registry::open(&dirs.db_dir).map_err(refuse)?;
-    registry.reset_clock(ctx.now).map_err(refuse)?;
+    let duration = config::load_read_only(ctx.folders, &dirs, &registry).map_err(refuse)?.rights.duration_secs;
+    registry.reset_clock(ctx.now, duration).map_err(refuse)?;
     Ok(format!("clock maximum reset to {}\n", render::iso_utc(ctx.now)))
 }
 

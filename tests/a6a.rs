@@ -28,6 +28,7 @@ fn doc(locations: Vec<DocLocation>) -> Document {
             mode: Mode::Created,
             trash: "72h".into(),
         },
+        rights: None,
     }
 }
 
