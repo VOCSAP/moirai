@@ -21,7 +21,7 @@ const SUBJECT: &str = "mktemp";
 const RIGHT_SECS: i64 = 86_400;
 /// Further attempts after a name collision.
 const RETRIES: usize = 3;
-const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+pub(crate) const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 pub fn run(ctx: &Context, in_dir: Option<&str>, format: PathFormat) -> Result<String, Failure> {
     let (mut st, dirs) = started(ctx, SUBJECT)?;

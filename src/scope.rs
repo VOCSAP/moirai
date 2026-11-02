@@ -288,7 +288,7 @@ fn main_worktree(listing: &str) -> Result<Option<String>, String> {
 }
 
 /// `cwd` is the folder `dir` names or lies below it, decided by identity.
-fn cwd_is_inside(cwd: &Path, dir: &Identity) -> Result<bool, MoiraError> {
+pub(crate) fn cwd_is_inside(cwd: &Path, dir: &Identity) -> Result<bool, MoiraError> {
     let text = cwd.to_str().ok_or_else(|| scope_err("the working directory is not valid UTF-8"))?;
     let here = identity::open_following(&path::normalize(text, cwd).map_err(MoiraError::from)?)?;
     Ok(here.identity == *dir || ancestry::chain(&here.final_path)?.iter().any(|a| a.identity == *dir))

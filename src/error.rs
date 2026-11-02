@@ -16,6 +16,12 @@ pub enum Code {
     Protected,
     Revoked,
     NotConfirmed,
+    NotGranted,
+    Expired,
+    Busy,
+    NoTrash,
+    MovedIn,
+    Partial,
 }
 
 impl Code {
@@ -35,6 +41,12 @@ impl Code {
             Code::Protected => "MOIRA-E-PROTECTED",
             Code::Revoked => "MOIRA-E-REVOKED",
             Code::NotConfirmed => "MOIRA-E-NOT-CONFIRMED",
+            Code::NotGranted => "MOIRA-E-NOT-GRANTED",
+            Code::Expired => "MOIRA-E-EXPIRED",
+            Code::Busy => "MOIRA-E-BUSY",
+            Code::NoTrash => "MOIRA-E-NO-TRASH",
+            Code::MovedIn => "MOIRA-E-MOVED-IN",
+            Code::Partial => "MOIRA-E-PARTIAL",
         }
     }
 }

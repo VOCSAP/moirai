@@ -1,0 +1,553 @@
+//! `moira rm`: every operand is authorized before any is touched; each target
+//! is then detached by handle next to where it was, checked again as a
+//! detached tree, and only then removed.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Write};
+use std::iter::once;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use crate::ancestry;
+use crate::caller;
+use crate::cli::{started, Context, Failure};
+use crate::config::{self, Config, TrashPolicy};
+use crate::detach;
+use crate::error::{escape, Code, MoiraError};
+use crate::guards;
+use crate::identity::{self, Identity, Kind, Resolved};
+use crate::input_chain;
+use crate::mktemp::ALPHABET;
+use crate::path::{self, WinPath};
+use crate::protect::{ProtectSet, ProtectedKind, Refusal};
+use crate::random;
+use crate::registry::{Deleting, Origin, Registry, Revocation, Right, TrashRow, TrashState};
+use crate::render;
+use crate::scope;
+use crate::walk::{self, Entry, Limits};
+
+const SUBJECT: &str = "rm";
+/// A folder detached by `rm` waits under this name beside its original place.
+const DETACHED_PREFIX: &str = ".moira-del-";
+/// File system dates can be coarser than the clock.
+const SLACK_SECS: i64 = 2;
+const FILETIME_UNIX_OFFSET: i64 = 11_644_473_600;
+
+fn filetime(unix_secs: i64) -> i64 {
+    (unix_secs + FILETIME_UNIX_OFFSET) * 10_000_000
+}
+
+struct Az<'a> {
+    ctx: &'a Context<'a>,
+    rights: &'a [Right],
+    revocations: &'a [Revocation],
+    protect: &'a ProtectSet,
+    config: &'a Config,
+}
+
+struct Plan {
+    operand: String,
+    target: Resolved,
+    ancestors: Vec<Identity>,
+    right: Right,
+    entry_count: usize,
+}
+
+struct Staged {
+    plan: Plan,
+    id: String,
+    original: WinPath,
+    detached: WinPath,
+    parent_path: WinPath,
+    parent: Identity,
+    entries: Vec<Entry>,
+}
+
+impl Staged {
+    /// The objects that may be deleted under the detached root: itself and its tree.
+    fn tree(&self) -> Vec<Identity> {
+        once(self.plan.target.identity).chain(self.entries.iter().map(|e| e.identity)).collect()
+    }
+}
+
+pub fn run(ctx: &Context, operands: &[String]) -> Result<String, Failure> {
+    let (mut st, dirs) = started(ctx, SUBJECT)?;
+    let refuse = |e: MoiraError| Failure::refused(SUBJECT, &e);
+
+    // Claude Code always sets the session id: a tool call without one has had
+    // it removed, and must not fall back on the working directory.
+    if ctx.env.get("CLAUDE_CODE_SESSION_ID").is_none_or(str::is_empty)
+        && caller::is_tool_call_in(&ctx.env, ctx.ancestors, ctx.hosts)
+    {
+        return Err(refuse(MoiraError::new(
+            Code::Scope,
+            "a tool call without CLAUDE_CODE_SESSION_ID has no scope; the variable was removed from the environment",
+        )));
+    }
+    let mut scope = scope::resolve(&st.registry, &ctx.cwd, &ctx.env).map_err(refuse)?;
+    scope::commit(&mut st.registry, &mut scope, ctx.now).map_err(refuse)?;
+    st.registry.advance_clock(ctx.now).map_err(refuse)?;
+
+    let mut protect = ProtectSet::build(&st.config, &st.registry, &dirs).map_err(refuse)?;
+    let mut warnings = String::new();
+    let (notes, settled) = recover(&mut st.registry, &protect).map_err(refuse)?;
+    for w in notes {
+        warnings.push_str(&w);
+    }
+    if settled {
+        protect = ProtectSet::build(&st.config, &st.registry, &dirs).map_err(refuse)?;
+    }
+    let rights: Vec<Right> = st.registry.rights().map_err(refuse)?.into_iter().filter(|r| r.scope == scope.key).collect();
+    let revocations = st.registry.revocations().map_err(refuse)?;
+    let az = Az {
+        ctx,
+        rights: &rights,
+        revocations: &revocations,
+        protect: &protect,
+        config: &st.config,
+    };
+
+    let mut plans = Vec::new();
+    let mut refused = String::new();
+    for op in operands {
+        match authorize(&az, op) {
+            Ok(p) => plans.push(p),
+            Err(e) => refused.push_str(&Failure::refused(op, &e).stderr),
+        }
+    }
+    if !refused.is_empty() {
+        return Err(Failure {
+            code: 1,
+            stdout: String::new(),
+            stderr: warnings + &refused,
+        });
+    }
+    let _ = std::io::stderr().write_all(warnings.as_bytes());
+    execute(&az, &mut st.registry, &scope.key, absorb(plans))
+}
+
+fn authorize(az: &Az, operand: &str) -> Result<Plan, MoiraError> {
+    let ctx = az.ctx;
+    let wp = path::normalize(operand, &ctx.cwd).map_err(MoiraError::from)?;
+    input_chain::check(&wp)?;
+    let target = identity::open(&wp)?;
+    let shown = escape(target.final_path.as_str());
+    if target.reparse_tag.is_some() {
+        return Err(MoiraError::new(Code::Reparse, format!("{shown} is a junction or a link; nothing is removed")));
+    }
+    let chain = ancestry::chain(&target.final_path)?;
+
+    let nearest = |eligible: bool| {
+        once(&target)
+            .chain(&chain)
+            .find_map(|r| az.rights.iter().find(|x| x.identity == r.identity && (ctx.now < x.expires_at) == eligible))
+    };
+    let right = match (nearest(true), nearest(false)) {
+        (Some(r), _) => r.clone(),
+        (None, Some(r)) => {
+            return Err(MoiraError::new(
+                Code::Expired,
+                format!(
+                    "the right covering {shown} expired at {}; the operator renews it with `moira grant`",
+                    render::iso_utc(r.expires_at)
+                ),
+            ))
+        }
+        (None, None) => {
+            return Err(MoiraError::new(
+                Code::NotGranted,
+                format!(
+                    "no right of this scope covers {shown}; make the folder with `moira mktemp`, which registers it, \
+                     or ask the operator to grant it"
+                ),
+            ))
+        }
+    };
+
+    let ids: Vec<Identity> = once(&target).chain(&chain).map(|r| r.identity).collect();
+    let revoked = guards::covering_revocation(az.revocations, &ids, target.final_path.as_str(), &|_| false)
+        .or_else(|| az.revocations.iter().find(|v| guards::path_within(target.final_path.as_str(), &v.path)));
+    if let Some(v) = revoked {
+        return Err(revoked_error(&shown, v));
+    }
+
+    if let Some(r) = az.protect.check_target(&target, &chain) {
+        let what = match r {
+            Refusal::Protected(kind) => format!("is protected ({kind:?})"),
+            Refusal::AncestorOfProtected => "contains a protected object".into(),
+            Refusal::UnderTree => "is inside a protected tree".into(),
+        };
+        return Err(MoiraError::new(Code::Protected, format!("{shown} {what}; it is never removed")));
+    }
+    let name = target.final_path.file_name().unwrap_or_default();
+    if ProtectSet::is_git_name(name) || name.to_ascii_lowercase().starts_with(DETACHED_PREFIX) {
+        return Err(MoiraError::new(
+            Code::Protected,
+            format!("{shown} is named {}; a git folder and a folder detached by moira are never removed", escape(name)),
+        ));
+    }
+    if scope::cwd_is_inside(&ctx.cwd, &target.identity)? {
+        return Err(MoiraError::new(
+            Code::Busy,
+            format!("{shown} contains the working directory; leave it (`cd ..`) and run moira rm again"),
+        ));
+    }
+
+    let selection = config::select(az.config, &chain, &target);
+    if selection.trash != TrashPolicy::None {
+        return Err(MoiraError::new(
+            Code::NoTrash,
+            format!("{shown} lies in a place that keeps a trash, which is not available yet; nothing was changed"),
+        ));
+    }
+
+    if right.origin == Origin::Mktemp
+        && right.identity != target.identity
+        && created_ticks(&target.final_path)? < filetime(right.created_at - SLACK_SECS)
+    {
+        return Err(moved_in(&shown));
+    }
+    let entries = walk::walk(&target, &Limits::default())?;
+    check_tree(az, &right, &entries)?;
+    Ok(Plan {
+        operand: operand.to_string(),
+        ancestors: chain.iter().map(|r| r.identity).collect(),
+        entry_count: entries.len(),
+        target,
+        right,
+    })
+}
+
+fn revoked_error(shown: &str, v: &Revocation) -> MoiraError {
+    MoiraError::new(
+        Code::Revoked,
+        format!(
+            "{shown} is covered by the revocation of {} (scope {}); the operator lifts it with `moira grant`",
+            escape(&v.path),
+            escape(&v.scope)
+        ),
+    )
+}
+
+fn moved_in(shown: &str) -> MoiraError {
+    MoiraError::new(
+        Code::MovedIn,
+        format!(
+            "{shown} was created before the folder that covers it, so it was probably moved in from elsewhere; \
+             copy it under a new name if it is meant to be removed"
+        ),
+    )
+}
+
+fn created_ticks(p: &WinPath) -> Result<i64, MoiraError> {
+    let io = |e: &dyn std::fmt::Display| {
+        MoiraError::new(Code::Io, format!("cannot read the creation date of {}: {e}", escape(p.as_str())))
+    };
+    let t = std::fs::metadata(p.to_extended()).and_then(|m| m.created()).map_err(|e| io(&e))?;
+    let d = t.duration_since(UNIX_EPOCH).map_err(|e| io(&e))?;
+    Ok(filetime(d.as_secs() as i64) + i64::from(d.subsec_nanos() / 100))
+}
+
+/// What a detached tree must satisfy; also run on the tree once it is detached.
+fn check_tree(az: &Az, right: &Right, entries: &[Entry]) -> Result<(), MoiraError> {
+    let shown = |e: &Entry| escape(e.path.as_str());
+    if let Some(e) = entries.iter().find(|e| e.reparse_tag.is_some()) {
+        return Err(MoiraError::new(
+            Code::Reparse,
+            format!("{} is a junction or a link inside the tree; nothing is removed", shown(e)),
+        ));
+    }
+    if !az.revocations.is_empty() {
+        let by_id: HashMap<Identity, &Revocation> = az.revocations.iter().map(|v| (v.identity, v)).collect();
+        if let Some((e, v)) = entries.iter().find_map(|e| by_id.get(&e.identity).map(|v| (e, *v))) {
+            return Err(revoked_error(&shown(e), v));
+        }
+    }
+    if let Some(hit) = az.protect.contains_protected(entries).first() {
+        return Err(MoiraError::new(
+            Code::Protected,
+            format!("the tree holds {}, a protected {:?}; it is never removed", escape(hit.path.as_str()), hit.kind),
+        ));
+    }
+    let made_since = filetime(right.created_at);
+    if let Some(e) = entries.iter().find(|e| {
+        e.kind == Kind::Directory && ProtectSet::is_git_name(e.path.file_name().unwrap_or_default()) && e.created <= made_since
+    }) {
+        return Err(MoiraError::new(
+            Code::Protected,
+            format!("the tree holds a git folder, {}, that is older than the right covering it; a repository made elsewhere is never removed", shown(e)),
+        ));
+    }
+    if right.origin == Origin::Mktemp {
+        let floor = filetime(right.created_at - SLACK_SECS);
+        if let Some(e) = entries.iter().find(|e| e.created < floor) {
+            return Err(moved_in(&shown(e)));
+        }
+    }
+    Ok(())
+}
+
+/// A duplicate, and an operand lying inside another, are covered by the one kept.
+fn absorb(plans: Vec<Plan>) -> Vec<Plan> {
+    let ids: Vec<Identity> = plans.iter().map(|p| p.target.identity).collect();
+    let keep: Vec<bool> = plans
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            !ids[..i].contains(&p.target.identity) && !ids.iter().any(|other| p.ancestors.contains(other))
+        })
+        .collect();
+    plans.into_iter().zip(keep).filter_map(|(p, k)| k.then_some(p)).collect()
+}
+
+fn random_id() -> Result<String, MoiraError> {
+    let mut buf = [0u8; 16];
+    random::fill(&mut buf)?;
+    Ok(buf.iter().map(|b| ALPHABET[(b & 31) as usize] as char).collect())
+}
+
+fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result<String, Failure> {
+    let ctx = az.ctx;
+    if let Some(fault @ ("rm_replace_target" | "rm_vanish_target")) = ctx.fault.as_deref() {
+        for p in &plans {
+            let _ = std::fs::rename(p.target.final_path.to_extended(), format!("{}.swapped", p.target.final_path.to_extended()));
+            if fault == "rm_replace_target" {
+                let _ = std::fs::create_dir(p.target.final_path.to_extended());
+            }
+        }
+    }
+    let mut staged: Vec<Staged> = Vec::new();
+    for plan in plans {
+        let operand = plan.operand.clone();
+        match stage(reg, ctx, scope, plan) {
+            Ok(s) => staged.push(s),
+            Err(e) => return Err(abandon(reg, staged, &operand, &e)),
+        }
+    }
+    if ctx.fault.as_deref() == Some("rm_after_detach") {
+        std::process::exit(70);
+    }
+
+    if let Err((operand, e)) = recheck(az, &mut staged) {
+        return Err(abandon(reg, staged, &operand, &e));
+    }
+    if let Some(flag) = ctx.fault.as_deref().and_then(|f| f.strip_prefix("rm_wait_before_deleting:")) {
+        wait_for(flag);
+    }
+    let trees: Vec<Vec<Identity>> = staged.iter().map(Staged::tree).collect();
+    let items: Vec<Deleting> = staged
+        .iter()
+        .zip(&trees)
+        .map(|(s, tree)| Deleting {
+            id: &s.id,
+            tree: tree.clone(),
+            ancestors: &s.plan.ancestors,
+            path: s.original.as_str(),
+        })
+        .collect();
+    if let Err(e) = reg.start_deleting(&items) {
+        return Err(abandon(reg, staged, SUBJECT, &e));
+    }
+    if ctx.fault.as_deref() == Some("rm_after_deleting") {
+        std::process::exit(71);
+    }
+    if let Some(flag) = ctx.fault.as_deref().and_then(|f| f.strip_prefix("rm_wait_for_go:")) {
+        wait_for(flag);
+    }
+
+    let (mut out, mut remaining) = (String::new(), Vec::new());
+    for (s, tree) in staged.iter().zip(trees) {
+        let allowed: HashSet<Identity> = tree.into_iter().collect();
+        match detach::delete_tree(&s.detached, s.plan.target.kind, &allowed) {
+            Ok(()) => {
+                if let Err(e) = reg.delete_trash(&s.id) {
+                    remaining.push(format!("{} (its record could not be deleted: {})", escape(s.detached.as_str()), e.message()));
+                }
+                out.push_str(&format!("removed {}\n", escape(s.original.as_str())));
+            }
+            Err(e) => remaining.push(format!("{} ({})", escape(s.detached.as_str()), e.message())),
+        }
+    }
+    if remaining.is_empty() {
+        return Ok(out);
+    }
+    let mut f = Failure::internal(
+        SUBJECT,
+        &MoiraError::new(
+            Code::Partial,
+            format!("not everything was removed; what remains is listed, and the next `moira rm` finishes it: {}", remaining.join("; ")),
+        ),
+    );
+    f.stdout = out;
+    Err(f)
+}
+
+/// Records the intent, then detaches the target by handle.
+fn stage(reg: &mut Registry, ctx: &Context, scope: &str, plan: Plan) -> Result<Staged, MoiraError> {
+    let original = plan.target.final_path.clone();
+    let parent_path = original
+        .parent()
+        .ok_or_else(|| MoiraError::new(Code::Protected, "a volume root is never removed"))?;
+    let parent = identity::open(&parent_path)?;
+    let owner_start = detach::own_start()?;
+    let id = random_id()?;
+    let detached = parent_path.join_trusted(&format!("{DETACHED_PREFIX}{id}"));
+    reg.insert_trash(&TrashRow {
+        id: id.clone(),
+        trash_dir: plan.target.identity,
+        object: plan.target.identity,
+        original_path: original.as_str().to_string(),
+        parent: parent.identity,
+        scope: scope.to_string(),
+        state: TrashState::Staged,
+        created_at: ctx.now,
+        purge_after: ctx.now,
+        owner_pid: Some(i64::from(std::process::id())),
+        owner_start: Some(owner_start),
+        entry_count: Some(plan.entry_count as i64),
+    })?;
+    let name = format!("{DETACHED_PREFIX}{id}");
+    if let Err(e) = detach::rename_into(&original, &plan.target.identity, &parent_path, &parent.identity, &name) {
+        let _ = reg.delete_trash(&id);
+        return Err(e);
+    }
+    Ok(Staged {
+        plan,
+        id,
+        original,
+        detached,
+        parent_path,
+        parent: parent.identity,
+        entries: Vec::new(),
+    })
+}
+
+/// A test stands in for a process that acts between the checks and the removal.
+fn wait_for(flag: &str) {
+    for _ in 0..1200 {
+        if Path::new(flag).exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::process::exit(72);
+}
+
+/// The authorization of the tree, run again on what was detached.
+fn recheck(az: &Az, staged: &mut [Staged]) -> Result<(), (String, MoiraError)> {
+    for s in staged {
+        let op = || s.plan.operand.clone();
+        let found = identity::open(&s.detached).map_err(|e| (op(), e))?;
+        if found.identity != s.plan.target.identity {
+            return Err((
+                op(),
+                MoiraError::new(Code::Changed, format!("{} is not the detached object", escape(s.detached.as_str()))),
+            ));
+        }
+        let entries = walk::walk(&found, &Limits::default()).map_err(|e| (op(), e))?;
+        check_tree(az, &s.plan.right, &entries).map_err(|e| (op(), e))?;
+        s.entries = entries;
+    }
+    Ok(())
+}
+
+/// Puts every detached target back. Nothing has been removed yet, and every
+/// row is still `staged`.
+fn abandon(reg: &mut Registry, staged: Vec<Staged>, operand: &str, cause: &MoiraError) -> Failure {
+    let mut stuck = Vec::new();
+    for s in staged.into_iter().rev() {
+        let name = s.original.file_name().unwrap_or_default();
+        match detach::rename_into(&s.detached, &s.plan.target.identity, &s.parent_path, &s.parent, name) {
+            Ok(()) => {
+                let _ = reg.delete_trash(&s.id);
+            }
+            Err(e) => stuck.push(format!("{} ({})", escape(s.detached.as_str()), e.message())),
+        }
+    }
+    if stuck.is_empty() {
+        return Failure::refused(operand, cause);
+    }
+    Failure::internal(
+        operand,
+        &MoiraError::new(
+            Code::Partial,
+            format!(
+                "{}; these could not be put back and stay detached, with a record that the next `moira rm` uses to put them back once this process is gone: {}",
+                cause.message(),
+                stuck.join("; ")
+            ),
+        ),
+    )
+}
+
+/// Rows whose `rm` has exited: a staged target is put back, a deleting one is
+/// finished. A row that cannot be settled stays, and is reported. The flag
+/// tells whether any row was settled.
+fn recover(reg: &mut Registry, protect: &ProtectSet) -> Result<(Vec<String>, bool), MoiraError> {
+    let (mut warnings, mut settled) = (Vec::new(), false);
+    let revocations = reg.revocations()?;
+    for row in reg.trash_rows()? {
+        let (Some(pid), Some(start)) = (row.owner_pid, row.owner_start) else { continue };
+        if !matches!(row.state, TrashState::Staged | TrashState::Deleting) || !detach::process_gone(pid, start) {
+            continue;
+        }
+        match recover_row(reg, protect, &revocations, &row) {
+            Ok(()) => settled = true,
+            Err(why) => warnings.push(format!(
+                "moira: warning: the folder detached as {DETACHED_PREFIX}{} was left as it is: {why}\n",
+                escape(&row.id)
+            )),
+        }
+    }
+    Ok((warnings, settled))
+}
+
+/// A `deleting` row deletes only the objects its record lists; anything else
+/// found under it, a protected object included, stops the recovery before
+/// anything is deleted.
+fn recover_row(reg: &mut Registry, protect: &ProtectSet, revocations: &[Revocation], row: &TrashRow) -> Result<(), String> {
+    let text = |e: MoiraError| e.to_string();
+    let original = path::normalize(&row.original_path, Path::new(r"C:\")).map_err(|e| e.to_string())?;
+    let parent = original.parent().ok_or("the recorded place has no parent")?;
+    let detached = parent.join_trusted(&format!("{DETACHED_PREFIX}{}", row.id));
+    match std::fs::symlink_metadata(detached.to_extended()) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return reg.delete_trash(&row.id).map_err(text),
+        Err(e) => return Err(e.to_string()),
+    }
+    let found = identity::open(&detached).map_err(text)?;
+    if found.identity != row.object {
+        return Err("the detached object is not the recorded one".into());
+    }
+    if row.state == TrashState::Staged {
+        if identity::open(&parent).map_err(text)?.identity != row.parent {
+            return Err("its original parent was replaced".into());
+        }
+        let name = original.file_name().ok_or("the recorded place has no name")?;
+        detach::rename_into(&detached, &row.object, &parent, &row.parent, name).map_err(text)?;
+    } else {
+        let allowed: HashSet<Identity> = reg.trash_entries(&row.id).map_err(text)?.into_iter().collect();
+        let entries = walk::walk(&found, &Limits::default()).map_err(text)?;
+        if let Some(e) = entries.iter().find(|e| e.reparse_tag.is_some()) {
+            return Err(format!("{} is a junction or a link", escape(e.path.as_str())));
+        }
+        // The row's own placeholder makes the root a `TrashDir`; any other kind is a different protected object.
+        if protect.kind_of(&found.identity).is_some_and(|k| k != ProtectedKind::TrashDir) {
+            return Err("the detached folder is a protected object".into());
+        }
+        let ids: Vec<Identity> = once(found.identity).chain(entries.iter().map(|e| e.identity)).collect();
+        if let Some(v) = guards::covering_revocation(revocations, &ids, &row.original_path, &|_| false)
+            .or_else(|| revocations.iter().find(|v| guards::path_within(&row.original_path, &v.path)))
+        {
+            return Err(format!("it is covered by the revocation of {}", escape(&v.path)));
+        }
+        if let Some(h) = protect.contains_protected(&entries).first() {
+            return Err(format!("{} is a protected object", escape(h.path.as_str())));
+        }
+        if let Some(e) = entries.iter().find(|e| !allowed.contains(&e.identity)) {
+            return Err(format!("{} is not among the objects that were being removed", escape(e.path.as_str())));
+        }
+        detach::delete_tree(&detached, found.kind, &allowed).map_err(text)?;
+    }
+    reg.delete_trash(&row.id).map_err(text)
+}

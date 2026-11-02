@@ -12,9 +12,10 @@ use crate::folders::FolderSource;
 use crate::paths::Dirs;
 use crate::registry::Registry;
 use crate::render::{self, PathFormat};
-use crate::{grant, ls, mktemp, startup};
+use crate::{grant, ls, mktemp, rm, startup};
 
 pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|wsl]\n\
+       moira rm [--] <path>...\n\
        moira grant <dir> [--session <uuid>]\n\
        moira ls [--all] [--json]\n\
        moira config check | config accept\n\
@@ -85,6 +86,7 @@ impl Failure {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Mktemp { in_dir: Option<String>, format: PathFormat },
+    Rm { operands: Vec<String> },
     Grant { dir: String, session: Option<String> },
     Ls { all: bool, json: bool },
     ConfigCheck,
@@ -151,6 +153,25 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 }
             }
             Ok(Command::Mktemp { in_dir, format })
+        }
+        "rm" => {
+            let mut operands = Vec::new();
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                if a == "--" {
+                    operands.extend(it.by_ref().cloned());
+                } else if a == "--recursive" || (a.starts_with('-') && a.len() > 1 && a[1..].chars().all(|c| "rRfF".contains(c))) {
+                    return Err("moira rm is always recursive: -r, -f and --recursive are not accepted".into());
+                } else if a.starts_with('-') && a.len() > 1 {
+                    return Err(format!("unexpected option {}", escape(a)));
+                } else {
+                    operands.push(a.clone());
+                }
+            }
+            if operands.is_empty() {
+                return Err("rm needs at least one path".into());
+            }
+            Ok(Command::Rm { operands })
         }
         "grant" => {
             let (mut dir, mut session) = (None, None);
@@ -221,6 +242,7 @@ pub fn run(args: &[String], ctx: &Context) -> Result<String, Failure> {
     }
     match cmd {
         Command::Mktemp { in_dir, format } => mktemp::run(ctx, in_dir.as_deref(), format),
+        Command::Rm { operands } => rm::run(ctx, &operands),
         Command::Grant { dir, session } => grant::run(ctx, &dir, session.as_deref()),
         Command::Ls { all, json } => ls::run(ctx, all, json),
         Command::ConfigCheck => config_check(ctx),
@@ -372,6 +394,22 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<Command, String> {
         parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn rm_takes_operands_and_double_dash_ends_the_options() {
+        assert_eq!(p(&["rm", "a", "b"]).unwrap(), Command::Rm { operands: vec!["a".into(), "b".into()] });
+        assert_eq!(p(&["rm", "--", "-r", "b"]).unwrap(), Command::Rm { operands: vec!["-r".into(), "b".into()] });
+    }
+
+    #[test]
+    fn rm_refuses_recursive_force_and_unknown_options_and_no_operand() {
+        for flag in ["-r", "-f", "-rf", "--recursive"] {
+            assert!(p(&["rm", flag, "a"]).unwrap_err().contains("always recursive"), "{flag}");
+        }
+        assert!(p(&["rm", "--x", "a"]).is_err());
+        assert!(p(&["rm"]).is_err());
+        assert!(p(&["rm", "--"]).is_err());
     }
 
     #[test]

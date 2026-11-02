@@ -5,6 +5,7 @@ use rusqlite::types::Type;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 
 use crate::error::{escape, Code, MoiraError};
+use crate::guards;
 use crate::identity::Identity;
 
 pub const DB_FILE: &str = "moira.db";
@@ -66,6 +67,30 @@ CREATE TABLE trash (
   entry_count        INTEGER
 );
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"#, r#"
+CREATE TABLE trash_next (
+  id                 TEXT PRIMARY KEY,
+  trash_dir_identity BLOB    NOT NULL CHECK (length(trash_dir_identity) = 24),
+  object_identity    BLOB    NOT NULL CHECK (length(object_identity) = 24),
+  original_path      TEXT    NOT NULL,
+  parent_identity    BLOB    NOT NULL CHECK (length(parent_identity) = 24),
+  scope              TEXT    NOT NULL,
+  state              TEXT    NOT NULL CHECK (state IN ('intent', 'staged', 'deleting', 'moved', 'purging')),
+  created_at         INTEGER NOT NULL,
+  purge_after        INTEGER NOT NULL,
+  owner_pid          INTEGER,
+  owner_start        INTEGER,
+  entry_count        INTEGER
+);
+INSERT INTO trash_next SELECT * FROM trash;
+DROP TABLE trash;
+ALTER TABLE trash_next RENAME TO trash;
+"#, r#"
+CREATE TABLE trash_entries (
+  trash_id TEXT NOT NULL,
+  identity BLOB NOT NULL CHECK (length(identity) = 24),
+  PRIMARY KEY (trash_id, identity)
+);
 "#];
 
 fn db(e: rusqlite::Error) -> MoiraError {
@@ -161,6 +186,8 @@ pub struct Session {
 pub enum TrashState {
     Intent,
     Staged,
+    /// Detached by `rm` and committed to removal; its rights are already gone.
+    Deleting,
     Moved,
     Purging,
 }
@@ -170,6 +197,7 @@ impl TrashState {
         match self {
             TrashState::Intent => "intent",
             TrashState::Staged => "staged",
+            TrashState::Deleting => "deleting",
             TrashState::Moved => "moved",
             TrashState::Purging => "purging",
         }
@@ -179,6 +207,7 @@ impl TrashState {
         match s {
             "intent" => Some(TrashState::Intent),
             "staged" => Some(TrashState::Staged),
+            "deleting" => Some(TrashState::Deleting),
             "moved" => Some(TrashState::Moved),
             "purging" => Some(TrashState::Purging),
             _ => None,
@@ -200,6 +229,16 @@ pub struct TrashRow {
     pub owner_pid: Option<i64>,
     pub owner_start: Option<i64>,
     pub entry_count: Option<i64>,
+}
+
+/// One target switched to removal by [`Registry::start_deleting`].
+pub struct Deleting<'a> {
+    pub id: &'a str,
+    /// The target and every entry of its tree.
+    pub tree: Vec<Identity>,
+    pub ancestors: &'a [Identity],
+    /// The target's original final path.
+    pub path: &'a str,
 }
 
 /// Every write is its own short `BEGIN IMMEDIATE` transaction opened and closed
@@ -659,6 +698,91 @@ impl Registry {
             return Err(MoiraError::new(
                 Code::Db,
                 format!("trash entry {} was not in state {}; another moira process changed it", escape(id), from.as_str()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Commits staged entries to removal in one transaction: each row becomes
+    /// `Deleting`, its tree's identities are recorded as the only objects
+    /// that may be deleted under it, and the rights of those identities are
+    /// dropped. Once a row is `Deleting` nothing is put back, so no right
+    /// outlives its object. A row that is not staged, or missing, cancels all
+    /// of it (`MOIRA-E-PARTIAL`), and so does a revocation, of any scope, on
+    /// an identity of the tree or of an ancestor, or on a path above or below
+    /// the target (`MOIRA-E-REVOKED`).
+    pub fn start_deleting(&mut self, items: &[Deleting]) -> Result<(), MoiraError> {
+        let mut cancel: Option<MoiraError> = None;
+        let outcome = self.write(|tx| {
+            for item in items {
+                let n = tx.execute(
+                    "UPDATE trash SET state = 'deleting' WHERE id = ?1 AND state = 'staged'",
+                    params![item.id],
+                )?;
+                if n != 1 {
+                    cancel = Some(MoiraError::new(
+                        Code::Partial,
+                        format!("trash entry {} was not staged; another moira process changed it", escape(item.id)),
+                    ));
+                    return Err(rusqlite::Error::StatementChangedRows(n));
+                }
+                let mut ins = tx.prepare("INSERT OR IGNORE INTO trash_entries (trash_id, identity) VALUES (?1, ?2)")?;
+                for t in &item.tree {
+                    ins.execute(params![item.id, t.to_bytes().as_slice()])?;
+                }
+            }
+            // Read after the rows are recorded: a revocation written since the
+            // authorization is seen, and the commit then carries nothing.
+            let mut st = tx.prepare("SELECT identity, path FROM revocations")?;
+            let revoked: Vec<(Identity, String)> =
+                st.query_map([], |r| Ok((ident(r, 0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+            for item in items {
+                let hit = revoked.iter().find(|(id, path)| {
+                    item.tree.contains(id)
+                        || item.ancestors.contains(id)
+                        || guards::path_within(item.path, path)
+                        || guards::path_within(path, item.path)
+                });
+                if let Some((_, path)) = hit {
+                    cancel = Some(MoiraError::new(
+                        Code::Revoked,
+                        format!("{} is covered by the revocation of {}, recorded while it was being removed", escape(item.path), escape(path)),
+                    ));
+                    return Err(rusqlite::Error::StatementChangedRows(0));
+                }
+            }
+            for item in items {
+                tx.execute(
+                    "DELETE FROM rights WHERE identity IN (SELECT identity FROM trash_entries WHERE trash_id = ?1)",
+                    params![item.id],
+                )?;
+            }
+            Ok(())
+        });
+        match (outcome, cancel) {
+            (_, Some(e)) => Err(e),
+            (r, None) => r,
+        }
+    }
+
+    /// Identities that may be deleted under the trash row `id`.
+    pub fn trash_entries(&self, id: &str) -> Result<Vec<Identity>, MoiraError> {
+        let mut st = self.conn.prepare("SELECT identity FROM trash_entries WHERE trash_id = ?1").map_err(db)?;
+        let rows = st.query_map(params![id], |r| ident(r, 0)).map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)
+    }
+
+    /// Deletes the row and its recorded entries. `MOIRA-E-PARTIAL` when no
+    /// such row exists.
+    pub fn delete_trash(&mut self, id: &str) -> Result<(), MoiraError> {
+        let n = self.write(|tx| {
+            tx.execute("DELETE FROM trash_entries WHERE trash_id = ?1", params![id])?;
+            tx.execute("DELETE FROM trash WHERE id = ?1", params![id])
+        })?;
+        if n != 1 {
+            return Err(MoiraError::new(
+                Code::Partial,
+                format!("trash entry {} does not exist; another moira process removed it", escape(id)),
             ));
         }
         Ok(())
@@ -1134,5 +1258,173 @@ mod tests {
         assert!(r.conn.is_autocommit());
         let _ = r.set_trash_state("x", TrashState::Intent, TrashState::Moved);
         assert!(r.conn.is_autocommit());
+        let _ = r.start_deleting(&[del("x", vec![])]);
+        let _ = r.delete_trash("x");
+        assert!(r.conn.is_autocommit());
+    }
+
+    fn del(id: &str, tree: Vec<Identity>) -> Deleting<'_> {
+        Deleting {
+            id,
+            tree,
+            ancestors: &[],
+            path: r"C:\target",
+        }
+    }
+
+    fn revocation(identity: Identity, path: &str) -> Revocation {
+        Revocation {
+            identity,
+            path: path.into(),
+            scope: "session:other".into(),
+            reason: "t".into(),
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn a_revocation_on_the_tree_an_ancestor_or_a_path_cancels_the_switch_and_keeps_the_rights() {
+        let anc = Identity::new(1, [5; 16]);
+        let cases = [
+            (revocation(big(), r"C:\elsewhere"), "tree"),
+            (revocation(anc, r"C:\elsewhere"), "ancestor"),
+            (revocation(Identity::new(1, [6; 16]), r"C:\target\inside"), "path below"),
+            (revocation(Identity::new(1, [7; 16]), "C:"), "path above"),
+        ];
+        for (rev, what) in cases {
+            let d = dir();
+            let mut r = Registry::create(d.path()).unwrap();
+            r.put_right(&Right {
+                identity: big(),
+                path: r"C:\target".into(),
+                scope: "session:s".into(),
+                origin: Origin::Grant,
+                created_at: 1,
+                last_seen_at: 1,
+                expires_at: 9,
+            })
+            .unwrap();
+            r.insert_trash(&trash_row("T1", TrashState::Staged)).unwrap();
+            r.put_revocation(&rev).unwrap();
+            let item = Deleting {
+                id: "T1",
+                tree: vec![big()],
+                ancestors: &[anc],
+                path: r"C:\target",
+            };
+            assert_eq!(r.start_deleting(&[item]).unwrap_err().code(), Code::Revoked, "{what}");
+            assert_eq!(r.trash_rows().unwrap()[0].state, TrashState::Staged, "{what}");
+            assert!(r.trash_entries("T1").unwrap().is_empty(), "{what}");
+            assert_eq!(r.rights().unwrap().len(), 1, "{what}");
+        }
+    }
+
+    fn trash_row(id: &str, state: TrashState) -> TrashRow {
+        TrashRow {
+            id: id.into(),
+            trash_dir: big(),
+            object: big(),
+            original_path: r"C:\x".into(),
+            parent: big(),
+            scope: "session:s".into(),
+            state,
+            created_at: 1,
+            purge_after: 2,
+            owner_pid: Some(7),
+            owner_start: Some(8),
+            entry_count: Some(9),
+        }
+    }
+
+    #[test]
+    fn a_database_at_the_first_schema_upgrades_with_its_trash_rows_intact() {
+        let d = dir();
+        {
+            let c = Connection::open(d.path().join(DB_FILE)).unwrap();
+            c.pragma_update(None, "journal_mode", "wal").unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            c.execute(
+                "INSERT INTO trash (id, trash_dir_identity, object_identity, original_path, parent_identity, scope,
+                                    state, created_at, purge_after, owner_pid, owner_start, entry_count)
+                 VALUES ('T1', ?1, ?1, 'C:\\x', ?1, 'session:s', 'staged', 1, 2, 7, 8, 9)",
+                params![big().to_bytes().as_slice()],
+            )
+            .unwrap();
+        }
+        let r = Registry::open(d.path()).unwrap();
+        assert_eq!(r.user_version().unwrap(), MIGRATIONS.len() as i64);
+        assert_eq!(r.trash_rows().unwrap(), vec![trash_row("T1", TrashState::Staged)]);
+    }
+
+    #[test]
+    fn start_deleting_changes_the_state_and_drops_the_rights_together() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let right = Right {
+            identity: big(),
+            path: r"C:\x".into(),
+            scope: "session:s".into(),
+            origin: Origin::Mktemp,
+            created_at: 1,
+            last_seen_at: 1,
+            expires_at: 9,
+        };
+        r.put_right(&right).unwrap();
+        r.insert_trash(&trash_row("T1", TrashState::Staged)).unwrap();
+        r.start_deleting(&[del("T1", vec![big(), Identity::new(1, [2; 16])])]).unwrap();
+        assert_eq!(r.trash_rows().unwrap()[0].state, TrashState::Deleting);
+        assert_eq!(r.trash_entries("T1").unwrap().len(), 2);
+        assert!(r.rights().unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_deleting_on_a_row_that_is_not_staged_drops_no_right() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let right = Right {
+            identity: big(),
+            path: r"C:\x".into(),
+            scope: "session:s".into(),
+            origin: Origin::Mktemp,
+            created_at: 1,
+            last_seen_at: 1,
+            expires_at: 9,
+        };
+        r.put_right(&right).unwrap();
+        r.insert_trash(&trash_row("T1", TrashState::Moved)).unwrap();
+        assert_eq!(r.start_deleting(&[del("T1", vec![big()])]).unwrap_err().code(), Code::Partial);
+        assert_eq!(r.rights().unwrap().len(), 1);
+        assert!(r.trash_entries("T1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_row_that_is_not_staged_cancels_the_whole_switch() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.insert_trash(&trash_row("T1", TrashState::Staged)).unwrap();
+        r.insert_trash(&trash_row("T2", TrashState::Moved)).unwrap();
+        let e = r.start_deleting(&[del("T1", vec![big()]), del("T2", vec![big()])]).unwrap_err();
+        assert_eq!(e.code(), Code::Partial);
+        assert!(r.trash_rows().unwrap().iter().all(|t| t.state != TrashState::Deleting));
+        assert!(r.trash_entries("T1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_trash_row_is_deleted_by_id() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.insert_trash(&trash_row("T1", TrashState::Staged)).unwrap();
+        r.start_deleting(&[del("T1", vec![big()])]).unwrap();
+        r.delete_trash("T1").unwrap();
+        assert!(r.trash_rows().unwrap().is_empty());
+        assert!(r.trash_entries("T1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_row_that_does_not_exist_is_partial() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        assert_eq!(r.delete_trash("nope").unwrap_err().code(), Code::Partial);
     }
 }

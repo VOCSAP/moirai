@@ -11,7 +11,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::error::{escape, Code, MoiraError};
 use crate::identity::{
-    attribute_tag, check_file_id, handle_identity, open_handle, os_error, Identity, Kind, Resolved,
+    attribute_tag, check_file_id, handle_identity, open_handle, os_error, Handle, Identity, Kind, Resolved,
 };
 use crate::path::WinPath;
 
@@ -44,10 +44,10 @@ pub struct Entry {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Raw {
-    name: String,
-    file_id: i64,
-    attributes: u32,
+pub(crate) struct Raw {
+    pub(crate) name: String,
+    pub(crate) file_id: i64,
+    pub(crate) attributes: u32,
     created: i64,
     ea_size: u32,
 }
@@ -139,6 +139,16 @@ fn list_dir(
         ));
     }
 
+    list_handle(&h, dir, each)
+}
+
+/// Hands each entry of the directory behind `h` to `each`, one buffer at a
+/// time. `dir` only appears in messages.
+pub(crate) fn list_handle(
+    h: &Handle,
+    dir: &WinPath,
+    each: &mut dyn FnMut(Raw) -> Result<(), MoiraError>,
+) -> Result<(), MoiraError> {
     // u64 elements give the 8-byte alignment the records require.
     let mut buf = vec![0u64; BUFFER_BYTES / 8];
     let mut class = FileIdBothDirectoryRestartInfo;
