@@ -235,6 +235,7 @@ Après une suppression constatée, seuls les objets réellement supprimés sont 
 - **Clone local avec liens physiques.** Un clone local fait avec des liens physiques conserve les dates de création de la source : `moira rm` le refuse (`MOIRA-E-MOVED-IN`). Contournement : `--no-hardlinks`, ou un clone depuis un dépôt distant.
 - **Dates de création.** Les refus `MOIRA-E-MOVED-IN` et du dossier `.git` plus ancien que le droit reposent sur des dates de création qu'un agent peut fixer lui-même : ils protègent contre une erreur, pas contre une falsification. Les dépôts enregistrés restent protégés par identité.
 - **Identifiant de session forgé ou repris.** `CLAUDE_CODE_SESSION_ID` est posé par l'appelant : un identifiant forgé ou copié donne le scope de cette session. `ls` ne montre l'identifiant complet que pour la session de l'appelant, ce qui réduit la fuite sans la supprimer.
+- **Cible de latence de `rm` non tenue.** `rm` de 10 fichiers dépasse la cible indicative de 60 ms (p95) dans les trois modes mesurés ; chiffres et détail dans [`measures.md`](measures.md).
 - **Horloge avancée.** Une horloge réglée en avant rend les entrées de la corbeille échues trop tôt, et une purge les supprime alors ; moira ne peut pas le détecter. Une horloge reculée de plus de 5 minutes est refusée (`MOIRA-E-CLOCK`).
 
 ## 12. Questions encore ouvertes

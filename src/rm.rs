@@ -342,15 +342,16 @@ fn random_id() -> Result<String, MoiraError> {
 
 fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result<String, Failure> {
     let ctx = az.ctx;
-    if let Some(fault @ ("rm_replace_target" | "rm_vanish_target")) = ctx.fault.as_deref() {
+    let replace = crate::fault_is!(ctx.fault.as_deref(), "rm_replace_target");
+    if replace || crate::fault_is!(ctx.fault.as_deref(), "rm_vanish_target") {
         for p in &plans {
             let _ = std::fs::rename(p.target.final_path.to_extended(), format!("{}.swapped", p.target.final_path.to_extended()));
-            if fault == "rm_replace_target" {
+            if replace {
                 let _ = std::fs::create_dir(p.target.final_path.to_extended());
             }
         }
     }
-    if ctx.fault.as_deref() == Some("rm_replace_trash") {
+    if crate::fault_is!(ctx.fault.as_deref(), "rm_replace_trash") {
         for site in plans.iter().filter_map(|p| p.into_trash.as_ref()) {
             let _ = std::fs::rename(site.path.to_extended(), format!("{}.swapped", site.path.to_extended()));
             let _ = std::fs::create_dir(site.path.to_extended());
@@ -364,17 +365,17 @@ fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result
             Err(e) => return Err(abandon(reg, staged, &operand, &e)),
         }
     }
-    if ctx.fault.as_deref() == Some("rm_after_detach") {
+    if crate::fault_is!(ctx.fault.as_deref(), "rm_after_detach") {
         std::process::exit(70);
     }
-    if ctx.fault.as_deref() == Some("rm_after_trash_move") && staged.iter().any(|s| s.trashed) {
+    if crate::fault_is!(ctx.fault.as_deref(), "rm_after_trash_move") && staged.iter().any(|s| s.trashed) {
         std::process::exit(73);
     }
 
     if let Err((operand, e)) = recheck(az, &mut staged) {
         return Err(abandon(reg, staged, &operand, &e));
     }
-    if let Some(flag) = ctx.fault.as_deref().and_then(|f| f.strip_prefix("rm_wait_before_deleting:")) {
+    if let Some(flag) = crate::fault_arg!(ctx.fault.as_deref(), "rm_wait_before_deleting:") {
         wait_for(flag);
     }
     let trees: Vec<Vec<Identity>> = staged.iter().map(Staged::tree).collect();
@@ -391,10 +392,10 @@ fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result
     if let Err(e) = reg.commit_removals(&deleting, &moving) {
         return Err(abandon(reg, staged, SUBJECT, &e));
     }
-    if ctx.fault.as_deref() == Some("rm_after_deleting") {
+    if crate::fault_is!(ctx.fault.as_deref(), "rm_after_deleting") {
         std::process::exit(71);
     }
-    if let Some(flag) = ctx.fault.as_deref().and_then(|f| f.strip_prefix("rm_wait_for_go:")) {
+    if let Some(flag) = crate::fault_arg!(ctx.fault.as_deref(), "rm_wait_for_go:") {
         wait_for(flag);
     }
 
@@ -438,10 +439,7 @@ fn stage(reg: &mut Registry, ctx: &Context, scope: &str, mut plan: Plan) -> Resu
         .ok_or_else(|| MoiraError::new(Code::Protected, "a volume root is never removed"))?;
     let parent = identity::open(&parent_path)?;
     let owner_start = detach::own_start()?;
-    let fixed = ctx
-        .fault
-        .as_deref()
-        .and_then(|f| f.strip_prefix("rm_fixed_id:"))
+    let fixed = crate::fault_arg!(ctx.fault.as_deref(), "rm_fixed_id:")
         .filter(|id| id.len() == 16 && id.bytes().all(|b| ALPHABET.contains(&b)));
     let id = match fixed {
         Some(fixed) => fixed.to_string(),
@@ -454,7 +452,7 @@ fn stage(reg: &mut Registry, ctx: &Context, scope: &str, mut plan: Plan) -> Resu
         _ => None,
     };
     let into_trash = existing.is_some();
-    if let (true, Some(dir)) = (ctx.fault.as_deref() == Some("rm_replace_trash_late"), &existing) {
+    if let (true, Some(dir)) = (crate::fault_is!(ctx.fault.as_deref(), "rm_replace_trash_late"), &existing) {
         let _ = std::fs::rename(dir.path.to_extended(), format!("{}.swapped", dir.path.to_extended()));
         let _ = std::fs::create_dir(dir.path.to_extended());
     }

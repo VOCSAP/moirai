@@ -58,7 +58,8 @@ pub fn run(ctx: &Context, all: bool, json: bool) -> Result<String, Failure> {
             })
             .collect();
         return Ok(format!(
-            "{{\"scope\":{},\"now\":{},\"clock_ok\":{},\"rights\":[{}],\"revocations\":[{}]}}\n",
+            "{{{}\"scope\":{},\"now\":{},\"clock_ok\":{},\"rights\":[{}],\"revocations\":[{}]}}\n",
+            crate::hooks::json_banner(),
             scope.as_ref().map_or("null".to_string(), |s| json_str(&s.key)),
             ctx.now,
             clock.is_none(),
@@ -67,7 +68,7 @@ pub fn run(ctx: &Context, all: bool, json: bool) -> Result<String, Failure> {
         ));
     }
 
-    let mut out = String::new();
+    let mut out = crate::hooks::banner().to_string();
     if let Some(sc) = &scope {
         out.push_str(&format!("scope: {}\n", escape(&sc.key)));
         if sc.is_session() && sc.from_record {

@@ -148,7 +148,7 @@ pub fn ensure(reg: &mut Registry, site: &Site, fault: Option<&str>) -> Result<Di
             identity: id,
         });
     }
-    if let Some(kind) = fault.and_then(|f| f.strip_prefix("trash_raced:")) {
+    if let Some(kind) = crate::fault_arg!(fault, "trash_raced:") {
         race(reg, &site.path, kind);
     }
     let made = match create_dir(&site.path) {
@@ -162,7 +162,7 @@ pub fn ensure(reg: &mut Registry, site: &Site, fault: Option<&str>) -> Result<Di
             return Err(MoiraError::new(Code::Reparse, "the new trash folder is a reparse point"));
         }
         let id = identity::handle_identity(&made, &site.path)?;
-        if fault == Some("trash_register_fails") {
+        if crate::fault_is!(fault, "trash_register_fails") {
             return Err(MoiraError::new(Code::Db, "injected failure while registering the trash"));
         }
         reg.register_trash(&id, site.replacing.as_ref())?;
@@ -572,14 +572,15 @@ pub fn ls(ctx: &Context, all: bool, json: bool) -> Result<String, Failure> {
             })
             .collect();
         return Ok(format!(
-            "{{\"scope\":{},\"now\":{},\"entries\":[{}]}}\n",
+            "{{{}\"scope\":{},\"now\":{},\"entries\":[{}]}}\n",
+            crate::hooks::json_banner(),
             scope.as_ref().map_or("null".to_string(), |s| json_str(&s.key)),
             ctx.now,
             items.join(",")
         ));
     }
 
-    let mut out = String::new();
+    let mut out = crate::hooks::banner().to_string();
     for r in &rows {
         out.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\t{}",
@@ -745,7 +746,7 @@ pub fn restore(ctx: &Context, id: &str) -> Result<String, Failure> {
 
     let (pid, start) = (i64::from(std::process::id()), detach::own_start().map_err(refuse)?);
     st.registry.claim_for_restore(&row, note.as_deref(), pid, start).map_err(refuse)?;
-    if ctx.fault.as_deref() == Some("restore_after_claim") {
+    if crate::fault_is!(ctx.fault.as_deref(), "restore_after_claim") {
         std::process::exit(74);
     }
     let name = original.file_name().unwrap_or_default();

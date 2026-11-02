@@ -6,11 +6,22 @@ Ce fichier guide les agents qui travaillent dans ce dépôt.
 
 `moira` est un CLI Windows en Rust. Il tient le registre des dossiers que les agents Claude Code créent ou modifient, et n'autorise une suppression récursive (`moira rm`) que sur ces dossiers, tant que le droit est valide (24 h après le dernier constat). Le plan qui fait foi est [`docs/plan.md`](docs/plan.md) ; ses décisions O1 à O13 sont celles de l'opérateur et ne se rouvrent pas sans lui.
 
-État : conception arrêtée, sondes du lot 1 mesurées ([`docs/probes.md`](docs/probes.md)), aucun code produit. Tranche en cours : A (résolveur, registre, corbeille, `rm`, `mktemp`, `grant`, `ls`), livrée en cinq lots A1 à A5.
+État : conception arrêtée, sondes du lot 1 mesurées ([`docs/probes.md`](docs/probes.md)), tranche A livrée (résolveur, registre, corbeille, `rm`, `mktemp`, `grant`, `ls`, `trash ls/restore/adopt`, `purge`, `config check/accept`, `db init`, `clock reset`). Les hooks d'observation n'existent pas encore. Suite selon [`docs/plan.md`](docs/plan.md) § 11 : tranches B (Write/Edit) et C (Bash/PowerShell), adaptation du garde de suppression, puis lot d'activation.
 
 ## Commandes
 
-Seul le crate des sondes existe pour l'instant ; il n'a pas de tests.
+Le crate principal est à la racine ; le crate des sondes est dans `probes/` et n'a pas de tests. La feature `test-hooks` redirige dossier de données, horloge, racine de corbeille et injection de fautes ; elle n'est jamais activée dans le binaire installé.
+
+```bash
+cargo build --release
+cargo test
+cargo test --features test-hooks
+cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features test-hooks -- -D warnings
+cargo test --release --features test-hooks --test measures -- --ignored   # réécrit docs/measures.md, dure plusieurs minutes
+```
+
+Les tests tournent aussi sous une session Claude Code : ils doivent garder `env_clear` et leurs redirections, sinon ils lisent l'environnement de la session (identifiant de session, dossiers de données).
 
 ```bash
 cargo build --release --manifest-path probes/Cargo.toml
@@ -20,8 +31,8 @@ probes/target/release/trash_root.exe C D    # corbeille à la racine des volumes
 
 ## Architecture visée
 
-- Un seul binaire one-shot, lancé à chaque appel d'outil : ni démon, ni réseau. Le coût est dominé par le lancement du processus (environ 5 ms par CreateProcess, plus de 30 ms via Git Bash).
-- Rôles : `moira hook <event>` observe (JSON du hook sur stdin) et ne refuse rien, sauf une révocation impossible à écrire ; `moira rm` décide et supprime ; `mktemp` crée un dossier déjà enregistré ; `ls`, `grant`, `forget`, `trash`, `purge` sont réservés à l'opérateur et refusés depuis un appel d'outil en V1.
+- Un seul binaire one-shot, lancé à chaque appel d'outil : ni démon, ni réseau. Le coût est mesuré dans [`docs/measures.md`](docs/measures.md) : environ 18 ms (p50) pour un lancement à vide par CreateProcess, 80 ms (p50) pour `rm` de 10 fichiers ; la cible de 60 ms (p95) n'est pas tenue.
+- Rôles : `moira hook <event>` (visé, pas encore écrit) observe (JSON du hook sur stdin) et ne refuse rien, sauf une révocation impossible à écrire ; `moira rm` décide et supprime ; `mktemp` crée un dossier déjà enregistré. Autorisés depuis un appel d'outil : `ls`, `trash ls`, `purge`, `config check`. Réservés à l'opérateur (code de confirmation saisi sur la console) et refusés depuis un appel d'outil : `grant`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`.
 - Deux bases SQLite : les fenêtres Pre/Post en `synchronous=OFF`, les droits et révocations en `NORMAL`.
 - Les détails (modes d'emplacement, renouvellement, déplacements, corbeille) sont dans le plan.
 

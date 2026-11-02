@@ -224,7 +224,8 @@ impl World {
     fn trash_ls(&self, extra: &[&str]) -> String {
         let mut args = vec!["trash", "ls"];
         args.extend(extra);
-        self.run(&session_env(), &args).unwrap()
+        let out = self.run(&session_env(), &args).unwrap();
+        out.strip_prefix(moira::hooks::banner()).unwrap_or(&out).to_string()
     }
     fn start(&self) {
         moira::startup::start(&self.fake, &self.dirs, self.now).unwrap();
@@ -597,6 +598,7 @@ fn a_trash_folder_with_another_identity_than_the_registered_one_refuses_a_trash_
     let _ = assert_no_trash_and_untouched(&w, &d);
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_creator_that_wins_the_race_without_registering_leaves_the_call_refused_and_its_folder_alone() {
     let w = world();
@@ -608,6 +610,7 @@ fn a_creator_that_wins_the_race_without_registering_leaves_the_call_refused_and_
     assert!(d.join("sub/deeper/c.txt").exists() && w.rows().is_empty());
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_creator_that_wins_the_race_and_registers_gives_a_trash_the_call_uses() {
     let w = world();
@@ -617,6 +620,7 @@ fn a_creator_that_wins_the_race_and_registers_gives_a_trash_the_call_uses() {
     assert!(w.trash().join(id).exists());
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_file_that_wins_the_race_for_the_trash_name_is_not_a_trash() {
     let w = world();
@@ -627,6 +631,7 @@ fn a_file_that_wins_the_race_for_the_trash_name_is_not_a_trash() {
     assert!(d.join("a.txt").exists() && w.rows().is_empty());
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_trash_that_cannot_be_registered_is_removed_again_and_the_refusal_says_so() {
     let w = world();
@@ -640,6 +645,7 @@ fn a_trash_that_cannot_be_registered_is_removed_again_and_the_refusal_says_so() 
     w.trash_it(&d);
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_fixed_id_that_is_not_sixteen_symbols_of_the_alphabet_is_ignored() {
     let w = world();
@@ -796,6 +802,7 @@ fn a_trash_mode_and_a_deletion_mode_operand_give_a_trashed_and_a_removed_line() 
     assert!(detached_names(&w.temp()).is_empty());
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn an_id_that_already_exists_in_the_trash_puts_every_operand_back_and_refuses() {
     let w = world();
@@ -1503,6 +1510,21 @@ fn trash_ls_shows_only_the_scope_of_the_caller_and_masks_other_sessions_with_all
     assert_eq!(w.trash_ls(&[]), "");
     let all = w.trash_ls(&["--all"]);
     assert!(all.contains(&id) && !all.contains("22222222-2222-4222-8222-222222222222"), "{all}");
+}
+
+#[test]
+fn listings_state_that_test_hooks_are_compiled_in_only_in_a_build_with_the_feature() {
+    let w = world();
+    let hooked = cfg!(feature = "test-hooks");
+    for args in [&["ls"][..], &["trash", "ls"]] {
+        let text = w.run(&session_env(), args).unwrap();
+        assert_eq!(text.starts_with("moira: test hooks are compiled into this binary\n"), hooked, "{text}");
+        let mut json_args = args.to_vec();
+        json_args.push("--json");
+        let json: serde_json::Value = serde_json::from_str(&w.run(&session_env(), &json_args).unwrap()).unwrap();
+        assert_eq!(json.get("test_hooks").is_some_and(|v| *v == true), hooked, "{json}");
+        assert!(json.get("scope").is_some() && json.get("now").is_some(), "{json}");
+    }
 }
 
 #[test]

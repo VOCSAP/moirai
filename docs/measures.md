@@ -4,6 +4,8 @@ Produit par `tests/measures.rs` (test ignoré), sur le binaire de release compil
 
 Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution du scope, moins de 25 ms avec la table `sessions`.
 
+**La cible n'est pas tenue.** Pour `rm` de 10 fichiers, le p95 mesuré est de 127.6 ms en mode suppression, à côté du parent (p50 82.3 ms), de 281.3 ms en mode corbeille (p50 160.1 ms) et de 283.5 ms en mode suppression vers la corbeille (p50 161.1 ms), contre 60 ms visés. Même le p50 dépasse 60 ms dans ces trois cas. Le lancement à vide (p95 18.9 ms) et `ls` (p95 23.7 ms) restent sous la cible de 25 ms ; la cible de 25 ms avec la table `sessions` n'est mesurée par aucune ligne. Voir « Limites connues » dans [`plan.md`](plan.md).
+
 | Cas | p50 (ms) | p95 (ms) |
 |---|---|---|
 | idle launch (`paths`) | 17.8 | 18.9 |

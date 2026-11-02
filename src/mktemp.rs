@@ -82,7 +82,7 @@ pub fn run(ctx: &Context, in_dir: Option<&str>, format: PathFormat) -> Result<St
         )));
     }
 
-    let started = if ctx.fault.as_deref() == Some("mktemp_stale") {
+    let started = if crate::fault_is!(ctx.fault.as_deref(), "mktemp_stale") {
         SystemTime::now() + Duration::from_secs(3_600)
     } else {
         SystemTime::now()
@@ -101,7 +101,7 @@ pub fn run(ctx: &Context, in_dir: Option<&str>, format: PathFormat) -> Result<St
         last_seen_at: ctx.now,
         expires_at: ctx.now + RIGHT_SECS,
     };
-    let recorded = if ctx.fault.as_deref() == Some("mktemp_record") {
+    let recorded = if crate::fault_is!(ctx.fault.as_deref(), "mktemp_record") {
         Err(MoiraError::new(Code::Db, "injected failure while recording the right"))
     } else {
         st.registry.put_right(&right)

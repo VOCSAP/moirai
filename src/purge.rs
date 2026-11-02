@@ -100,7 +100,7 @@ fn purge_row(reg: &mut Registry, protect: &ProtectSet, row: &TrashRow, fault: Op
     if reg.claim_for_purge(row, pid, start).is_err() {
         return Outcome::Skipped;
     }
-    if fault == Some("purge_after_claim") {
+    if crate::fault_is!(fault, "purge_after_claim") {
         std::process::exit(75);
     }
     if absent {
@@ -151,7 +151,7 @@ fn purge_row(reg: &mut Registry, protect: &ProtectSet, row: &TrashRow, fault: Op
             format!("{} is not among the objects that were put in the trash; nothing was deleted", escape(e.path.as_str())),
         );
     }
-    if let Some(flag) = fault.and_then(|f| f.strip_prefix("purge_wait_for_go:")) {
+    if let Some(flag) = crate::fault_arg!(fault, "purge_wait_for_go:") {
         let _ = std::fs::write(format!("{flag}.reached"), "");
         rm::wait_for(flag);
     }
@@ -216,7 +216,7 @@ pub fn run(ctx: &Context) -> Result<String, Failure> {
 /// reports nothing; a failure goes to the note of the row. Nothing starts
 /// once the process has run for 200 ms.
 pub fn incremental(ctx: &Context, process_start: Instant) {
-    let budget = if ctx.fault.as_deref() == Some("incremental_unbounded") {
+    let budget = if crate::fault_is!(ctx.fault.as_deref(), "incremental_unbounded") {
         Duration::from_secs(3600)
     } else {
         INCREMENTAL_BUDGET

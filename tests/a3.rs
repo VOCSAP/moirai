@@ -175,6 +175,7 @@ impl World {
         ctx.now = now;
         cli::run(&args, &ctx)
     }
+    #[cfg(feature = "test-hooks")]
     fn run_fault(&self, fault: &str, env: &Env, args: &[&str]) -> Result<String, Failure> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let mut ctx = self.ctx(env.clone(), self.root());
@@ -835,6 +836,7 @@ fn mktemp_in_refuses_a_file_as_parent() {
     expect_code(w.run(&session_env(SESSION_A), w.root(), &["mktemp", "--in", file.to_str().unwrap()]), Code::Path, 1);
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn mktemp_removes_the_empty_folder_and_exits_3_when_recording_fails() {
     let w = world();
@@ -1314,6 +1316,7 @@ fn ls_speaks_of_a_session_held_outside_a_repository_only_once_a_call_fixed_it() 
     assert!(after.contains("keeps this scope"), "{after}");
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_folder_found_stale_by_mktemp_exits_1_with_changed_and_leaves_nothing() {
     let w = world();

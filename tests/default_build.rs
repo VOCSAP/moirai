@@ -76,6 +76,38 @@ fn default_binary_does_not_even_contain_the_variable_names() {
     }
 }
 
+const FAULTS: [&str; 18] = [
+    "rm_replace_target",
+    "rm_vanish_target",
+    "rm_replace_trash",
+    "rm_replace_trash_late",
+    "rm_after_detach",
+    "rm_after_deleting",
+    "rm_after_trash_move",
+    "rm_fixed_id",
+    "rm_wait_for_go",
+    "rm_wait_before_deleting",
+    "restore_after_claim",
+    "trash_raced",
+    "trash_register_fails",
+    "purge_after_claim",
+    "purge_wait_for_go",
+    "incremental_unbounded",
+    "mktemp_stale",
+    "mktemp_record",
+];
+
+#[test]
+fn default_binary_does_not_contain_the_fault_names() {
+    let bytes = std::fs::read(default_binary()).unwrap();
+    for name in FAULTS {
+        assert!(
+            !bytes.windows(name.len()).any(|w| w == name.as_bytes()),
+            "{name} is compiled into the default binary"
+        );
+    }
+}
+
 #[test]
 fn profile_variable_pointing_elsewhere_is_refused_by_the_default_binary() {
     let bin = default_binary();

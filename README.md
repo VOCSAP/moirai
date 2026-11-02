@@ -10,7 +10,27 @@ Principes : un binaire one-shot lancé à chaque appel d'outil, sans démon ni r
 
 ## Statut
 
-Conception arrêtée. Lot 1 (sondes) mesuré. Prochaine étape : la spec de la tranche A (résolveur, registre, `rm`, `mktemp`, `grant`, `ls`).
+Tranche A livrée : résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`. Les hooks d'observation ne sont pas encore écrits : un droit ne naît que de `mktemp` ou de `grant`. Prochaines étapes (voir le plan, § Lots) : tranches B (observation Write/Edit) et C (observation Bash/PowerShell), puis adaptation du garde de suppression et lot d'activation.
+
+Mesures de lancement : [`docs/measures.md`](docs/measures.md). La cible de latence de `rm` sur 10 fichiers n'est pas tenue.
+
+## Commandes
+
+```text
+moira mktemp [--in <dir>] [--format win|posix|wsl]
+moira rm [--] <path>...
+moira trash ls [--all] [--json]
+moira trash restore <id>
+moira trash adopt <letter>:
+moira purge
+moira grant <dir> [--session <uuid>]
+moira ls [--all] [--json]
+moira config check | config accept
+moira db init | clock reset
+moira paths
+```
+
+`grant`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur : ils demandent la saisie d'un code affiché sur la console et sont refusés depuis un appel d'outil.
 
 ## Documents
 

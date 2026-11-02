@@ -260,7 +260,8 @@ impl World {
     fn trash_ls(&self, extra: &[&str]) -> String {
         let mut args = vec!["trash", "ls"];
         args.extend(extra);
-        self.run(&session_env(), &args).unwrap()
+        let out = self.run(&session_env(), &args).unwrap();
+        out.strip_prefix(moira::hooks::banner()).unwrap_or(&out).to_string()
     }
     fn start(&self) {
         moira::startup::start(&self.fake, &self.dirs, self.now).unwrap();
@@ -289,6 +290,7 @@ impl World {
             })
             .unwrap();
     }
+    #[cfg(feature = "test-hooks")]
     fn rights(&self) -> Vec<Right> {
         self.registry().rights().unwrap()
     }
@@ -734,6 +736,7 @@ fn a_purging_row_with_a_running_owner_is_skipped_and_restore_refuses_it_as_busy(
     assert!(confirmer.shown.borrow().is_empty());
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_purging_row_whose_owner_is_gone_is_finished_by_purge_and_by_the_incremental_purge_when_it_has_no_note() {
     let w = world();
@@ -840,6 +843,7 @@ fn the_incremental_purge_of_a_row_whose_trash_is_gone_only_notes_the_row() {
 
 // ------------------------------------------------------- deletion mode in the trash
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn deletion_mode_detaches_into_an_existing_registered_trash() {
     let w = world();
@@ -902,6 +906,7 @@ fn a_deletion_mode_operand_after_a_trash_mode_one_that_creates_the_trash_detache
     assert!(w.rows().len() == 1 && detached_names(&w.temp()).is_empty());
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_trash_replaced_between_authorization_and_stage_sends_the_operand_beside_without_a_refusal() {
     let w = world();
@@ -957,6 +962,7 @@ fn a_purging_row_whose_trash_cannot_be_found_stays_purging_with_a_note_and_nothi
     expect_code(w.restore(&id), Code::Busy, 1);
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_trash_replaced_between_the_check_and_the_move_sends_a_deletion_mode_operand_beside() {
     let w = world();

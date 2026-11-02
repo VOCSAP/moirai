@@ -87,6 +87,80 @@ fn sample(name: &str, mut one: impl FnMut() -> Duration) -> Row {
     row
 }
 
+fn ms(d: Duration) -> String {
+    format!("{:.1}", d.as_secs_f64() * 1000.0)
+}
+
+const TARGET_RM_MS: f64 = 60.0;
+const TARGET_SESSIONS_MS: f64 = 25.0;
+const IDLE: &str = "idle launch (`paths`)";
+const LS: &str = "`ls`";
+/// The `rm` rows of 10 files, with how the paragraph names each.
+const RM_10: [(&str, &str); 3] = [
+    ("`rm`, deletion mode, 10 files, beside the parent", "en mode suppression, à côté du parent"),
+    ("`rm`, trash mode, 10 files", "en mode corbeille"),
+    ("`rm`, deletion mode, 10 files, into the trash", "en mode suppression vers la corbeille"),
+];
+
+fn row<'a>(rows: &'a [Row], name: &str) -> &'a Row {
+    rows.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no measured row named {name}"))
+}
+
+fn over(d: Duration, limit_ms: f64) -> bool {
+    d.as_secs_f64() * 1000.0 > limit_ms
+}
+
+/// What the measured rows say about the indicative target, computed from them.
+fn target_paragraph(rows: &[Row]) -> String {
+    let rm: Vec<(&Row, &str)> = RM_10.iter().map(|(name, label)| (row(rows, name), *label)).collect();
+    let missed: Vec<&(&Row, &str)> = rm.iter().filter(|(r, _)| over(r.p95, TARGET_RM_MS)).collect();
+    let figures = |list: Vec<&(&Row, &str)>| {
+        let items: Vec<String> =
+            list.iter().map(|(r, label)| format!("{} ms {label} (p50 {} ms)", ms(r.p95), ms(r.p50))).collect();
+        match items.split_last() {
+            Some((last, head)) if !head.is_empty() => format!("de {} et de {last}", head.join(", de ")),
+            _ => format!("de {}", items[0]),
+        }
+    };
+    let target = TARGET_RM_MS;
+    let mut text = if missed.is_empty() {
+        format!(
+            "**La cible est tenue.** Pour `rm` de 10 fichiers, le p95 mesuré est {}, sous les {target} ms visés.",
+            figures(rm.iter().collect())
+        )
+    } else {
+        let p50_over = missed.iter().filter(|(r, _)| over(r.p50, TARGET_RM_MS)).count();
+        let n = missed.len();
+        let cases = match n {
+            1 => "ce cas".to_string(),
+            2 => "ces deux cas".to_string(),
+            3 => "ces trois cas".to_string(),
+            _ => format!("ces {n} cas"),
+        };
+        let p50 = if p50_over == n {
+            format!("Même le p50 dépasse {target} ms dans {cases}.")
+        } else if p50_over == 0 {
+            format!("Le p50 reste sous {target} ms dans {cases}.")
+        } else {
+            format!("Le p50 dépasse {target} ms dans {p50_over} de {cases}.")
+        };
+        format!(
+            "**La cible n'est pas tenue.** Pour `rm` de 10 fichiers, le p95 mesuré est {}, contre {target} ms visés. {p50}",
+            figures(missed)
+        )
+    };
+    let (idle, ls) = (row(rows, IDLE).p95, row(rows, LS).p95);
+    let verdict = if over(idle, TARGET_SESSIONS_MS) || over(ls, TARGET_SESSIONS_MS) { "ne restent pas sous" } else { "restent sous" };
+    let sessions = TARGET_SESSIONS_MS;
+    text.push_str(&format!(
+        " Le lancement à vide (p95 {} ms) et `ls` (p95 {} ms) {verdict} la cible de {sessions} ms ; la cible de {sessions} ms \
+         avec la table `sessions` n'est mesurée par aucune ligne. Voir « Limites connues » dans [`plan.md`](plan.md).",
+        ms(idle),
+        ms(ls)
+    ));
+    text
+}
+
 #[test]
 #[ignore = "takes minutes and writes docs/measures.md"]
 fn launch_times() {
@@ -147,18 +221,94 @@ fn launch_times() {
         run(&rig, &[os("purge")]).0
     }));
 
-    let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1000.0);
     let mut doc = String::from(
         "# Mesures de lancement\n\n\
          Produit par `tests/measures.rs` (test ignoré), sur le binaire de release compilé avec `test-hooks`. \
          Chaque ligne donne la médiane (p50) et le 95e centile (p95), en millisecondes, de 20 lancements par \
          `CreateProcess`, sur un volume NTFS local. Les arbres de la suite sont créés avant le lancement mesuré.\n\n\
          Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution \
-         du scope, moins de 25 ms avec la table `sessions`.\n\n\
-         | Cas | p50 (ms) | p95 (ms) |\n|---|---|---|\n",
+         du scope, moins de 25 ms avec la table `sessions`.\n\n",
     );
+    doc.push_str(&target_paragraph(&rows));
+    doc.push_str("\n\n| Cas | p50 (ms) | p95 (ms) |\n|---|---|---|\n");
     for r in &rows {
         doc.push_str(&format!("| {} | {} | {} |\n", r.name, ms(r.p50), ms(r.p95)));
     }
     std::fs::write(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs").join("measures.md"), doc).unwrap();
+}
+
+#[cfg(test)]
+mod paragraph {
+    use super::*;
+
+    fn table(values: &[(&str, f64, f64)]) -> Vec<Row> {
+        values
+            .iter()
+            .map(|(name, p50, p95)| Row {
+                name: name.to_string(),
+                p50: Duration::from_micros((p50 * 1000.0).round() as u64),
+                p95: Duration::from_micros((p95 * 1000.0).round() as u64),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_above_the_target_are_listed_with_their_figures() {
+        let rows = table(&[
+            (IDLE, 17.8, 18.9),
+            (LS, 19.9, 23.7),
+            (RM_10[0].0, 82.3, 127.6),
+            (RM_10[1].0, 160.1, 281.3),
+            (RM_10[2].0, 161.1, 283.5),
+        ]);
+        assert_eq!(
+            target_paragraph(&rows),
+            "**La cible n'est pas tenue.** Pour `rm` de 10 fichiers, le p95 mesuré est de 127.6 ms en mode suppression, \
+             à côté du parent (p50 82.3 ms), de 281.3 ms en mode corbeille (p50 160.1 ms) et de 283.5 ms en mode \
+             suppression vers la corbeille (p50 161.1 ms), contre 60 ms visés. Même le p50 dépasse 60 ms dans ces trois \
+             cas. Le lancement à vide (p95 18.9 ms) et `ls` (p95 23.7 ms) restent sous la cible de 25 ms ; la cible de \
+             25 ms avec la table `sessions` n'est mesurée par aucune ligne. Voir « Limites connues » dans [`plan.md`](plan.md)."
+        );
+    }
+
+    #[test]
+    fn only_the_rows_above_the_target_are_listed() {
+        let rows = table(&[
+            (IDLE, 10.0, 12.0),
+            (LS, 11.0, 13.0),
+            (RM_10[0].0, 30.0, 40.0),
+            (RM_10[1].0, 50.0, 90.5),
+            (RM_10[2].0, 20.0, 30.0),
+        ]);
+        let text = target_paragraph(&rows);
+        assert!(
+            text.starts_with(
+                "**La cible n'est pas tenue.** Pour `rm` de 10 fichiers, le p95 mesuré est de 90.5 ms en mode corbeille \
+                 (p50 50.0 ms), contre 60 ms visés. Le p50 reste sous 60 ms dans ce cas."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("suppression"), "{text}");
+    }
+
+    #[test]
+    fn a_table_that_meets_the_target_says_so() {
+        let rows = table(&[
+            (IDLE, 10.0, 12.0),
+            (LS, 11.0, 26.0),
+            (RM_10[0].0, 30.0, 40.0),
+            (RM_10[1].0, 35.0, 59.9),
+            (RM_10[2].0, 20.0, 30.0),
+        ]);
+        let text = target_paragraph(&rows);
+        assert!(
+            text.starts_with(
+                "**La cible est tenue.** Pour `rm` de 10 fichiers, le p95 mesuré est de 40.0 ms en mode suppression, \
+                 à côté du parent (p50 30.0 ms), de 59.9 ms en mode corbeille (p50 35.0 ms) et de 30.0 ms en mode \
+                 suppression vers la corbeille (p50 20.0 ms), sous les 60 ms visés."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("ne restent pas sous la cible de 25 ms"), "{text}");
+    }
 }

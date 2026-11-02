@@ -735,6 +735,7 @@ fn a_busy_operand_puts_the_one_already_detached_back() {
     assert_eq!(w.rights().len(), 2);
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_target_replaced_before_the_move_is_refused_as_changed() {
     let w = world();
@@ -749,6 +750,7 @@ fn a_target_replaced_before_the_move_is_refused_as_changed() {
     assert!(trash_rows(&w).is_empty());
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_target_gone_before_the_move_is_refused_as_changed() {
     let w = world();

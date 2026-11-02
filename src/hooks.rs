@@ -1,9 +1,47 @@
 //! Test-only redirections. Without the `test-hooks` feature none of the
-//! `MOIRA_*` variables is read, and their names are not even compiled in. With
-//! it they are read only when `MOIRA_TEST=1` is also set, and the binary
-//! refuses to start with any of them set otherwise.
+//! `MOIRA_*` variables is read, their names are not compiled in, and every
+//! fault check made through `fault_is!` or `fault_arg!` expands to a constant
+//! (`false`, `None`): the fault names and the code they guard are absent from
+//! the binary. With the feature the variables are read only when `MOIRA_TEST=1`
+//! is also set, and the binary refuses to start with any of them set otherwise.
 
 use std::path::PathBuf;
+
+/// Whether the injected fault is exactly `$name`; `false` without the feature.
+#[cfg(feature = "test-hooks")]
+#[macro_export]
+macro_rules! fault_is {
+    ($fault:expr, $name:literal) => {
+        $fault == Some($name)
+    };
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[macro_export]
+macro_rules! fault_is {
+    ($fault:expr, $name:literal) => {{
+        let _ = $fault;
+        false
+    }};
+}
+
+/// The payload after `$prefix` of the injected fault; `None` without the feature.
+#[cfg(feature = "test-hooks")]
+#[macro_export]
+macro_rules! fault_arg {
+    ($fault:expr, $prefix:literal) => {
+        $fault.and_then(|f| f.strip_prefix($prefix))
+    };
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[macro_export]
+macro_rules! fault_arg {
+    ($fault:expr, $prefix:literal) => {{
+        let _ = $fault;
+        None::<&str>
+    }};
+}
 
 pub const BUILD: &str = if cfg!(feature = "test-hooks") { "test-hooks" } else { "default" };
 
@@ -28,6 +66,24 @@ fn var_in(get: Get, name: &str) -> Option<String> {
 #[cfg(feature = "test-hooks")]
 fn var(name: &str) -> Option<String> {
     var_in(&process_env, name)
+}
+
+/// First line of the text output of the listing commands; empty without the feature.
+pub fn banner() -> &'static str {
+    if cfg!(feature = "test-hooks") {
+        "moira: test hooks are compiled into this binary\n"
+    } else {
+        ""
+    }
+}
+
+/// Leading field of the JSON output of the listing commands; empty without the feature.
+pub fn json_banner() -> &'static str {
+    if cfg!(feature = "test-hooks") {
+        "\"test_hooks\":true,"
+    } else {
+        ""
+    }
 }
 
 /// Names of the redirections currently in force, `none` when there is none.
