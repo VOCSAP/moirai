@@ -339,6 +339,7 @@ fn right(identity: Identity, path: &Path, scope: &str, origin: Origin, created: 
         created_at: created,
         last_seen_at: created,
         expires_at: expires,
+        moved_in_floor: None,
     }
 }
 

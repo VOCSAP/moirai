@@ -1,3 +1,4 @@
+pub mod acquire;
 pub mod ancestry;
 pub mod atomic;
 pub mod caller;

@@ -99,6 +99,7 @@ pub fn run(ctx: &Context, dir: &str, session: Option<&str>) -> Result<String, Fa
         created_at: ctx.now,
         last_seen_at: ctx.now,
         expires_at: ctx.now + RIGHT_SECS,
+        moved_in_floor: None,
     };
     let lifted = st.registry.put_right_lifting(&right).map_err(refuse)?;
 

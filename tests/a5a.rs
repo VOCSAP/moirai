@@ -251,6 +251,7 @@ impl World {
                 created_at: self.now,
                 last_seen_at: self.now,
                 expires_at: self.now + 86_400,
+                moved_in_floor: None,
             })
             .unwrap();
     }

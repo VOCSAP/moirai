@@ -104,8 +104,5 @@ pub fn run(ctx: &Context, all: bool, json: bool) -> Result<String, Failure> {
 }
 
 fn origin_name(r: &Right) -> &'static str {
-    match r.origin {
-        crate::registry::Origin::Mktemp => "mktemp",
-        crate::registry::Origin::Grant => "grant",
-    }
+    r.origin.as_str()
 }

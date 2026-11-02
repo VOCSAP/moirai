@@ -109,7 +109,8 @@ impl Rig {
         p["tool_name"] = json!(tool);
         p["tool_use_id"] = json!(id);
         p["agent_id"] = json!(agent);
-        p["tool_input"] = json!({"file_path": "x.txt"});
+        let file = self.sb.root.join("x.txt");
+        p["tool_input"] = json!({"file_path": file.to_str().unwrap(), "notebook_path": file.to_str().unwrap()});
         p
     }
 

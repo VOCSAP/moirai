@@ -108,6 +108,8 @@ CREATE TABLE rights_next (
 INSERT INTO rights_next SELECT * FROM rights;
 DROP TABLE rights;
 ALTER TABLE rights_next RENAME TO rights;
+"#, r#"
+ALTER TABLE rights ADD COLUMN moved_in_floor INTEGER;
 "#];
 
 const TRASH_KEY_PREFIX: &str = "trash_dir:";
@@ -164,13 +166,15 @@ fn opt_ident(row: &Row, idx: usize) -> rusqlite::Result<Option<Identity>> {
 pub enum Origin {
     Mktemp,
     Grant,
+    Hook,
 }
 
 impl Origin {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Origin::Mktemp => "mktemp",
             Origin::Grant => "grant",
+            Origin::Hook => "hook",
         }
     }
 
@@ -178,6 +182,7 @@ impl Origin {
         match s {
             "mktemp" => Some(Origin::Mktemp),
             "grant" => Some(Origin::Grant),
+            "hook" => Some(Origin::Hook),
             _ => None,
         }
     }
@@ -192,6 +197,9 @@ pub struct Right {
     pub created_at: i64,
     pub last_seen_at: i64,
     pub expires_at: i64,
+    /// File system ticks. `rm` refuses a tree that holds an object created
+    /// before it. `None` for a right born of something other than a creation.
+    pub moved_in_floor: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,11 +446,12 @@ impl Registry {
     pub fn put_right(&mut self, r: &Right) -> Result<(), MoiraError> {
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (identity, scope) DO UPDATE SET
                    path = excluded.path, origin = excluded.origin, created_at = excluded.created_at,
-                   last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at",
+                   last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at,
+                   moved_in_floor = excluded.moved_in_floor",
                 params![
                     r.identity.to_bytes().as_slice(),
                     r.path,
@@ -450,10 +459,34 @@ impl Registry {
                     r.origin.as_str(),
                     r.created_at,
                     r.last_seen_at,
-                    r.expires_at
+                    r.expires_at,
+                    r.moved_in_floor
                 ],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Inserts the right unless a row exists for its identity and scope, whatever
+    /// that row's state; returns whether it inserted.
+    pub fn put_right_if_absent(&mut self, r: &Right) -> Result<bool, MoiraError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (identity, scope) DO NOTHING",
+                params![
+                    r.identity.to_bytes().as_slice(),
+                    r.path,
+                    r.scope,
+                    r.origin.as_str(),
+                    r.created_at,
+                    r.last_seen_at,
+                    r.expires_at,
+                    r.moved_in_floor
+                ],
+            )
+            .map(|n| n == 1)
         })
     }
 
@@ -463,11 +496,12 @@ impl Registry {
     pub fn put_right_lifting(&mut self, r: &Right) -> Result<Vec<Revocation>, MoiraError> {
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (identity, scope) DO UPDATE SET
                    path = excluded.path, origin = excluded.origin, created_at = excluded.created_at,
-                   last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at",
+                   last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at,
+                   moved_in_floor = excluded.moved_in_floor",
                 params![
                     r.identity.to_bytes().as_slice(),
                     r.path,
@@ -475,7 +509,8 @@ impl Registry {
                     r.origin.as_str(),
                     r.created_at,
                     r.last_seen_at,
-                    r.expires_at
+                    r.expires_at,
+                    r.moved_in_floor
                 ],
             )?;
             let mut lifted = Vec::new();
@@ -536,7 +571,7 @@ impl Registry {
         let mut st = self
             .conn
             .prepare(
-                "SELECT identity, path, scope, origin, created_at, last_seen_at, expires_at
+                "SELECT identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor
                  FROM rights ORDER BY id",
             )
             .map_err(db)?;
@@ -548,7 +583,7 @@ impl Registry {
         let mut st = self
             .conn
             .prepare(
-                "SELECT identity, path, scope, origin, created_at, last_seen_at, expires_at
+                "SELECT identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor
                  FROM rights WHERE identity = ?1 ORDER BY id",
             )
             .map_err(db)?;
@@ -1000,6 +1035,7 @@ fn right_of_row(r: &Row) -> rusqlite::Result<Right> {
         created_at: r.get(4)?,
         last_seen_at: r.get(5)?,
         expires_at: r.get(6)?,
+        moved_in_floor: r.get(7)?,
     })
 }
 
@@ -1172,6 +1208,7 @@ mod tests {
             created_at: 1,
             last_seen_at: 2,
             expires_at: 3,
+            moved_in_floor: None,
         };
         r.put_right(&right).unwrap();
         assert_eq!(r.rights_of(&id).unwrap(), vec![right]);
@@ -1220,12 +1257,55 @@ mod tests {
             created_at: 1,
             last_seen_at: 1,
             expires_at: 10,
+            moved_in_floor: None,
         };
         r.put_right(&right).unwrap();
         right.origin = Origin::Grant;
         right.expires_at = 99;
         r.put_right(&right).unwrap();
         assert_eq!(r.rights_of(&big()).unwrap(), vec![right]);
+    }
+
+    #[test]
+    fn the_floor_of_a_right_round_trips_and_a_replacing_right_without_one_clears_it() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let mut right = Right {
+            identity: big(),
+            path: r"C:\a".into(),
+            scope: "s".into(),
+            origin: Origin::Hook,
+            created_at: 1,
+            last_seen_at: 1,
+            expires_at: 11,
+            moved_in_floor: Some(133_000_000_000_000_000),
+        };
+        assert!(r.put_right_if_absent(&right).unwrap());
+        assert_eq!(r.rights().unwrap(), [right.clone()]);
+        assert_eq!(r.rights_of(&big()).unwrap(), [right.clone()]);
+        right.origin = Origin::Grant;
+        right.moved_in_floor = None;
+        r.put_right(&right).unwrap();
+        assert_eq!(r.rights().unwrap(), [right]);
+    }
+
+    #[test]
+    fn put_right_if_absent_inserts_once_and_leaves_an_existing_row_untouched() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let right = |origin, at: i64| Right {
+            identity: big(),
+            path: r"C:\a".into(),
+            scope: "s".into(),
+            origin,
+            created_at: at,
+            last_seen_at: at,
+            expires_at: at + 10,
+            moved_in_floor: None,
+        };
+        assert!(r.put_right_if_absent(&right(Origin::Hook, 1)).unwrap());
+        assert!(!r.put_right_if_absent(&right(Origin::Grant, 2)).unwrap());
+        assert_eq!(r.rights().unwrap(), [right(Origin::Hook, 1)]);
     }
 
     #[test]
@@ -1356,6 +1436,7 @@ mod tests {
                 created_at: 1,
                 last_seen_at: 1,
                 expires_at: 2,
+                moved_in_floor: None,
             })
             .is_err());
         assert_eq!(ro.meta_get("k").unwrap(), None);
@@ -1491,6 +1572,7 @@ mod tests {
                 created_at: 1,
                 last_seen_at: 1,
                 expires_at: 9,
+                moved_in_floor: None,
             })
             .unwrap();
             r.insert_trash(&trash_row("T1", TrashState::Staged)).unwrap();
@@ -1695,6 +1777,7 @@ mod tests {
             created_at: 1,
             last_seen_at: 1,
             expires_at: 9,
+            moved_in_floor: None,
         };
         r.put_right(&right).unwrap();
         r.insert_trash(&trash_row("T1", TrashState::Staged)).unwrap();
@@ -1716,6 +1799,7 @@ mod tests {
             created_at: 1,
             last_seen_at: 1,
             expires_at: 9,
+            moved_in_floor: None,
         };
         r.put_right(&right).unwrap();
         r.insert_trash(&trash_row("T1", TrashState::Moved)).unwrap();

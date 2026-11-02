@@ -188,6 +188,7 @@ impl World {
                 created_at: self.now,
                 last_seen_at: self.now,
                 expires_at: self.now + 86_400,
+                moved_in_floor: None,
             })
             .unwrap();
     }
@@ -429,6 +430,7 @@ fn an_eligible_right_above_wins_over_an_expired_one_below() {
             created_at: 1,
             last_seen_at: 1,
             expires_at: 2,
+            moved_in_floor: None,
         })
         .unwrap();
     w.rm(&[&sub]).unwrap();
@@ -687,6 +689,7 @@ fn a_granted_folder_is_not_subject_to_the_moved_in_rule() {
             created_at: g,
             last_seen_at: g,
             expires_at: g + 86_400,
+            moved_in_floor: None,
         })
         .unwrap();
     w.rm_with(g, None, &[&d]).unwrap();
@@ -1033,6 +1036,7 @@ fn a_git_folder_older_than_the_right_is_refused() {
             created_at: later,
             last_seen_at: later,
             expires_at: later + 86_400,
+            moved_in_floor: None,
         })
         .unwrap();
     let before = snap(&w);

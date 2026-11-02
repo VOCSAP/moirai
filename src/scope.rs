@@ -45,6 +45,11 @@ impl Scope {
     pub fn is_session(&self) -> bool {
         self.key.starts_with("session:")
     }
+
+    /// The repository row that [`commit`] would record, while it is not recorded.
+    pub fn unrecorded(&self) -> Option<&ScopeRow> {
+        self.record.row.as_ref()
+    }
 }
 
 /// Lower-cased canonical form of a UUID, `None` for anything else.

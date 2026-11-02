@@ -94,18 +94,30 @@ impl ProtectSet {
     }
 
     pub fn build(config: &Config, registry: &Registry, dirs: &Dirs) -> Result<ProtectSet, MoiraError> {
+        ProtectSet::build_with(config, registry, dirs, None)
+    }
+
+    /// Like [`ProtectSet::build`], and protects as well a scope row that is
+    /// resolved but not recorded yet.
+    pub fn build_with(
+        config: &Config,
+        registry: &Registry,
+        dirs: &Dirs,
+        pending: Option<&ScopeRow>,
+    ) -> Result<ProtectSet, MoiraError> {
         let mut set = ProtectSet::default();
         let cache = ChainCache::default();
 
         // What the database holds is read once, before anything else, and is
         // both what this set protects and what `is_current` compares against.
-        let scopes = registry.scopes()?;
+        let mut scopes = registry.scopes()?;
         let mut trash_dirs = registry.trash_dirs()?;
         trash_dirs.sort_by_key(Identity::to_bytes);
         set.recorded = Recorded {
             trash_dirs: trash_dirs.clone(),
             scopes: scope_identities(&scopes),
         };
+        scopes.extend(pending.cloned());
 
         // Only drives that are not fixed local disks are filtered out
         // silently; a fixed volume that cannot be resolved fails the whole build.

@@ -264,17 +264,7 @@ fn load_inner(
         current,
     } = evaluate(folders, dirs, registry)?;
     if !accept {
-        for prior in [in_state.as_deref(), in_db.as_deref()].into_iter().flatten() {
-            match locations_change(prior, &current) {
-                None => {}
-                Some(Change::Retargeted) => return Err(changed_error()),
-                Some(Change::AppearedAsLink) => {
-                    return Err(cfg_err(
-                        "location appeared as a link; the operator must accept (`moira config accept`)",
-                    ))
-                }
-            }
-        }
+        refuse_changed(in_state.as_deref(), in_db.as_deref(), &current)?;
     }
     let merged = if accept {
         current
@@ -294,6 +284,27 @@ fn load_inner(
     new_state.locations = Some(merged);
     state::write(&dirs.config_dir, &new_state)?;
     Ok(config)
+}
+
+/// The same checks as [`load_with`], with nothing recorded: for a caller that
+/// must not write the database unless it has something to publish.
+pub fn load_read_only(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Result<Config, MoiraError> {
+    let ev = evaluate(folders, dirs, registry)?;
+    refuse_changed(ev.in_state.as_deref(), ev.in_db.as_deref(), &ev.current)?;
+    Ok(ev.config)
+}
+
+fn refuse_changed(in_state: Option<&str>, in_db: Option<&str>, current: &str) -> Result<(), MoiraError> {
+    for prior in [in_state, in_db].into_iter().flatten() {
+        match locations_change(prior, current) {
+            None => {}
+            Some(Change::Retargeted) => return Err(changed_error()),
+            Some(Change::AppearedAsLink) => {
+                return Err(cfg_err("location appeared as a link; the operator must accept (`moira config accept`)"))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn disappeared(file: &Path) -> MoiraError {

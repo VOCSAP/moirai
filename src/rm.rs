@@ -15,7 +15,7 @@ use crate::config::{self, Config, TrashPolicy};
 use crate::detach;
 use crate::error::{escape, Code, MoiraError};
 use crate::guards;
-use crate::identity::{self, Identity, Kind, Resolved};
+use crate::identity::{self, Identity, Resolved};
 use crate::input_chain;
 use crate::mktemp::ALPHABET;
 use crate::path::{self, WinPath};
@@ -257,11 +257,10 @@ fn authorize(az: &Az, operand: &str) -> Result<Plan, MoiraError> {
             .filter(|site| site.identity.is_some()),
     };
 
-    if right.origin == Origin::Mktemp
-        && right.identity != target.identity
-        && created_ticks(&target.final_path)? < filetime(right.created_at - SLACK_SECS)
-    {
-        return Err(moved_in(&shown));
+    if let Some(floor) = moved_in_floor(&right).filter(|_| right.identity != target.identity) {
+        if created_ticks(&target.final_path)? < floor {
+            return Err(moved_in(&shown));
+        }
     }
     let entries = walk::walk(&target, &Limits::default())?;
     check_tree(az, &right, &entries)?;
@@ -335,20 +334,29 @@ fn check_tree(az: &Az, right: &Right, entries: &[Entry]) -> Result<(), MoiraErro
     }
     let made_since = filetime(right.created_at);
     if let Some(e) = entries.iter().find(|e| {
-        e.kind == Kind::Directory && ProtectSet::is_git_name(e.path.file_name().unwrap_or_default()) && e.created <= made_since
+        ProtectSet::is_git_name(e.path.file_name().unwrap_or_default()) && e.created <= made_since
     }) {
         return Err(MoiraError::new(
             Code::Protected,
-            format!("the tree holds a git folder, {}, that is older than the right covering it; a repository made elsewhere is never removed", shown(e)),
+            format!("the tree holds a git folder or file, {}, that is older than the right covering it; a repository made elsewhere is never removed", shown(e)),
         ));
     }
-    if right.origin == Origin::Mktemp {
-        let floor = filetime(right.created_at - SLACK_SECS);
+    if let Some(floor) = moved_in_floor(right) {
         if let Some(e) = entries.iter().find(|e| e.created < floor) {
             return Err(moved_in(&shown(e)));
         }
     }
     Ok(())
+}
+
+/// Objects created before this moment were not made under the right. A `mktemp`
+/// right claims it from its own date; a right that carries a floor claims it
+/// from that.
+fn moved_in_floor(right: &Right) -> Option<i64> {
+    match right.origin {
+        Origin::Mktemp => Some(filetime(right.created_at - SLACK_SECS)),
+        _ => right.moved_in_floor,
+    }
 }
 
 /// A duplicate, and an operand lying inside another, are covered by the one kept.

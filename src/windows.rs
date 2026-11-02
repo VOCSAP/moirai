@@ -33,6 +33,8 @@ CREATE TABLE windows (
   closed_at   INTEGER,
   PRIMARY KEY (session_id, tool_use_id)
 );
+"#, r#"
+ALTER TABLE windows ADD COLUMN snapshot TEXT;
 "#];
 
 fn db(e: rusqlite::Error) -> MoiraError {
@@ -68,6 +70,8 @@ pub struct NewWindow<'a> {
     pub tool_name: &'a str,
     pub agent_id: Option<&'a str>,
     pub cwd: &'a str,
+    /// What the Pre measured on the disk, as the acquisition rule reads it back.
+    pub snapshot: Option<&'a str>,
 }
 
 /// What a Post says about the call it closes.
@@ -89,6 +93,7 @@ pub struct Window {
     pub cwd: String,
     pub opened_at: i64,
     pub state: State,
+    pub snapshot: Option<String>,
 }
 
 pub struct WindowStore {
@@ -142,9 +147,9 @@ impl WindowStore {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
         tx.execute("DELETE FROM windows WHERE opened_at < ?1", [now - RETENTION]).map_err(db)?;
         tx.execute(
-            "INSERT OR IGNORE INTO windows (session_id, tool_use_id, tool_name, agent_id, cwd, opened_at, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open')",
-            params![w.session_id, w.tool_use_id, w.tool_name, w.agent_id, w.cwd, now],
+            "INSERT OR IGNORE INTO windows (session_id, tool_use_id, tool_name, agent_id, cwd, opened_at, state, snapshot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7)",
+            params![w.session_id, w.tool_use_id, w.tool_name, w.agent_id, w.cwd, now, w.snapshot],
         )
         .map_err(db)?;
         tx.commit().map_err(db)
@@ -249,13 +254,22 @@ impl WindowStore {
         let row = self
             .conn
             .query_row(
-                "SELECT tool_name, agent_id, cwd, opened_at, state FROM windows WHERE session_id = ?1 AND tool_use_id = ?2",
+                "SELECT tool_name, agent_id, cwd, opened_at, state, snapshot FROM windows WHERE session_id = ?1 AND tool_use_id = ?2",
                 params![session_id, tool_use_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
             )
             .optional()
             .map_err(db)?;
-        row.map(|(tool_name, agent_id, cwd, opened_at, state)| {
+        row.map(|(tool_name, agent_id, cwd, opened_at, state, snapshot)| {
             let state = State::parse(&state).ok_or_else(|| MoiraError::new(Code::Db, "a window has an unknown state"))?;
             let state = if state == State::Open && now - opened_at > TTL { State::Uncertain } else { state };
             Ok(Window {
@@ -266,6 +280,7 @@ impl WindowStore {
                 cwd,
                 opened_at,
                 state,
+                snapshot,
             })
         })
         .transpose()
@@ -319,6 +334,7 @@ mod tests {
             tool_name: "Write",
             agent_id: agent,
             cwd: r"C:\work",
+            snapshot: None,
         }
     }
 
@@ -484,6 +500,26 @@ mod tests {
         let sync: i64 = s.conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
         let busy: i64 = s.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
         assert_eq!((sync, busy), (0, 2000));
+    }
+
+    #[test]
+    fn the_snapshot_of_a_window_comes_back_as_stored_and_a_first_schema_database_keeps_its_rows() {
+        let d = dir();
+        {
+            let c = Connection::open(file_in(d.path())).unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            c.execute(
+                "INSERT INTO windows (session_id, tool_use_id, tool_name, cwd, opened_at, state) VALUES (?1, 'old', 'Write', 'C:\\w', 5, 'open')",
+                [S],
+            )
+            .unwrap();
+        }
+        let mut s = WindowStore::open(d.path()).unwrap();
+        assert_eq!(s.window(S, "old", 5).unwrap().unwrap().snapshot, None);
+        let w = NewWindow { snapshot: Some(r#"{"k":1}"#), ..new(S, "a", None) };
+        s.open_window(&w, 100).unwrap();
+        assert_eq!(s.window(S, "a", 100).unwrap().unwrap().snapshot.as_deref(), Some(r#"{"k":1}"#));
     }
 
     #[test]

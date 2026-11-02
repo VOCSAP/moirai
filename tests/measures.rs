@@ -54,7 +54,7 @@ fn os(s: &str) -> &std::ffi::OsStr {
 
 /// A hook payload of a `Write` call, with a few kilobytes of file content as
 /// the real ones carry.
-fn write_payload(rig: &Rig, event: &str, tool_use_id: &str) -> String {
+fn write_payload(rig: &Rig, event: &str, tool_use_id: &str, file: &Path) -> String {
     let mut p = serde_json::json!({
         "session_id": SESSION,
         "transcript_path": rig.root.join("transcript.jsonl").to_str(),
@@ -63,18 +63,22 @@ fn write_payload(rig: &Rig, event: &str, tool_use_id: &str) -> String {
         "hook_event_name": event,
         "tool_name": "Write",
         "tool_use_id": tool_use_id,
-        "tool_input": {"file_path": rig.work.join("notes.txt").to_str(), "content": "line of text\n".repeat(300)},
+        "tool_input": {"file_path": file.to_str(), "content": "line of text\n".repeat(300)},
     });
     if event == "PostToolUse" {
-        p["tool_response"] = serde_json::json!({"type": "create", "filePath": rig.work.join("notes.txt").to_str(), "structuredPatch": []});
+        p["tool_response"] = serde_json::json!({"type": "create", "filePath": file.to_str(), "structuredPatch": []});
     }
     p.to_string()
 }
 
+fn hook(rig: &Rig, event: &str, tool_use_id: &str) -> Duration {
+    hook_on(rig, event, tool_use_id, &rig.work.join("notes.txt"))
+}
+
 /// One `moira hook` launch by `CreateProcess`, payload on stdin; the time
 /// includes writing it.
-fn hook(rig: &Rig, event: &str, tool_use_id: &str) -> Duration {
-    let payload = write_payload(rig, event, tool_use_id);
+fn hook_on(rig: &Rig, event: &str, tool_use_id: &str, file: &Path) -> Duration {
+    let payload = write_payload(rig, event, tool_use_id, file);
     let mut c = command(rig);
     c.args(["hook", event]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let t = Instant::now();
@@ -133,6 +137,7 @@ const IDLE: &str = "idle launch (`paths`)";
 const LS: &str = "`ls`";
 const HOOK_PRE: &str = "`hook PreToolUse`, Write payload";
 const HOOK_POST: &str = "`hook PostToolUse`, Write payload";
+const HOOK_POST_GRANT: &str = "`hook PostToolUse`, Write that created a folder (right granted)";
 /// The `rm` rows of 10 files, with how the paragraph names each.
 const RM_10: [(&str, &str); 3] = [
     ("`rm`, deletion mode, 10 files, beside the parent", "en mode suppression, à côté du parent"),
@@ -270,6 +275,18 @@ fn launch_times() {
         hook(&rig, "PreToolUse", &id);
         hook(&rig, "PostToolUse", &id)
     }));
+    let mut grant_n = 0u32;
+    rows.push(sample(HOOK_POST_GRANT, || {
+        grant_n += 1;
+        let id = format!("toolu_grant_{grant_n}");
+        let file = rig.plain.join(format!("granted-{grant_n}")).join("sub").join("notes.txt");
+        hook_on(&rig, "PreToolUse", &id, &file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        hook_on(&rig, "PostToolUse", &id, &file)
+    }));
+    let granted = run(&rig, &[os("ls")]).1.lines().filter(|l| l.contains("\thook\t")).count();
+    assert_eq!(granted, LAUNCHES, "every sampled Post granted its folder");
 
     let mut doc = String::from(
         "# Mesures de lancement\n\n\
@@ -279,7 +296,8 @@ fn launch_times() {
          Le binaire mesuré est celui des tests, compilé avec `test-hooks` : son `startup_check` coûte 6 à 12 ms \
          que le binaire installé ne paie pas. Les lignes `hook` lancent `moira hook <événement>` avec, sur stdin, la \
          charge utile d'un appel `Write` (environ 4 Ko) ; le temps inclut son écriture, et `PostToolUse` ferme la \
-         fenêtre qu'un `PreToolUse` non mesuré vient d'ouvrir.\n\n\
+         fenêtre qu'un `PreToolUse` non mesuré vient d'ouvrir. La ligne « right granted » mesure un `PostToolUse` \
+         qui constate la création d'un dossier et inscrit le droit dans `moira.db`.\n\n\
          Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution \
          du scope, moins de 25 ms avec la table `sessions`.\n\n",
     );

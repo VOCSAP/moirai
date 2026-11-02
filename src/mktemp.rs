@@ -100,6 +100,7 @@ pub fn run(ctx: &Context, in_dir: Option<&str>, format: PathFormat) -> Result<St
         created_at: ctx.now,
         last_seen_at: ctx.now,
         expires_at: ctx.now + RIGHT_SECS,
+        moved_in_floor: None,
     };
     let recorded = if crate::fault_is!(ctx.fault.as_deref(), "mktemp_record") {
         Err(MoiraError::new(Code::Db, "injected failure while recording the right"))
