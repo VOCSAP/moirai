@@ -23,4 +23,5 @@ pub mod rm;
 pub mod scope;
 pub mod startup;
 pub mod state;
+pub mod trash;
 pub mod walk;

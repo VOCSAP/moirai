@@ -162,6 +162,7 @@ impl World {
             hosts: &fake_hosts,
             confirmer: &Accept,
             fault: None,
+            trash_root: Some(self.sb.root.join("trash-root")),
         }
     }
     fn run(&self, env: &Env, cwd: &Path, args: &[&str]) -> Result<String, Failure> {

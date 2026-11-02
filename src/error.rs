@@ -22,6 +22,8 @@ pub enum Code {
     NoTrash,
     MovedIn,
     Partial,
+    NoEntry,
+    Occupied,
 }
 
 impl Code {
@@ -47,6 +49,8 @@ impl Code {
             Code::NoTrash => "MOIRA-E-NO-TRASH",
             Code::MovedIn => "MOIRA-E-MOVED-IN",
             Code::Partial => "MOIRA-E-PARTIAL",
+            Code::NoEntry => "MOIRA-E-NO-ENTRY",
+            Code::Occupied => "MOIRA-E-OCCUPIED",
         }
     }
 }

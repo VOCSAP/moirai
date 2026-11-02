@@ -60,7 +60,7 @@ pub fn run(ctx: &Context, in_dir: Option<&str>, format: PathFormat) -> Result<St
     let chain = ancestry::chain(&parent.final_path).map_err(refuse)?;
     let protect = ProtectSet::build(&st.config, &st.registry, &dirs).map_err(refuse)?;
     let from_parent: Vec<Resolved> = std::iter::once(parent.clone()).chain(chain.iter().cloned()).collect();
-    if protect.is_under_tree(&from_parent) {
+    if protect.is_under_tree(&from_parent) || ProtectSet::has_trash_name(&parent.final_path) {
         return Err(refuse(MoiraError::new(
             Code::Protected,
             format!(

@@ -44,6 +44,7 @@ fn command(args: &[String]) -> ExitCode {
         hosts: &caller::HostPaths::from_system,
         confirmer: &moira::confirm::ConsoleConfirmer::from_hooks(),
         fault: hooks::fault(),
+        trash_root: hooks::trash_root(),
     };
     deliver(cli::run(args, &ctx))
 }

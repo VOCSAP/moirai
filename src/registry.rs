@@ -91,7 +91,28 @@ CREATE TABLE trash_entries (
   identity BLOB NOT NULL CHECK (length(identity) = 24),
   PRIMARY KEY (trash_id, identity)
 );
+"#, r#"
+ALTER TABLE trash ADD COLUMN note TEXT;
 "#];
+
+const TRASH_KEY_PREFIX: &str = "trash_dir:";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+fn registered_identity(value: &str) -> Result<Identity, MoiraError> {
+    parse_hex(value).and_then(|b| Identity::from_slice(&b)).ok_or_else(|| {
+        MoiraError::new(Code::Db, format!("a registered trash identity is malformed: {}", escape(value)))
+    })
+}
 
 fn db(e: rusqlite::Error) -> MoiraError {
     MoiraError::new(Code::Db, format!("database error: {e}"))
@@ -193,7 +214,7 @@ pub enum TrashState {
 }
 
 impl TrashState {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             TrashState::Intent => "intent",
             TrashState::Staged => "staged",
@@ -712,17 +733,27 @@ impl Registry {
     /// an identity of the tree or of an ancestor, or on a path above or below
     /// the target (`MOIRA-E-REVOKED`).
     pub fn start_deleting(&mut self, items: &[Deleting]) -> Result<(), MoiraError> {
+        self.commit_removals(items, &[])
+    }
+
+    /// The one commit of a whole `rm` call: `deleting` rows go `staged` to
+    /// `deleting`, `moving` rows go `intent` to `moved` with their owner
+    /// cleared, and the rest is as in [`Registry::start_deleting`].
+    pub fn commit_removals(&mut self, deleting: &[Deleting], moving: &[Deleting]) -> Result<(), MoiraError> {
+        const TO_DELETING: &str = "UPDATE trash SET state = 'deleting' WHERE id = ?1 AND state = 'staged'";
+        const TO_MOVED: &str =
+            "UPDATE trash SET state = 'moved', owner_pid = NULL, owner_start = NULL WHERE id = ?1 AND state = 'intent'";
+        let steps: Vec<(&Deleting, &str)> =
+            deleting.iter().map(|d| (d, TO_DELETING)).chain(moving.iter().map(|d| (d, TO_MOVED))).collect();
+        let items: Vec<&Deleting> = steps.iter().map(|(d, _)| *d).collect();
         let mut cancel: Option<MoiraError> = None;
         let outcome = self.write(|tx| {
-            for item in items {
-                let n = tx.execute(
-                    "UPDATE trash SET state = 'deleting' WHERE id = ?1 AND state = 'staged'",
-                    params![item.id],
-                )?;
+            for (item, update) in &steps {
+                let n = tx.execute(update, params![item.id])?;
                 if n != 1 {
                     cancel = Some(MoiraError::new(
                         Code::Partial,
-                        format!("trash entry {} was not staged; another moira process changed it", escape(item.id)),
+                        format!("trash entry {} was not in the expected state; another moira process changed it", escape(item.id)),
                     ));
                     return Err(rusqlite::Error::StatementChangedRows(n));
                 }
@@ -736,7 +767,7 @@ impl Registry {
             let mut st = tx.prepare("SELECT identity, path FROM revocations")?;
             let revoked: Vec<(Identity, String)> =
                 st.query_map([], |r| Ok((ident(r, 0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-            for item in items {
+            for item in &items {
                 let hit = revoked.iter().find(|(id, path)| {
                     item.tree.contains(id)
                         || item.ancestors.contains(id)
@@ -751,7 +782,7 @@ impl Registry {
                     return Err(rusqlite::Error::StatementChangedRows(0));
                 }
             }
-            for item in items {
+            for item in &items {
                 tx.execute(
                     "DELETE FROM rights WHERE identity IN (SELECT identity FROM trash_entries WHERE trash_id = ?1)",
                     params![item.id],
@@ -788,14 +819,110 @@ impl Registry {
         Ok(())
     }
 
-    /// Distinct trash directories known to the database.
+    /// Every trash directory the database knows: the registered ones, even
+    /// when no row refers to them, and the identity of each row.
     pub fn trash_dirs(&self) -> Result<Vec<Identity>, MoiraError> {
         let mut st = self
             .conn
             .prepare("SELECT DISTINCT trash_dir_identity FROM trash")
             .map_err(db)?;
         let rows = st.query_map([], |r| ident(r, 0)).map_err(db)?;
+        let mut all: Vec<Identity> = rows.collect::<Result<_, _>>().map_err(db)?;
+        for (_, id) in self.registered_trashes()? {
+            if !all.contains(&id) {
+                all.push(id);
+            }
+        }
+        Ok(all)
+    }
+
+    /// `(volume serial, identity)` of the trash registered for each volume.
+    pub fn registered_trashes(&self) -> Result<Vec<(u64, Identity)>, MoiraError> {
+        let mut st = self.conn.prepare("SELECT key, value FROM meta WHERE key LIKE 'trash_dir:%'").map_err(db)?;
+        let rows: Vec<(String, String)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
+        rows.into_iter()
+            .map(|(key, value)| {
+                let serial = key
+                    .strip_prefix(TRASH_KEY_PREFIX)
+                    .and_then(|s| u64::from_str_radix(s, 16).ok())
+                    .ok_or_else(|| MoiraError::new(Code::Db, format!("a trash registration key is malformed: {}", escape(&key))))?;
+                Ok((serial, registered_identity(&value)?))
+            })
+            .collect()
+    }
+
+    /// Records the trash of the volume `id` lies on, in one short transaction.
+    /// `replacing` is the registration expected to be there now; anything else
+    /// means another process registered first.
+    pub fn register_trash(&mut self, id: &Identity, replacing: Option<&Identity>) -> Result<(), MoiraError> {
+        let key = format!("{TRASH_KEY_PREFIX}{:016x}", id.volume_serial());
+        let expected = replacing.map(|i| hex(&i.to_bytes()));
+        let mut changed = false;
+        self.write(|tx| {
+            if get_meta(tx, &key)? != expected {
+                changed = true;
+                return Ok(());
+            }
+            set_meta(tx, &key, &hex(&id.to_bytes()))
+        })?;
+        if changed {
+            return Err(MoiraError::new(Code::Db, "another moira process registered a trash for this volume first"));
+        }
+        Ok(())
+    }
+
+    /// Reason recorded for each row that has one.
+    pub fn trash_notes(&self) -> Result<std::collections::HashMap<String, String>, MoiraError> {
+        let mut st = self.conn.prepare("SELECT id, note FROM trash WHERE note IS NOT NULL").map_err(db)?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db)?;
         rows.collect::<Result<_, _>>().map_err(db)
+    }
+
+    fn one_row(n: usize, id: &str, what: &str) -> Result<(), MoiraError> {
+        if n == 1 {
+            return Ok(());
+        }
+        Err(MoiraError::new(
+            Code::Db,
+            format!("trash entry {} {what}; another moira process changed it", escape(id)),
+        ))
+    }
+
+    /// Keeps the state and records why recovery cannot put the row back.
+    pub fn mark_stuck(&mut self, row: &TrashRow, reason: &str) -> Result<(), MoiraError> {
+        let n = self.write(|tx| {
+            tx.execute(
+                "UPDATE trash SET note = ?3 WHERE id = ?1 AND state = ?2 AND note IS NULL",
+                params![row.id, row.state.as_str(), reason],
+            )
+        })?;
+        Registry::one_row(n, &row.id, "was not in the state recovery read")
+    }
+
+    /// `moved` or stuck to `staged`, owned by `(pid, start)`, only if the row
+    /// still has the state, owner and note it was read with.
+    pub fn claim_for_restore(&mut self, row: &TrashRow, note: Option<&str>, pid: i64, start: i64) -> Result<(), MoiraError> {
+        let n = self.write(|tx| {
+            tx.execute(
+                "UPDATE trash SET state = 'staged', owner_pid = ?6, owner_start = ?7, note = NULL
+                 WHERE id = ?1 AND state = ?2 AND owner_pid IS ?3 AND owner_start IS ?4 AND note IS ?5",
+                params![row.id, row.state.as_str(), row.owner_pid, row.owner_start, note, pid, start],
+            )
+        })?;
+        Registry::one_row(n, &row.id, "was not in the state the restore read")
+    }
+
+    /// Undoes [`Registry::claim_for_restore`] while `(pid, start)` still owns the row.
+    pub fn release_claim(&mut self, row: &TrashRow, note: Option<&str>, pid: i64, start: i64) -> Result<(), MoiraError> {
+        let n = self.write(|tx| {
+            tx.execute(
+                "UPDATE trash SET state = ?2, owner_pid = ?3, owner_start = ?4, note = ?5
+                 WHERE id = ?1 AND state = 'staged' AND owner_pid = ?6 AND owner_start = ?7",
+                params![row.id, row.state.as_str(), row.owner_pid, row.owner_start, note, pid, start],
+            )
+        })?;
+        Registry::one_row(n, &row.id, "was not claimed by this restore")
     }
 }
 
@@ -900,7 +1027,7 @@ mod tests {
 
     /// Frozen fingerprints of the published migration bodies. Editing a body
     /// changes its hash; the fix is a new migration, never a new constant here.
-    const FROZEN: &[u64] = &[0x718b_b685_a01e_d8e9];
+    const FROZEN: &[u64] = &[0x718b_b685_a01e_d8e9, 0xea15_73e2_1395_367d, 0x44c0_f83a_8818_281d];
 
     #[test]
     fn published_migration_bodies_are_unchanged() {
@@ -1355,6 +1482,99 @@ mod tests {
         let r = Registry::open(d.path()).unwrap();
         assert_eq!(r.user_version().unwrap(), MIGRATIONS.len() as i64);
         assert_eq!(r.trash_rows().unwrap(), vec![trash_row("T1", TrashState::Staged)]);
+    }
+
+    #[test]
+    fn a_database_at_version_three_with_a_row_in_every_a4_state_upgrades_with_the_rows_intact() {
+        let d = dir();
+        {
+            let c = Connection::open(d.path().join(DB_FILE)).unwrap();
+            c.pragma_update(None, "journal_mode", "wal").unwrap();
+            for body in &MIGRATIONS[..3] {
+                c.execute_batch(body).unwrap();
+            }
+            c.pragma_update(None, "user_version", 3).unwrap();
+            for (id, state) in [("T1", "staged"), ("T2", "deleting")] {
+                c.execute(
+                    "INSERT INTO trash (id, trash_dir_identity, object_identity, original_path, parent_identity, scope,
+                                        state, created_at, purge_after, owner_pid, owner_start, entry_count)
+                     VALUES (?1, ?2, ?2, 'C:\\x', ?2, 'session:s', ?3, 1, 2, 7, 8, 9)",
+                    params![id, big().to_bytes().as_slice(), state],
+                )
+                .unwrap();
+            }
+            c.execute("INSERT INTO trash_entries (trash_id, identity) VALUES ('T2', ?1)", params![big().to_bytes().as_slice()])
+                .unwrap();
+        }
+        let mut r = Registry::open(d.path()).unwrap();
+        assert_eq!(r.user_version().unwrap(), MIGRATIONS.len() as i64);
+        let rows = r.trash_rows().unwrap();
+        assert_eq!(rows, vec![trash_row("T1", TrashState::Staged), trash_row("T2", TrashState::Deleting)]);
+        assert_eq!(r.trash_entries("T2").unwrap(), vec![big()]);
+        assert!(r.trash_notes().unwrap().is_empty());
+        r.mark_stuck(&rows[0], "why").unwrap();
+        assert_eq!(r.trash_notes().unwrap().get("T1").map(String::as_str), Some("why"));
+    }
+
+    #[test]
+    fn one_commit_switches_deleting_and_moving_rows_together_or_none() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.insert_trash(&trash_row("T1", TrashState::Staged)).unwrap();
+        r.insert_trash(&trash_row("T2", TrashState::Intent)).unwrap();
+        r.insert_trash(&trash_row("T3", TrashState::Intent)).unwrap();
+        r.commit_removals(&[del("T1", vec![big()])], &[del("T2", vec![big()])]).unwrap();
+        let rows = r.trash_rows().unwrap();
+        assert_eq!((rows[0].state, rows[1].state, rows[2].state), (TrashState::Deleting, TrashState::Moved, TrashState::Intent));
+        assert_eq!((rows[1].owner_pid, rows[1].owner_start), (None, None));
+        assert_eq!((rows[0].owner_pid, rows[0].owner_start), (Some(7), Some(8)));
+
+        let d2 = dir();
+        let mut r2 = Registry::create(d2.path()).unwrap();
+        r2.insert_trash(&trash_row("T1", TrashState::Staged)).unwrap();
+        r2.insert_trash(&trash_row("T2", TrashState::Staged)).unwrap();
+        let e = r2.commit_removals(&[del("T1", vec![big()])], &[del("T2", vec![big()])]).unwrap_err();
+        assert_eq!(e.code(), Code::Partial);
+        assert!(r2.trash_rows().unwrap().iter().all(|t| t.state == TrashState::Staged));
+        assert!(r2.trash_entries("T1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_registered_trash_is_protected_with_no_row_and_a_registration_is_replaced_only_from_the_expected_one() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let (one, two) = (Identity::new(0xC0C4_D9BF_C4D9_B7BC, [1; 16]), Identity::new(0xC0C4_D9BF_C4D9_B7BC, [2; 16]));
+        assert!(r.trash_dirs().unwrap().is_empty());
+        r.register_trash(&one, None).unwrap();
+        assert_eq!(r.meta_get("trash_dir:c0c4d9bfc4d9b7bc").unwrap().unwrap().len(), 48);
+        assert_eq!(r.registered_trashes().unwrap(), vec![(0xC0C4_D9BF_C4D9_B7BC, one)]);
+        assert_eq!(r.trash_dirs().unwrap(), vec![one]);
+        assert_eq!(r.register_trash(&two, None).unwrap_err().code(), Code::Db);
+        assert_eq!(r.register_trash(&two, Some(&two)).unwrap_err().code(), Code::Db);
+        r.register_trash(&two, Some(&one)).unwrap();
+        assert_eq!(r.registered_trashes().unwrap(), vec![(0xC0C4_D9BF_C4D9_B7BC, two)]);
+        r.insert_trash(&trash_row("T1", TrashState::Moved)).unwrap();
+        assert_eq!(r.trash_dirs().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_stuck_note_needs_the_state_it_was_read_in_and_a_claim_needs_the_owner_and_note_it_was_read_with() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let row = trash_row("T1", TrashState::Intent);
+        r.insert_trash(&row).unwrap();
+        assert_eq!(r.mark_stuck(&trash_row("T1", TrashState::Staged), "x").unwrap_err().code(), Code::Db);
+        r.mark_stuck(&row, "reason").unwrap();
+        assert_eq!(r.mark_stuck(&row, "again").unwrap_err().code(), Code::Db, "a stuck row keeps its first reason");
+        assert_eq!(r.claim_for_restore(&row, None, 1, 2).unwrap_err().code(), Code::Db, "the note differs");
+        r.claim_for_restore(&row, Some("reason"), 1, 2).unwrap();
+        let claimed = r.trash_rows().unwrap().remove(0);
+        assert_eq!((claimed.state, claimed.owner_pid, claimed.owner_start), (TrashState::Staged, Some(1), Some(2)));
+        assert!(r.trash_notes().unwrap().is_empty());
+        assert_eq!(r.claim_for_restore(&row, Some("reason"), 3, 4).unwrap_err().code(), Code::Db, "claimed once only");
+        r.release_claim(&row, Some("reason"), 1, 2).unwrap();
+        assert_eq!(r.trash_rows().unwrap(), vec![row]);
+        assert!(r.trash_notes().unwrap().contains_key("T1"));
     }
 
     #[test]

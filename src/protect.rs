@@ -215,7 +215,15 @@ impl ProtectSet {
     pub fn is_git_name(name: &str) -> bool {
         name.eq_ignore_ascii_case(".git")
     }
+
+    /// A component named like a volume's trash anywhere in `p` is refused,
+    /// whether or not that trash is registered.
+    pub fn has_trash_name(p: &WinPath) -> bool {
+        p.as_str().split('\\').any(|c| c.eq_ignore_ascii_case(TRASH_NAME))
+    }
 }
+
+pub const TRASH_NAME: &str = ".moira-trash";
 
 /// Fails closed, naming the recorded object so the operator knows what to look at.
 fn stored_failure(kind: ProtectedKind, id: &Identity, recorded_path: Option<&str>, cause: &MoiraError) -> MoiraError {

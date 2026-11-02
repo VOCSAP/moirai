@@ -82,7 +82,12 @@ fn check_isolation(
         Some((_, home)) if !under_temp(std::path::Path::new(home)) => {
             Err("this build has test hooks; MOIRA_HOME must be under the user's TEMP, so it refuses to start".into())
         }
-        Some(_) => Ok(()),
+        Some(_) => match vars.iter().find(|(k, v)| k == "MOIRA_TRASH_ROOT" && !v.is_empty()) {
+            Some((_, root)) if !under_temp(std::path::Path::new(root)) => {
+                Err("this build has test hooks; MOIRA_TRASH_ROOT must be under the user's TEMP, so it refuses to start".into())
+            }
+            _ => Ok(()),
+        },
     }
 }
 
@@ -256,6 +261,9 @@ mod tests {
         }
         assert!(check_isolation(pairs(&[("MOIRA_TEST", "1"), ("MOIRA_HOME", r"C:\elsewhere")]), &under).is_err());
         assert!(check_isolation(pairs(&[("moira_test", "1"), ("moira_home", r"C:\t\h"), ("MOIRA_NOW", "5")]), &under).is_ok());
+        let home = ("MOIRA_HOME", r"C:\t\h");
+        assert!(check_isolation(pairs(&[("MOIRA_TEST", "1"), home, ("MOIRA_TRASH_ROOT", r"C:\t\trash")]), &under).is_ok());
+        assert!(check_isolation(pairs(&[("MOIRA_TEST", "1"), home, ("MOIRA_TRASH_ROOT", r"C:\.moira-trash")]), &under).is_err());
     }
 
     #[test]

@@ -202,7 +202,7 @@ fn open_relative(dir: &Handle, name: &str, shown: &str, is_dir: bool) -> Result<
 
 /// Marks the object behind `h` for deletion, read-only or not, and gone at
 /// once. There is no fallback to deleting by path.
-fn dispose(h: &Handle, shown: &str) -> Result<(), MoiraError> {
+pub(crate) fn dispose(h: &Handle, shown: &str) -> Result<(), MoiraError> {
     let info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE
             | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS

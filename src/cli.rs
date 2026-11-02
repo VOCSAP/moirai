@@ -12,10 +12,12 @@ use crate::folders::FolderSource;
 use crate::paths::Dirs;
 use crate::registry::Registry;
 use crate::render::{self, PathFormat};
-use crate::{grant, ls, mktemp, rm, startup};
+use crate::{grant, ls, mktemp, rm, startup, trash};
 
 pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|wsl]\n\
        moira rm [--] <path>...\n\
+       moira trash ls [--all] [--json]\n\
+       moira trash restore <id>\n\
        moira grant <dir> [--session <uuid>]\n\
        moira ls [--all] [--json]\n\
        moira config check | config accept\n\
@@ -34,6 +36,8 @@ pub struct Context<'a> {
     pub confirmer: &'a dyn Confirmer,
     /// A named step at which a command must fail, for tests.
     pub fault: Option<String>,
+    /// Stands for the trash of its own volume only, for tests.
+    pub trash_root: Option<PathBuf>,
 }
 
 impl Context<'_> {
@@ -89,6 +93,8 @@ pub enum Command {
     Rm { operands: Vec<String> },
     Grant { dir: String, session: Option<String> },
     Ls { all: bool, json: bool },
+    TrashLs { all: bool, json: bool },
+    TrashRestore { id: String },
     ConfigCheck,
     ConfigAccept,
     DbInit,
@@ -128,6 +134,7 @@ impl Command {
     fn operator_label(&self) -> Option<&str> {
         match self {
             Command::Grant { dir, .. } => Some(dir),
+            Command::TrashRestore { id } => Some(id),
             Command::ConfigAccept => Some("config accept"),
             Command::DbInit => Some("db init"),
             Command::ClockReset => Some("clock reset"),
@@ -202,6 +209,27 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::Ls { all, json })
         }
+        "trash" => match rest.split_first() {
+            Some((sub, flags)) if sub == "ls" => {
+                let (mut all, mut json) = (false, false);
+                for a in flags {
+                    match a.as_str() {
+                        "--all" => all = true,
+                        "--json" => json = true,
+                        other => return Err(format!("unexpected argument {}", escape(other))),
+                    }
+                }
+                Ok(Command::TrashLs { all, json })
+            }
+            Some((sub, [id])) if sub == "restore" => {
+                if id.len() == 16 && id.bytes().all(|b| mktemp::ALPHABET.contains(&b)) {
+                    Ok(Command::TrashRestore { id: id.clone() })
+                } else {
+                    Err(format!("{} is not a trash entry id (16 characters of a-z and 2-7)", escape(id)))
+                }
+            }
+            _ => Err("trash takes ls or restore <id>".into()),
+        },
         "config" => match rest {
             [a] if a == "check" => Ok(Command::ConfigCheck),
             [a] if a == "accept" => Ok(Command::ConfigAccept),
@@ -245,6 +273,8 @@ pub fn run(args: &[String], ctx: &Context) -> Result<String, Failure> {
         Command::Rm { operands } => rm::run(ctx, &operands),
         Command::Grant { dir, session } => grant::run(ctx, &dir, session.as_deref()),
         Command::Ls { all, json } => ls::run(ctx, all, json),
+        Command::TrashLs { all, json } => trash::ls(ctx, all, json),
+        Command::TrashRestore { id } => trash::restore(ctx, &id),
         Command::ConfigCheck => config_check(ctx),
         Command::ConfigAccept => config_accept(ctx),
         Command::DbInit => db_init(ctx),
@@ -467,6 +497,37 @@ mod tests {
         for c in [&["mktemp"][..], &["ls"], &["config", "check"]] {
             assert!(p(c).unwrap().operator_label().is_none(), "{c:?}");
         }
+    }
+
+    #[test]
+    fn trash_ls_takes_flags_and_restore_takes_one_well_formed_id() {
+        assert_eq!(p(&["trash", "ls"]).unwrap(), Command::TrashLs { all: false, json: false });
+        assert_eq!(p(&["trash", "ls", "--json", "--all"]).unwrap(), Command::TrashLs { all: true, json: true });
+        assert_eq!(
+            p(&["trash", "restore", "abcdefghijklmnop"]).unwrap(),
+            Command::TrashRestore {
+                id: "abcdefghijklmnop".into()
+            }
+        );
+        for bad in [
+            &["trash"][..],
+            &["trash", "ls", "x"],
+            &["trash", "restore"],
+            &["trash", "restore", "abcdefghijklmno"],
+            &["trash", "restore", "abcdefghijklmnop1"],
+            &["trash", "restore", "ABCDEFGHIJKLMNOP"],
+            &["trash", "restore", "abcdefghijklmnop", "abcdefghijklmnop"],
+            &["trash", "purge"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn trash_restore_is_an_operator_command_and_trash_ls_is_not() {
+        assert!(p(&["trash", "restore", "abcdefghijklmnop"]).unwrap().operator_label().is_some());
+        assert!(p(&["trash", "ls"]).unwrap().operator_label().is_none());
+        assert!(USAGE.contains("trash restore") && USAGE.contains("trash ls"));
     }
 
     struct Broken(std::io::ErrorKind);

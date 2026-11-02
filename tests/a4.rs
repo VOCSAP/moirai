@@ -132,6 +132,7 @@ impl World {
             hosts: &fake_hosts,
             confirmer: &Accept,
             fault: None,
+            trash_root: Some(self.sb.root.join("trash-root")),
         }
     }
     fn run_with(&self, now: i64, fault: Option<&str>, env: &Env, cwd: &Path, args: &[&str]) -> Result<String, Failure> {
@@ -602,8 +603,9 @@ fn a_target_that_contains_the_working_directory_is_busy() {
 }
 
 #[test]
-fn a_target_whose_location_keeps_a_trash_is_refused_and_nothing_changes() {
+fn a_target_whose_location_keeps_a_trash_is_refused_when_the_trash_is_unavailable_and_nothing_changes() {
     let w = world();
+    std::fs::write(w.root().join("trash-root"), "a file where the trash should be").unwrap();
     let d = w.dir("kept");
     filled(&d);
     w.grant(&d);
@@ -1088,6 +1090,7 @@ mod binary {
             }
         }
         c.env("MOIRA_TEST", "1").env("MOIRA_HOME", home).env("CLAUDE_CODE_SESSION_ID", SESSION_A);
+        c.env("MOIRA_TRASH_ROOT", home.with_file_name("trash-root"));
         for (k, v) in extra {
             c.env(k, v);
         }

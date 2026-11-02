@@ -53,6 +53,12 @@ pub fn run(ctx: &Context, dir: &str, session: Option<&str>) -> Result<String, Fa
             "a .git folder holds history and is never granted".to_string(),
         )));
     }
+    if ProtectSet::has_trash_name(&target.final_path) {
+        return Err(refuse(MoiraError::new(
+            Code::Protected,
+            "a trash folder, and everything in it, is never granted".to_string(),
+        )));
+    }
     if let Some(r) = protect.check_target(&target, &chain) {
         return Err(refuse(MoiraError::new(Code::Protected, protected_sentence(&r))));
     }
