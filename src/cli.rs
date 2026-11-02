@@ -10,6 +10,7 @@ use crate::confirm::{Action, Confirmer};
 use crate::error::{escape, Code, MoiraError};
 use crate::folders::FolderSource;
 use crate::paths::Dirs;
+use crate::purge::Carry;
 use crate::registry::Registry;
 use crate::render::{self, PathFormat};
 use crate::{grant, ls, mktemp, purge, rm, startup, trash, ui};
@@ -276,6 +277,17 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 }
 
 pub fn run(args: &[String], ctx: &Context) -> Result<String, Failure> {
+    run_carrying(args, ctx).0
+}
+
+/// Like [`run`], and hands back what an `rm` left for the incremental purge.
+pub fn run_carrying(args: &[String], ctx: &Context) -> (Result<String, Failure>, Option<Carry>) {
+    let mut carry = None;
+    let result = dispatch(args, ctx, &mut carry);
+    (result, carry)
+}
+
+fn dispatch(args: &[String], ctx: &Context, carry: &mut Option<Carry>) -> Result<String, Failure> {
     let cmd = parse(args).map_err(|m| Failure::usage(&m))?;
     if let Some(label) = cmd.operator_label() {
         if caller::is_tool_call_in(&ctx.env, ctx.ancestors, ctx.hosts) {
@@ -298,7 +310,11 @@ pub fn run(args: &[String], ctx: &Context) -> Result<String, Failure> {
     }
     match cmd {
         Command::Mktemp { in_dir, format } => mktemp::run(ctx, in_dir.as_deref(), format),
-        Command::Rm { operands } => rm::run(ctx, &operands),
+        Command::Rm { operands } => {
+            let (result, kept) = rm::run_carrying(ctx, &operands);
+            *carry = kept;
+            result
+        }
         Command::Grant { dir, session } => grant::run(ctx, &dir, session.as_deref()),
         Command::Ls { all, json } => ls::run(ctx, all, json),
         Command::TrashLs { all, json } => trash::ls(ctx, all, json),

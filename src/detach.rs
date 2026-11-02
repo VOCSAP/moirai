@@ -21,6 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     SYNCHRONIZE,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -304,6 +305,20 @@ pub fn own_start() -> Result<i64, MoiraError> {
         .ok_or_else(|| MoiraError::new(Code::Io, "cannot read the start time of this process; nothing is detached"))
 }
 
+/// How long this process has existed, from its creation time. `None` when the
+/// creation time cannot be read or lies in the future.
+pub fn own_age() -> Option<std::time::Duration> {
+    let start = creation_ticks(unsafe { GetCurrentProcess() })?;
+    let mut now = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+    let now = ((u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime)) as i64;
+    let ticks = u64::try_from(now.checked_sub(start)?).ok()?;
+    Some(std::time::Duration::from_nanos(ticks.saturating_mul(100)))
+}
+
 /// Whether the process `(pid, start)` has exited. A process that cannot be
 /// examined counts as running.
 pub fn process_gone(pid: i64, start: i64) -> bool {
@@ -408,6 +423,13 @@ mod tests {
         let image = image_path(pid).unwrap();
         assert!(image.to_ascii_lowercase().ends_with(".exe"), "{image}");
         assert_eq!(start_of(4_000_000_000), None);
+    }
+
+    #[test]
+    fn this_process_has_a_readable_age() {
+        let first = own_age().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(own_age().unwrap() > first);
     }
 
     #[test]

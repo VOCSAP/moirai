@@ -2,11 +2,13 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::{size_of, zeroed};
 
+use windows_sys::Wdk::Storage::FileSystem::{FileFsDeviceInformation, NtQueryVolumeInformationFile};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ExtendedFileIdType, FileAttributeTagInfo, FileIdInfo, GetDriveTypeW,
+    CreateFileW, ExtendedFileIdType, FileAttributeTagInfo, FileIdInfo,
     GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-    GetVolumePathNameW, OpenFileById, FILE_ATTRIBUTE_DIRECTORY, FILE_ID_128, FILE_ID_DESCRIPTOR,
+    OpenFileById, FILE_ATTRIBUTE_DIRECTORY, FILE_ID_128, FILE_ID_DESCRIPTOR,
     FILE_ID_DESCRIPTOR_0,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
@@ -258,6 +260,17 @@ pub fn open(p: &WinPath) -> Result<Resolved, MoiraError> {
     open_inner(p, false)
 }
 
+/// Opens a drive root and returns `None` when its volume is not a fixed local
+/// disk, by the same reading of the handle that [`open`] refuses on. A fixed
+/// volume that fails any other check is an error.
+pub fn open_if_fixed(root: &WinPath) -> Result<Option<Resolved>, MoiraError> {
+    let h = open_handle(root, FILE_READ_ATTRIBUTES)?;
+    if drive_type_of_handle(&h, root)? != DRIVE_FIXED {
+        return Ok(None);
+    }
+    resolve_open(&h, root).map(Some)
+}
+
 /// Like [`open`] but follows a final reparse point: the identity and final path
 /// are those of the object the link designates.
 pub fn open_following(p: &WinPath) -> Result<Resolved, MoiraError> {
@@ -330,7 +343,7 @@ fn resolve_open(h: &Handle, p: &WinPath) -> Result<Resolved, MoiraError> {
         )
     })?;
 
-    let fs = read_volume(h, &final_path, p)?;
+    let fs = read_volume(h, p)?;
 
     let identity = handle_identity(h, p)?;
     let (attrs, tag) = attribute_tag(h, p)?;
@@ -356,27 +369,77 @@ fn resolve_open(h: &Handle, p: &WinPath) -> Result<Resolved, MoiraError> {
     })
 }
 
-/// Reads the real volume of an open object (file system name from the handle,
-/// drive type from the mount point holding it) and applies [`volume_decision`].
-fn read_volume(h: &Handle, final_path: &WinPath, p: &WinPath) -> Result<FsKind, MoiraError> {
-    let mount = mount_point_of(final_path, p)?;
-    let drive_type = unsafe { GetDriveTypeW(mount.as_ptr()) };
+/// Reads the real volume of an open object (file system name and device
+/// characteristics, both from the handle) and applies [`volume_decision`].
+fn read_volume(h: &Handle, p: &WinPath) -> Result<FsKind, MoiraError> {
+    let drive_type = drive_type_of_handle(h, p)?;
     let fs_name = fs_name_of(h, p)?;
     volume_decision(p, &fs_name, drive_type)
 }
 
-/// NUL-terminated mount point of the volume holding `final_path`, which is the
-/// drive root or a folder where a volume is mounted.
-fn mount_point_of(final_path: &WinPath, p: &WinPath) -> Result<Vec<u16>, MoiraError> {
-    let wide = to_wide(&final_path.to_extended());
-    let mut buf = vec![0u16; 1024];
-    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-    if ok == 0 {
-        return Err(os_error("find the volume mount point of", p));
+const FILE_DEVICE_CD_ROM: u32 = 2;
+const FILE_DEVICE_DISK: u32 = 7;
+const FILE_DEVICE_NETWORK_FILE_SYSTEM: u32 = 0x14;
+const FILE_DEVICE_DVD: u32 = 0x33;
+const FILE_REMOVABLE_MEDIA: u32 = 0x01;
+const FILE_FLOPPY_DISKETTE: u32 = 0x04;
+const FILE_REMOTE_DEVICE: u32 = 0x10;
+const FILE_VIRTUAL_VOLUME: u32 = 0x40;
+
+const DRIVE_UNKNOWN: u32 = 0;
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
+const DRIVE_RAMDISK: u32 = 6;
+
+/// `FILE_FS_DEVICE_INFORMATION`.
+#[repr(C)]
+struct DeviceInformation {
+    device_type: u32,
+    characteristics: u32,
+}
+
+/// The `GetDriveTypeW` numbering for a volume's device type and
+/// characteristics. Only a local disk with none of the removable, remote or
+/// virtual characteristics is [`DRIVE_FIXED`]; anything unrecognised is not.
+fn drive_type_of(device_type: u32, characteristics: u32) -> u32 {
+    if device_type == FILE_DEVICE_NETWORK_FILE_SYSTEM || characteristics & FILE_REMOTE_DEVICE != 0 {
+        DRIVE_REMOTE
+    } else if device_type == FILE_DEVICE_CD_ROM || device_type == FILE_DEVICE_DVD {
+        DRIVE_CDROM
+    } else if device_type != FILE_DEVICE_DISK {
+        DRIVE_UNKNOWN
+    } else if characteristics & (FILE_REMOVABLE_MEDIA | FILE_FLOPPY_DISKETTE) != 0 {
+        DRIVE_REMOVABLE
+    } else if characteristics & FILE_VIRTUAL_VOLUME != 0 {
+        DRIVE_RAMDISK
+    } else {
+        DRIVE_FIXED
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len() - 1);
-    buf.truncate(len + 1);
-    Ok(buf)
+}
+
+/// Drive type of the volume holding an open object, read from the handle: no
+/// path is resolved, so a subst drive or a folder mount reports the volume
+/// that really holds the object.
+fn drive_type_of_handle(h: &Handle, p: &WinPath) -> Result<u32, MoiraError> {
+    let mut info = DeviceInformation { device_type: 0, characteristics: 0 };
+    let mut status_block: IO_STATUS_BLOCK = unsafe { zeroed() };
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            h.0,
+            &mut status_block,
+            &mut info as *mut DeviceInformation as *mut c_void,
+            size_of::<DeviceInformation>() as u32,
+            FileFsDeviceInformation,
+        )
+    };
+    if status < 0 {
+        return Err(MoiraError::new(
+            Code::Io,
+            format!("cannot read the device of the volume of {}: status {:#010x}", escape(p.as_str()), status as u32),
+        ));
+    }
+    Ok(drive_type_of(info.device_type, info.characteristics))
 }
 
 #[cfg(test)]
@@ -441,8 +504,74 @@ mod tests {
         let dir = tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap();
         let p = crate::path::normalize(dir.path().to_str().unwrap(), std::path::Path::new(r"C:\")).unwrap();
         let h = open_handle(&p, FILE_READ_ATTRIBUTES).unwrap();
-        let fp = parse_final(&final_path_of(&h, &p).unwrap()).unwrap();
-        assert_eq!(read_volume(&h, &fp, &p).unwrap(), FsKind::Ntfs);
+        assert_eq!(read_volume(&h, &p).unwrap(), FsKind::Ntfs);
+    }
+
+    #[test]
+    fn only_a_local_disk_without_removable_remote_or_virtual_characteristics_is_fixed() {
+        assert_eq!(drive_type_of(FILE_DEVICE_DISK, 0), DRIVE_FIXED);
+        assert_eq!(drive_type_of(FILE_DEVICE_DISK, 0x20), DRIVE_FIXED, "an unrelated characteristic");
+        assert_eq!(drive_type_of(FILE_DEVICE_DISK, FILE_REMOVABLE_MEDIA), DRIVE_REMOVABLE);
+        assert_eq!(drive_type_of(FILE_DEVICE_DISK, FILE_REMOVABLE_MEDIA | FILE_FLOPPY_DISKETTE), DRIVE_REMOVABLE);
+        assert_eq!(drive_type_of(FILE_DEVICE_DISK, FILE_REMOTE_DEVICE), DRIVE_REMOTE);
+        assert_eq!(drive_type_of(FILE_DEVICE_DISK, FILE_REMOVABLE_MEDIA | FILE_REMOTE_DEVICE), DRIVE_REMOTE);
+        assert_eq!(drive_type_of(FILE_DEVICE_NETWORK_FILE_SYSTEM, 0), DRIVE_REMOTE);
+        assert_eq!(drive_type_of(FILE_DEVICE_DISK, FILE_VIRTUAL_VOLUME), DRIVE_RAMDISK);
+        assert_eq!(drive_type_of(FILE_DEVICE_CD_ROM, 0), DRIVE_CDROM);
+        assert_eq!(drive_type_of(FILE_DEVICE_DVD, FILE_REMOVABLE_MEDIA), DRIVE_CDROM);
+        for other in [0, 1, 3, 8, 0x22, 0x1234] {
+            assert_eq!(drive_type_of(other, 0), DRIVE_UNKNOWN, "device type {other}");
+        }
+        for (device, characteristics) in [
+            (FILE_DEVICE_DISK, FILE_REMOVABLE_MEDIA),
+            (FILE_DEVICE_DISK, FILE_REMOTE_DEVICE),
+            (FILE_DEVICE_DISK, FILE_VIRTUAL_VOLUME),
+            (FILE_DEVICE_CD_ROM, 0),
+            (FILE_DEVICE_NETWORK_FILE_SYSTEM, 0),
+            (0x1234, 0),
+        ] {
+            let drive = drive_type_of(device, characteristics);
+            let e = volume_decision(&WinPath::from_trusted(r"E:\x".to_string()), "NTFS", drive).unwrap_err();
+            assert_eq!(e.code(), Code::Fs, "{device} {characteristics}");
+        }
+    }
+
+    #[test]
+    fn handle_based_drive_verdict_equals_the_mount_point_verdict_on_every_drive() {
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumePathNameW};
+
+        // `Some(true)` when both readings agree, `None` when the path cannot be compared.
+        let agree = |p: &WinPath| -> Option<bool> {
+            let wide = to_wide(&p.to_extended());
+            let mut mount = vec![0u16; 1024];
+            // A subst drive has no mount point of this form; it is not comparable.
+            if unsafe { GetVolumePathNameW(wide.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } == 0 {
+                return None;
+            }
+            let old = unsafe { GetDriveTypeW(mount.as_ptr()) };
+            // A path that cannot be opened (no medium, offline share) is refused either way.
+            let h = open_handle(p, FILE_READ_ATTRIBUTES).ok()?;
+            let new = drive_type_of_handle(&h, p).unwrap();
+            assert_eq!(new == DRIVE_FIXED, old == DRIVE_FIXED, "{p}: handle {new}, mount point {old}");
+            Some(true)
+        };
+        let drives = unsafe { GetLogicalDrives() };
+        let (mut roots, mut files) = (0, 0);
+        for letter in 'A'..='Z' {
+            if drives & (1u32 << (letter as u8 - b'A')) == 0 {
+                continue;
+            }
+            let root = WinPath::from_root(letter);
+            roots += usize::from(agree(&root).is_some());
+            let first_file = std::fs::read_dir(root.to_extended())
+                .ok()
+                .and_then(|d| d.flatten().find(|e| e.file_type().is_ok_and(|t| t.is_file())));
+            if let Some(f) = first_file {
+                let p = WinPath::from_trusted(format!("{letter}:\\{}", f.file_name().to_string_lossy()));
+                files += usize::from(agree(&p).is_some());
+            }
+        }
+        assert!(roots > 0 && files > 0, "roots compared {roots}, files compared {files}");
     }
 
     #[test]

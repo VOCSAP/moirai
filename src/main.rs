@@ -8,7 +8,6 @@ use moira::paths::Dirs;
 use moira::purge;
 
 fn main() -> ExitCode {
-    let started_at = std::time::Instant::now();
     if let Err(msg) = hooks::startup_check() {
         eprintln!("moira: {msg}");
         return ExitCode::from(2);
@@ -16,11 +15,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(String::as_str) {
         Some("paths") => paths(),
-        _ => command(&args, started_at),
+        _ => command(&args),
     }
 }
 
-fn command(args: &[String], started_at: std::time::Instant) -> ExitCode {
+fn command(args: &[String]) -> ExitCode {
     let ancestors = || match hooks::fake_chain() {
         Some(names) => Some(
             names
@@ -48,9 +47,10 @@ fn command(args: &[String], started_at: std::time::Instant) -> ExitCode {
         fault: hooks::fault(),
         trash_root: hooks::trash_root(),
     };
-    let code = deliver(cli::run(args, &ctx));
+    let (result, carry) = cli::run_carrying(args, &ctx);
+    let code = deliver(result);
     if args.first().map(String::as_str) == Some("rm") {
-        purge::incremental(&ctx, started_at);
+        purge::incremental(&ctx, carry);
     }
     code
 }

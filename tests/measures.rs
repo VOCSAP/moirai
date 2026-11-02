@@ -225,7 +225,9 @@ fn launch_times() {
         "# Mesures de lancement\n\n\
          Produit par `tests/measures.rs` (test ignoré), sur le binaire de release compilé avec `test-hooks`. \
          Chaque ligne donne la médiane (p50) et le 95e centile (p95), en millisecondes, de 20 lancements par \
-         `CreateProcess`, sur un volume NTFS local. Les arbres de la suite sont créés avant le lancement mesuré.\n\n\
+         `CreateProcess`, sur un volume NTFS local. Les arbres de la suite sont créés avant le lancement mesuré. \
+         Le binaire mesuré est celui des tests, compilé avec `test-hooks` : son `startup_check` coûte 6 à 12 ms \
+         que le binaire installé ne paie pas.\n\n\
          Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution \
          du scope, moins de 25 ms avec la table `sessions`.\n\n",
     );

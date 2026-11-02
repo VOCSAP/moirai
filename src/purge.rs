@@ -5,22 +5,27 @@
 use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::cli::{started, Context, Failure};
 use crate::detach;
 use crate::error::{escape, Code, MoiraError};
 use crate::identity::{self, Identity};
 use crate::path;
+use crate::paths::Dirs;
 use crate::protect::ProtectSet;
 use crate::registry::{Registry, TrashRow, TrashState};
 use crate::rm;
+use crate::startup::Started;
 use crate::trash;
 use crate::walk::{self, Limits};
 
 const SUBJECT: &str = "purge";
-/// No purge starts once the process has run this long.
-const INCREMENTAL_BUDGET: Duration = Duration::from_millis(200);
+/// A purge starts only if the age of the process, a fixed cost and a cost per
+/// entry of the row stay within this limit.
+const ADMISSION_LIMIT: Duration = Duration::from_millis(50);
+const ADMISSION_BASE: Duration = Duration::from_millis(9);
+const ADMISSION_PER_ENTRY: Duration = Duration::from_micros(55);
 const INCREMENTAL_MAX_ENTRIES: i64 = 1000;
 
 enum Outcome {
@@ -211,31 +216,95 @@ pub fn run(ctx: &Context) -> Result<String, Failure> {
     Err(f)
 }
 
+/// What an `rm` hands to the purge that follows it, so that the database is not
+/// opened and the protected set not built a second time.
+pub struct Carry {
+    pub started: Started,
+    pub dirs: Dirs,
+    pub protect: ProtectSet,
+    /// This process registered a trash or settled a recovery row after `protect`
+    /// was built; a change by another process is found by `ProtectSet::is_current`.
+    pub rebuild: bool,
+}
+
+/// What `incremental_after` did, for the tests; the binary ignores it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ran {
+    Skipped,
+    Purged { rebuilt: bool },
+}
+
+/// Whether a purge of a row of `entries` objects still fits the time a tool
+/// call can lose, given how long the process has already run.
+pub fn admitted(age: Duration, entries: i64) -> bool {
+    let Ok(entries) = u32::try_from(entries) else { return false };
+    age.saturating_add(ADMISSION_BASE).saturating_add(ADMISSION_PER_ENTRY.saturating_mul(entries)) <= ADMISSION_LIMIT
+}
+
 /// Purges at most one due row after an `rm` has delivered its result: the
 /// oldest without a note, small enough to be quick. It writes nothing and
 /// reports nothing; a failure goes to the note of the row. Nothing starts
-/// once the process has run for 200 ms.
-pub fn incremental(ctx: &Context, process_start: Instant) {
-    let budget = if crate::fault_is!(ctx.fault.as_deref(), "incremental_unbounded") {
-        Duration::from_secs(3600)
-    } else {
-        INCREMENTAL_BUDGET
-    };
-    let deadline = process_start + budget;
-    if Instant::now() >= deadline {
-        return;
+/// unless [`admitted`] allows it, nor when the age of the process cannot be read.
+pub fn incremental(ctx: &Context, carry: Option<Carry>) {
+    incremental_after(ctx, carry, detach::own_age());
+}
+
+pub fn incremental_after(ctx: &Context, carry: Option<Carry>, age: Option<Duration>) -> Ran {
+    let unbounded = crate::fault_is!(ctx.fault.as_deref(), "incremental_unbounded");
+    if age.is_none() && !unbounded {
+        return Ran::Skipped;
     }
-    let Ok((mut st, dirs)) = started(ctx, SUBJECT) else { return };
-    let Ok(rows) = st.registry.trash_rows() else { return };
-    let Ok(notes) = st.registry.trash_notes() else { return };
+    let (mut st, dirs, kept) = match carry {
+        Some(c) => {
+            let current = !c.rebuild && c.protect.is_current(&c.started.registry);
+            (c.started, c.dirs, current.then_some(c.protect))
+        }
+        None => {
+            let Ok((st, dirs)) = started(ctx, SUBJECT) else { return Ran::Skipped };
+            (st, dirs, None)
+        }
+    };
+    let Ok(rows) = st.registry.trash_rows() else { return Ran::Skipped };
+    let Ok(notes) = st.registry.trash_notes() else { return Ran::Skipped };
     let Some(row) = rows.iter().find(|r| {
         due(r, ctx.now) && !notes.contains_key(&r.id) && r.entry_count.is_some_and(|n| n <= INCREMENTAL_MAX_ENTRIES)
     }) else {
-        return;
+        return Ran::Skipped;
     };
-    let Ok(protect) = ProtectSet::build(&st.config, &st.registry, &dirs) else { return };
-    if Instant::now() >= deadline {
-        return;
+    if !unbounded && !age.is_some_and(|a| admitted(a, row.entry_count.unwrap_or(i64::MAX))) {
+        return Ran::Skipped;
     }
+    let (protect, rebuilt) = match kept {
+        Some(p) => (p, false),
+        None => match ProtectSet::build(&st.config, &st.registry, &dirs) {
+            Ok(p) => (p, true),
+            Err(_) => return Ran::Skipped,
+        },
+    };
     purge_row(&mut st.registry, &protect, row, None);
+    Ran::Purged { rebuilt }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_purge_is_admitted_up_to_the_limit_and_not_a_nanosecond_past_it() {
+        assert!(admitted(Duration::ZERO, 0));
+        assert!(admitted(41 * MS, 0), "9 ms + 41 ms is exactly the limit");
+        assert!(!admitted(41 * MS + Duration::from_nanos(1), 0));
+        assert!(admitted(Duration::ZERO, 745), "9 ms + 745 x 55 us = 49.975 ms");
+        assert!(!admitted(Duration::ZERO, 746), "9 ms + 746 x 55 us = 50.03 ms");
+        assert!(admitted(10 * MS, 400) && !admitted(10 * MS, 750));
+    }
+
+    #[test]
+    fn a_negative_entry_count_or_an_age_past_the_limit_is_never_admitted() {
+        assert!(!admitted(Duration::ZERO, -1));
+        assert!(!admitted(Duration::from_secs(10), 0));
+        assert!(!admitted(Duration::MAX, i64::MAX));
+    }
 }

@@ -4,16 +4,23 @@ use std::path::Path;
 
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 
-use crate::ancestry;
+use crate::ancestry::ChainCache;
 use crate::config::{Applies, Config, Mode};
 use crate::error::{escape, Code, MoiraError};
 use crate::identity::{self, Identity, Resolved};
 use crate::path::{self, WinPath};
 use crate::paths::Dirs;
-use crate::registry::Registry;
+use crate::registry::{Registry, ScopeRow};
 use crate::walk::Entry;
 
 const DRIVE_FIXED: u32 = 3;
+
+/// A root is opened only if `GetDriveTypeW` calls it fixed, so that an empty
+/// reader or a disconnected share is never touched; the handle then has the
+/// final say.
+fn worth_opening(drive_type: u32) -> bool {
+    drive_type == DRIVE_FIXED
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProtectedKind {
@@ -53,14 +60,55 @@ pub struct ProtectSet {
     exact: HashMap<Identity, ProtectedKind>,
     trees: HashSet<Identity>,
     ancestors: HashSet<Identity>,
+    recorded: Recorded,
+}
+
+/// The identities of the database that a build reads, to tell whether another
+/// process has recorded a scope or a trash since.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Recorded {
+    trash_dirs: Vec<Identity>,
+    scopes: Vec<(Option<Identity>, Option<Identity>)>,
+}
+
+fn scope_identities(scopes: &[ScopeRow]) -> Vec<(Option<Identity>, Option<Identity>)> {
+    let mut ids: Vec<_> = scopes
+        .iter()
+        .map(|s| (s.main_root.as_ref().map(|(id, _)| *id), s.common_dir.as_ref().map(|(id, _)| *id)))
+        .collect();
+    ids.sort_by_key(|(a, b)| (a.map(|i| i.to_bytes()), b.map(|i| i.to_bytes())));
+    ids
 }
 
 impl ProtectSet {
+    /// Whether the database still records the scopes and trashes this set was
+    /// built from. A database that cannot be read counts as changed.
+    pub fn is_current(&self, registry: &Registry) -> bool {
+        let (Ok(scopes), Ok(mut trash_dirs)) = (registry.scopes(), registry.trash_dirs()) else { return false };
+        trash_dirs.sort_by_key(Identity::to_bytes);
+        let now = Recorded {
+            trash_dirs,
+            scopes: scope_identities(&scopes),
+        };
+        now == self.recorded
+    }
+
     pub fn build(config: &Config, registry: &Registry, dirs: &Dirs) -> Result<ProtectSet, MoiraError> {
         let mut set = ProtectSet::default();
+        let cache = ChainCache::default();
 
-        // Only fixed drives are filtered out silently; a fixed volume that
-        // cannot be resolved fails the whole build.
+        // What the database holds is read once, before anything else, and is
+        // both what this set protects and what `is_current` compares against.
+        let scopes = registry.scopes()?;
+        let mut trash_dirs = registry.trash_dirs()?;
+        trash_dirs.sort_by_key(Identity::to_bytes);
+        set.recorded = Recorded {
+            trash_dirs: trash_dirs.clone(),
+            scopes: scope_identities(&scopes),
+        };
+
+        // Only drives that are not fixed local disks are filtered out
+        // silently; a fixed volume that cannot be resolved fails the whole build.
         let mut volumes: HashMap<u64, WinPath> = HashMap::new();
         let drives = unsafe { GetLogicalDrives() };
         for letter in 'A'..='Z' {
@@ -69,50 +117,50 @@ impl ProtectSet {
             }
             let root = WinPath::from_root(letter);
             let wide: Vec<u16> = root.as_str().encode_utf16().chain(std::iter::once(0)).collect();
-            if unsafe { GetDriveTypeW(wide.as_ptr()) } != DRIVE_FIXED {
+            if !worth_opening(unsafe { GetDriveTypeW(wide.as_ptr()) }) {
                 continue;
             }
-            let r = identity::open(&root)?;
+            let Some(r) = identity::open_if_fixed(&root)? else { continue };
             volumes.insert(r.identity.volume_serial(), root);
-            set.add(ProtectedKind::VolumeRoot, &r, None, false)?;
+            set.add(&cache, ProtectedKind::VolumeRoot, &r, None, false)?;
         }
 
         for l in &config.locations {
             let tree = l.mode == Mode::Protected && l.applies == Applies::Tree;
-            set.add(ProtectedKind::Location, &l.link, Some(&l.target), tree)?;
+            set.add(&cache, ProtectedKind::Location, &l.link, Some(&l.target), tree)?;
         }
 
         for (dir, kind) in [(&dirs.config_dir, ProtectedKind::ConfigDir), (&dirs.db_dir, ProtectedKind::DbDir)] {
             if let Some((link, target)) = resolve_pair(dir)? {
-                set.add(kind, &link, Some(&target), true)?;
+                set.add(&cache, kind, &link, Some(&target), true)?;
             }
         }
 
         let exe = std::env::current_exe()
             .map_err(|e| MoiraError::new(Code::Io, format!("cannot locate the moira executable: {e}")))?;
         if let Some((link, target)) = resolve_pair(&exe)? {
-            set.add(ProtectedKind::Executable, &link, Some(&target), false)?;
+            set.add(&cache, ProtectedKind::Executable, &link, Some(&target), false)?;
         }
 
         let claude = config.profile.join(".claude");
         if let Some((link, target)) = resolve_pair(&claude.join("settings.json"))? {
-            set.add(ProtectedKind::ClaudeSettings, &link, Some(&target), false)?;
+            set.add(&cache, ProtectedKind::ClaudeSettings, &link, Some(&target), false)?;
         }
         if let Some((link, target)) = resolve_pair(&claude.join("hooks"))? {
-            set.add(ProtectedKind::ClaudeHooks, &link, Some(&target), true)?;
+            set.add(&cache, ProtectedKind::ClaudeHooks, &link, Some(&target), true)?;
         }
 
-        for s in registry.scopes()? {
+        for s in scopes {
             if let Some((id, path)) = s.main_root {
-                set.add_stored(ProtectedKind::MainRepoRoot, &id, false, Some(&path), &volumes)?;
+                set.add_stored(&cache, ProtectedKind::MainRepoRoot, &id, false, Some(&path), &volumes)?;
             }
             if let Some((id, path)) = s.common_dir {
-                set.add_stored(ProtectedKind::GitCommonDir, &id, true, Some(&path), &volumes)?;
+                set.add_stored(&cache, ProtectedKind::GitCommonDir, &id, true, Some(&path), &volumes)?;
             }
         }
 
-        for id in registry.trash_dirs()? {
-            set.add_stored(ProtectedKind::TrashDir, &id, true, None, &volumes)?;
+        for id in trash_dirs {
+            set.add_stored(&cache, ProtectedKind::TrashDir, &id, true, None, &volumes)?;
         }
 
         Ok(set)
@@ -124,13 +172,14 @@ impl ProtectSet {
     /// object that cannot be found adds no ancestors.
     fn add_stored(
         &mut self,
+        cache: &ChainCache,
         kind: ProtectedKind,
         id: &Identity,
         tree: bool,
         recorded_path: Option<&str>,
         volumes: &HashMap<u64, WinPath>,
     ) -> Result<(), MoiraError> {
-        self.add_stored_with(kind, id, tree, recorded_path, volumes, &ancestry::chain)
+        self.add_stored_with(kind, id, tree, recorded_path, volumes, &|p| cache.chain(p))
     }
 
     fn add_stored_with(
@@ -159,6 +208,7 @@ impl ProtectSet {
 
     fn add(
         &mut self,
+        cache: &ChainCache,
         kind: ProtectedKind,
         link: &Resolved,
         target: Option<&Resolved>,
@@ -169,7 +219,7 @@ impl ProtectSet {
             if tree {
                 self.trees.insert(r.identity);
             }
-            for a in ancestry::chain(&r.final_path)? {
+            for a in cache.chain(&r.final_path)? {
                 self.ancestors.insert(a.identity);
             }
         }
@@ -262,6 +312,15 @@ fn resolve_pair(p: &Path) -> Result<Option<(Resolved, Resolved)>, MoiraError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ancestry;
+
+    #[test]
+    fn only_a_root_reported_fixed_is_opened() {
+        // DRIVE_UNKNOWN, NO_ROOT_DIR, REMOVABLE, FIXED, REMOTE, CDROM, RAMDISK, and a value outside the range.
+        for (drive_type, opened) in [(0, false), (1, false), (2, false), (3, true), (4, false), (5, false), (6, false), (99, false)] {
+            assert_eq!(worth_opening(drive_type), opened, "drive type {drive_type}");
+        }
+    }
 
     #[test]
     fn failure_on_a_recorded_object_names_it_and_asks_for_the_operator() {
@@ -305,7 +364,7 @@ mod tests {
         let mut volumes = HashMap::new();
         volumes.insert(5u64, WinPath::from_trusted(r"C:\moira-no-such-volume-root".to_string()));
         let mut set = ProtectSet::default();
-        let e = set.add_stored(ProtectedKind::TrashDir, &id, true, None, &volumes).unwrap_err();
+        let e = set.add_stored(&ChainCache::default(), ProtectedKind::TrashDir, &id, true, None, &volumes).unwrap_err();
         assert!(e.message().contains("operator must intervene"), "{e}");
         assert!(e.message().contains("TrashDir"), "{e}");
         assert!(set.is_protected(&id), "the identity itself stays protected");

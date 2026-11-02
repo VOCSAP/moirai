@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use moira::caller::{Env, HostPaths, ProcInfo};
 use moira::cli::{self, Context, Failure};
@@ -19,6 +19,8 @@ use moira::folders::FolderSource;
 use moira::identity::{self, Identity};
 use moira::path;
 use moira::paths::Dirs;
+use moira::protect::ProtectSet;
+use moira::purge::{Carry, Ran};
 use moira::registry::{Origin, Registry, Right, TrashRow, TrashState};
 
 const SESSION_A: &str = "11111111-1111-4111-8111-111111111111";
@@ -228,19 +230,39 @@ impl World {
     /// What the binary runs after an `rm`, at `now`.
     fn incremental(&self, now: i64) {
         let confirmer = Record::new(true);
-        let ctx = self.context(&confirmer, now, Some("incremental_unbounded"), &session_env(), &operator_chain);
-        // The fault is compiled out without `test-hooks`, which leaves the
-        // 200 ms budget in force; a start an hour ahead keeps the budget out of
-        // reach in both builds, whatever the load of the parallel tests.
-        let just_started = std::time::Instant::now() + std::time::Duration::from_secs(3600);
-        moira::purge::incremental(&ctx, just_started);
+        let ctx = self.context(&confirmer, now, None, &session_env(), &operator_chain);
+        moira::purge::incremental_after(&ctx, None, Some(Duration::ZERO));
     }
     /// The same, when the process has already run past its budget.
     fn incremental_past_the_budget(&self) {
         let confirmer = Record::new(true);
         let ctx = self.context(&confirmer, self.now, None, &session_env(), &operator_chain);
-        let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
-        moira::purge::incremental(&ctx, long_ago);
+        moira::purge::incremental_after(&ctx, None, Some(Duration::from_secs(10)));
+    }
+    /// The incremental purge at `age`, from the database `dirs` names (not the
+    /// world's own, so that a restart would find nothing) and what `carry` holds.
+    fn incremental_carrying(&self, carry: Option<Carry>, age: Option<Duration>) -> Ran {
+        let confirmer = Record::new(true);
+        let mut ctx = self.context(&confirmer, self.now, None, &session_env(), &operator_chain);
+        ctx.dirs = Some(Dirs {
+            config_dir: self.root().join("nowhere-cfg"),
+            db_dir: self.root().join("nowhere-db"),
+        });
+        moira::purge::incremental_after(&ctx, carry, age)
+    }
+    /// An `rm` as the binary runs it, with what it leaves for the purge.
+    fn rm_carrying(&self, fault: Option<&str>, operands: &[&Path]) -> (Result<String, Failure>, Carry) {
+        let mut args = vec!["rm".to_string()];
+        args.extend(operands.iter().map(|p| p.display().to_string()));
+        let confirmer = Record::new(true);
+        let (result, carry) = cli::run_carrying(&args, &self.context(&confirmer, self.now, fault, &session_env(), &operator_chain));
+        (result, carry.expect("an rm that got past the start hands its set over"))
+    }
+    /// What an `rm` that built its protected set now would hand to the purge.
+    fn carry(&self, rebuild: bool) -> Carry {
+        let started = moira::startup::start(&self.fake, &self.dirs, self.now).unwrap();
+        let protect = ProtectSet::build(&started.config, &started.registry, &self.dirs).unwrap();
+        Carry { started, dirs: self.dirs.clone(), protect, rebuild }
     }
     fn run(&self, env: &Env, args: &[&str]) -> Result<String, Failure> {
         self.call(&Record::new(true), self.now, None, env, args)
@@ -831,6 +853,128 @@ fn the_incremental_purge_starts_nothing_once_the_process_has_run_past_its_budget
 }
 
 #[test]
+fn the_incremental_purge_starts_only_when_the_age_and_the_entries_fit_the_limit() {
+    let w = world();
+    let id = w.trash_it(&w.kept("kept"));
+    w.make_due(&id);
+    w.db().execute("UPDATE trash SET entry_count = 700 WHERE id = ?1", rusqlite::params![id]).unwrap();
+
+    assert_eq!(w.incremental_carrying(Some(w.carry(false)), None), Ran::Skipped, "no readable age, no purge");
+    let five = Some(Duration::from_millis(5));
+    assert_eq!(w.incremental_carrying(Some(w.carry(false)), five), Ran::Skipped, "5 + 9 + 700 x 0.055 = 52.5 ms");
+    assert!(w.entry(&id).join("a.txt").exists());
+    assert_eq!(
+        w.incremental_carrying(Some(w.carry(false)), Some(Duration::ZERO)),
+        Ran::Purged { rebuilt: false },
+        "9 + 38.5 = 47.5 ms"
+    );
+    assert!(!w.entry(&id).exists() && w.rows().is_empty());
+}
+
+#[test]
+fn the_incremental_purge_reuses_what_the_rm_built_unless_the_rm_asks_for_a_rebuild() {
+    let w = world();
+    let first = w.trash_it(&w.kept("first"));
+    w.make_due(&first);
+    let reused = w.incremental_carrying(Some(w.carry(false)), Some(Duration::ZERO));
+    assert_eq!(reused, Ran::Purged { rebuilt: false }, "the database is not reopened either: the context points nowhere");
+    assert!(!w.entry(&first).exists());
+
+    let second = w.trash_it(&w.kept("second"));
+    w.make_due(&second);
+    let rebuilt = w.incremental_carrying(Some(w.carry(true)), Some(Duration::ZERO));
+    assert_eq!(rebuilt, Ran::Purged { rebuilt: true });
+    assert!(!w.entry(&second).exists() && w.rows().is_empty());
+}
+
+#[test]
+fn without_what_the_rm_built_the_incremental_purge_starts_and_builds_for_itself() {
+    let w = world();
+    let id = w.trash_it(&w.kept("kept"));
+    w.make_due(&id);
+    assert_eq!(w.incremental_carrying(None, Some(Duration::ZERO)), Ran::Skipped, "the context points nowhere");
+    assert!(w.entry(&id).exists());
+    let confirmer = Record::new(true);
+    let ctx = w.context(&confirmer, w.now, None, &session_env(), &operator_chain);
+    assert_eq!(moira::purge::incremental_after(&ctx, None, Some(Duration::ZERO)), Ran::Purged { rebuilt: true });
+}
+
+#[test]
+fn an_rm_asks_for_a_rebuild_only_when_it_registered_a_trash_or_failed() {
+    let w = world();
+    let (result, carry) = w.rm_carrying(None, &[&w.kept("first")]);
+    assert!(result.is_ok());
+    assert!(carry.rebuild, "the first trash of the place was registered during the call");
+
+    let (result, carry) = w.rm_carrying(None, &[&w.kept("second")]);
+    assert!(result.is_ok());
+    assert!(!carry.rebuild, "the trash was already registered");
+    assert!(carry.protect.is_current(&carry.started.registry), "an rm into a known trash leaves the recorded set as it was");
+
+    let (result, carry) = w.rm_carrying(None, &[&ungranted(&w)]);
+    assert!(result.is_err());
+    assert!(!carry.rebuild, "a refusal before anything was staged changes nothing");
+}
+
+#[test]
+fn an_rm_that_settled_a_recovery_row_asks_for_a_rebuild() {
+    let w = world();
+    let id = w.trash_it(&w.kept("first"));
+    let other = w.mktemp();
+    filled(&other);
+    let (result, carry) = w.rm_carrying(None, &[&other]);
+    assert!(result.is_ok());
+    assert!(!carry.rebuild, "nothing else is registered or settled by this one");
+
+    w.set_row(&id, "deleting", (DEAD_PID, 1), None);
+    let other = w.mktemp();
+    filled(&other);
+    let (result, carry) = w.rm_carrying(None, &[&other]);
+    assert!(result.is_ok());
+    assert!(!w.entry(&id).exists() && w.rows().iter().all(|t| t.id != id), "the row of the dead owner was finished");
+    assert!(carry.rebuild);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn an_rm_that_fails_after_the_build_asks_for_a_rebuild() {
+    let w = world();
+    w.trash_it(&w.kept("first"));
+    let other = w.mktemp();
+    filled(&other);
+    let (result, carry) = w.rm_carrying(Some("rm_replace_target"), &[&other]);
+    expect_code(result, Code::Changed, 1);
+    assert!(carry.rebuild);
+}
+
+#[test]
+fn a_scope_or_a_trash_recorded_by_another_process_makes_the_purge_rebuild() {
+    let w = world();
+    let id = w.trash_it(&w.kept("kept"));
+    w.make_due(&id);
+    let reused = w.incremental_carrying(Some(w.carry(false)), Some(Duration::ZERO));
+    assert_eq!(reused, Ran::Purged { rebuilt: false }, "nothing was recorded since the build");
+
+    let (a, b) = (w.trash_it(&w.kept("a")), w.trash_it(&w.kept("b")));
+    w.make_due(&a);
+    let carry = w.carry(false);
+    w.registry()
+        .put_scope(&moira::registry::ScopeRow {
+            scope: "session:another".into(),
+            main_root: Some((Identity::new(7, [3; 16]), r"C:\recorded".into())),
+            common_dir: None,
+            last_seen_at: w.now,
+        })
+        .unwrap();
+    assert_eq!(w.incremental_carrying(Some(carry), Some(Duration::ZERO)), Ran::Purged { rebuilt: true }, "a scope");
+
+    w.make_due(&b);
+    let carry = w.carry(false);
+    w.registry().register_trash(&Identity::new(7, [4; 16]), None).unwrap();
+    assert_eq!(w.incremental_carrying(Some(carry), Some(Duration::ZERO)), Ran::Purged { rebuilt: true }, "a trash");
+}
+
+#[test]
 fn the_incremental_purge_of_a_row_whose_trash_is_gone_only_notes_the_row() {
     let w = world();
     let id = w.trash_it(&w.kept("kept"));
@@ -1293,7 +1437,7 @@ mod binary {
         }
     }
 
-    /// A debug build can take longer than the 200 ms a release build has for the incremental purge.
+    /// A debug build is slower than the incremental purge is admitted for.
     const UNBOUNDED: [(&str, &str); 1] = [("MOIRA_FAULT", "incremental_unbounded")];
 
     fn text(b: &[u8]) -> String {

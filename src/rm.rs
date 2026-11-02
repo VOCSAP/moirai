@@ -19,7 +19,10 @@ use crate::identity::{self, Identity, Kind, Resolved};
 use crate::input_chain;
 use crate::mktemp::ALPHABET;
 use crate::path::{self, WinPath};
+use crate::paths::Dirs;
 use crate::protect::{ProtectSet, ProtectedKind, Refusal, TRASH_NAME};
+use crate::purge::Carry;
+use crate::startup::Started;
 use crate::random;
 use crate::registry::{Deleting, Origin, Registry, Revocation, Right, TrashRow, TrashState};
 use crate::render;
@@ -82,7 +85,30 @@ impl Staged {
 }
 
 pub fn run(ctx: &Context, operands: &[String]) -> Result<String, Failure> {
-    let (mut st, dirs) = started(ctx, SUBJECT)?;
+    run_carrying(ctx, operands).0
+}
+
+/// Like [`run`], and hands back what the incremental purge can reuse.
+pub fn run_carrying(ctx: &Context, operands: &[String]) -> (Result<String, Failure>, Option<Carry>) {
+    let (mut st, dirs) = match started(ctx, SUBJECT) {
+        Ok(v) => v,
+        Err(f) => return (Err(f), None),
+    };
+    let mut kept = None;
+    let result = run_started(ctx, operands, &mut st, &dirs, &mut kept);
+    let carry = kept.map(|(protect, rebuild)| Carry { started: st, dirs, protect, rebuild });
+    (result, carry)
+}
+
+/// `kept` receives the protected set and whether it is stale, once the
+/// authorization is over.
+fn run_started(
+    ctx: &Context,
+    operands: &[String],
+    st: &mut Started,
+    dirs: &Dirs,
+    kept: &mut Option<(ProtectSet, bool)>,
+) -> Result<String, Failure> {
     let refuse = |e: MoiraError| Failure::refused(SUBJECT, &e);
 
     // Claude Code always sets the session id: a tool call without one has had
@@ -99,14 +125,14 @@ pub fn run(ctx: &Context, operands: &[String]) -> Result<String, Failure> {
     scope::commit(&mut st.registry, &mut scope, ctx.now).map_err(refuse)?;
     st.registry.advance_clock(ctx.now).map_err(refuse)?;
 
-    let mut protect = ProtectSet::build(&st.config, &st.registry, &dirs).map_err(refuse)?;
+    let mut protect = ProtectSet::build(&st.config, &st.registry, dirs).map_err(refuse)?;
     let mut warnings = String::new();
     let (notes, settled) = recover(&mut st.registry, &protect).map_err(refuse)?;
     for w in notes {
         warnings.push_str(&w);
     }
     if settled {
-        protect = ProtectSet::build(&st.config, &st.registry, &dirs).map_err(refuse)?;
+        protect = ProtectSet::build(&st.config, &st.registry, dirs).map_err(refuse)?;
     }
     let rights: Vec<Right> = st.registry.rights().map_err(refuse)?.into_iter().filter(|r| r.scope == scope.key).collect();
     let revocations = st.registry.revocations().map_err(refuse)?;
@@ -129,6 +155,7 @@ pub fn run(ctx: &Context, operands: &[String]) -> Result<String, Failure> {
         }
     }
     if !refused.is_empty() {
+        *kept = Some((protect, settled));
         return Err(Failure {
             code: 1,
             stdout: String::new(),
@@ -136,7 +163,10 @@ pub fn run(ctx: &Context, operands: &[String]) -> Result<String, Failure> {
         });
     }
     let _ = std::io::stderr().write_all(warnings.as_bytes());
-    execute(&az, &mut st.registry, &scope.key, absorb(plans))
+    let result = execute(&az, &mut st.registry, &scope.key, absorb(plans));
+    let trashes_unchanged = st.registry.registered_trashes().is_ok_and(|now| now == trash_regs);
+    *kept = Some((protect, settled || result.is_err() || !trashes_unchanged));
+    result
 }
 
 fn authorize(az: &Az, operand: &str) -> Result<Plan, MoiraError> {
