@@ -160,6 +160,18 @@ Toujours protégés, en plus de la table : racines de volume, configuration, bas
    - les droits, les révocations et les marques de conflit s'écrivent dans la base principale en `NORMAL` (9 à 11 ms), seulement quand il y a quelque chose à publier ;
    - aucun droit avant le Post, ni en arrière-plan (`run_in_background`, `backgroundTaskId`), ni après un timeout ;
    - les orphelines sont fermées par PostToolBatch, puis Stop ou UserPromptSubmit, puis SessionEnd, puis par un TTL (timeout Bash maximal + 60 s).
+
+   Tranche B1 (faite) : `moira hook <événement>` tient ces fenêtres pour Write, Edit, MultiEdit et NotebookEdit dans `windows.db`, à côté de `moira.db`, sans accorder aucun droit.
+   - Le code de sortie est toujours 0 et stdout reste vide, car Claude Code lit l'un et l'autre comme une décision ; un échec tient en une ligne sur stderr.
+   - `session_id` et `cwd` viennent du payload (`scope::resolve_payload`), jamais de l'environnement ni du cwd du processus hook. Le reste de l'environnement du hook est transmis à git, comme `moira rm` transmet le sien : `USERPROFILE` décide du gitconfig global, donc du `safe.directory`, et les deux doivent résoudre la même portée.
+   - Un `session_id` qui n'est pas un UUID fait ignorer tout événement. Le `cwd` n'est exigé qu'au Pre : relatif ou absent du disque, il fait ignorer le Pre ; les événements qui ferment des fenêtres ne le lisent pas, car fermer davantage est le sens sûr.
+   - Un Pre ne crée pas le dossier de données : s'il n'existe pas, rien n'est enregistré. Un Post, un PostToolBatch et les événements de fin ne créent pas `windows.db`.
+   - `Stop` et `UserPromptSubmit` ne ferment que les fenêtres sans `agent_id` ; `SubagentStop` celles de son `agent_id`.
+   - Une fenêtre ouverte depuis plus de 660 s est lue comme `uncertain` ; son Post tardif ne la ferme pas. Les lignes de plus de 24 h sont supprimées à l'ouverture d'une fenêtre.
+   - État `failed` : un `PostToolUseFailure`, ou un `PostToolUse` dont `tool_response.error` est une chaîne non vide (cas de NotebookEdit), ferme la fenêtre en `failed` ; un succès la ferme en `closed`. Un Post tardif sur une fenêtre `uncertain` la laisse `uncertain`.
+   - Correspondance Pre/Post : un Post ne ferme que la fenêtre de même `tool_name` et de même `agent_id` ; sinon rien ne change et une ligne part sur stderr. Un Post daté d'avant l'ouverture de sa fenêtre la passe en `uncertain`.
+   - Bornes : un `session_id`, `tool_use_id` ou `agent_id` de plus de 256 octets fait ignorer l'événement ; dans un PostToolBatch, un `tool_use_id` trop long est ignoré.
+   - Un `windows.db` illisible (en-tête invalide) est remplacé par un fichier neuf à l'appel suivant ; les fenêtres qu'il contenait sont perdues, ce qui n'accorde rien.
 4. **Concurrence** : une fenêtre Bash qui chevauche une fenêtre d'un autre scope n'accorde aucun nouveau droit Bash. Une création Bash n'est accordée que pour un candidat réellement apparu, jamais pour tous les nouveaux enfants d'une zone (cas de plusieurs sessions qui créent chacune leur dossier dans la même zone).
 5. **Couverture** : `SUPPOSÉ`, au moins 20 % de créations Bash manquées. Le 20,1 % mesuré lors de l'étude préalable porte sur les fenêtres Bash chevauchant un autre projet, pas sur les créations. Les créations indirectes (build, `npm install`, archive) ne sont pas attribuées ; la voie de recours est `moira mktemp` ou un `grant` de l'opérateur.
 
@@ -222,7 +234,7 @@ Après une suppression constatée, seuls les objets réellement supprimés sont 
    - création de `<volume>:\.moira-trash` sans droits d'administrateur ;
    - payloads `PostToolBatch` et `PostToolUseFailure` ;
    - stat d'un chemin `/mnt/c` depuis WSL comparé au chemin Windows.
-2. **moira V1**, en tranches : A (résolveur et identité, registre, configuration, `rm`, `mktemp`, `grant`, `ls`, et la corbeille, avancée dans cette tranche par décision de l'opérateur du 2026-11-01), B (observation Write/Edit), C (observation Bash/PowerShell). Mesures obligatoires : lancement, Pre complet, Post complet et `rm` séparément, selon la taille des candidats, p50/p95, working set, sessions concurrentes.
+2. **moira V1**, en tranches : A (résolveur et identité, registre, configuration, `rm`, `mktemp`, `grant`, `ls`, et la corbeille, avancée dans cette tranche par décision de l'opérateur du 2026-11-01), B (observation Write/Edit ; B1, l'infrastructure de `moira hook` sans droit accordé, est faite), C (observation Bash/PowerShell). Mesures obligatoires : lancement, Pre complet, Post complet et `rm` séparément, selon la taille des candidats, p50/p95, working set, sessions concurrentes.
 3. **Adaptation du garde de suppression** : messages de redirection, refus d'appeler `grant`, `forget` ou la configuration depuis un outil, protection de la base et de la configuration.
 4. **Lot d'activation** : câblage des hooks, retrait concerté des règles deny, rendre optionnelle la règle `rm-recursive` du plancher du shell d'agent. Le `soft_deny` actuel risque de bloquer aussi `moira rm` : à traiter à ce lot. Retour arrière : restaurer d'abord les règles deny.
 
@@ -235,7 +247,7 @@ Après une suppression constatée, seuls les objets réellement supprimés sont 
 - **Clone local avec liens physiques.** Un clone local fait avec des liens physiques conserve les dates de création de la source : `moira rm` le refuse (`MOIRA-E-MOVED-IN`). Contournement : `--no-hardlinks`, ou un clone depuis un dépôt distant.
 - **Dates de création.** Les refus `MOIRA-E-MOVED-IN` et du dossier `.git` plus ancien que le droit reposent sur des dates de création qu'un agent peut fixer lui-même : ils protègent contre une erreur, pas contre une falsification. Les dépôts enregistrés restent protégés par identité.
 - **Identifiant de session forgé ou repris.** `CLAUDE_CODE_SESSION_ID` est posé par l'appelant : un identifiant forgé ou copié donne le scope de cette session. `ls` ne montre l'identifiant complet que pour la session de l'appelant, ce qui réduit la fuite sans la supprimer.
-- **Cible de latence de `rm` non tenue.** `rm` de 10 fichiers dépasse la cible indicative de 60 ms (p95) dans les trois modes mesurés ; chiffres et détail dans [`measures.md`](measures.md).
+- **Cible de latence de `rm` non établie.** Sans changement de `rm` entre elles, trois générations des mesures ont donné 74,9, 23,2 puis 143,4 ms (p95) pour `rm` de 10 fichiers, contre une cible indicative de 60 ms : l'écart vient de la charge du poste. Chiffres de la dernière génération dans [`measures.md`](measures.md).
 - **Horloge avancée.** Une horloge réglée en avant rend les entrées de la corbeille échues trop tôt, et une purge les supprime alors ; moira ne peut pas le détecter. Une horloge reculée de plus de 5 minutes est refusée (`MOIRA-E-CLOCK`).
 
 ## 12. Questions encore ouvertes

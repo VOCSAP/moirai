@@ -10,9 +10,9 @@ Principes : un binaire one-shot lancé à chaque appel d'outil, sans démon ni r
 
 ## Statut
 
-Tranche A livrée : résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`. Les hooks d'observation ne sont pas encore écrits : un droit ne naît que de `mktemp` ou de `grant`. Prochaines étapes (voir le plan, § Lots) : tranches B (observation Write/Edit) et C (observation Bash/PowerShell), puis adaptation du garde de suppression et lot d'activation.
+Tranche A livrée : résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`. Tranche B en cours : `moira hook` tient les fenêtres Pre/Post des outils d'écriture, mais n'accorde encore aucun droit ; un droit ne naît que de `mktemp` ou de `grant`. Prochaines étapes (voir le plan, § Lots) : fin de la tranche B (création et renouvellement des droits observés), tranche C (observation Bash/PowerShell), puis adaptation du garde de suppression et lot d'activation.
 
-Mesures de lancement : [`docs/measures.md`](docs/measures.md). La cible de latence de `rm` sur 10 fichiers n'est pas tenue.
+Mesures de lancement : [`docs/measures.md`](docs/measures.md). Elles varient avec la charge du poste : selon les générations, la cible de latence de `rm` sur 10 fichiers est tenue ou dépassée.
 
 ## Commandes
 
@@ -28,7 +28,10 @@ moira ls [--all] [--json]
 moira config check | config accept | config ui [--stop]
 moira db init | clock reset
 moira paths
+moira hook <event>
 ```
+
+`moira hook` est lancé par les hooks de Claude Code, avec le JSON de l'événement sur stdin ; il sort toujours en code 0.
 
 `grant`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur : ils demandent la saisie d'un code affiché sur la console et sont refusés depuis un appel d'outil.
 

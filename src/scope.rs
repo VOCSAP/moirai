@@ -150,6 +150,47 @@ pub fn commit(registry: &mut Registry, scope: &mut Scope, now: i64) -> Result<()
     Ok(())
 }
 
+/// The session id a hook payload names, in canonical form.
+pub fn payload_session(session_id: &str) -> Result<String, MoiraError> {
+    parse_uuid(session_id).ok_or_else(|| scope_err("the payload session_id is not a UUID; the session cannot be scoped"))
+}
+
+/// A payload working directory is trusted only when it is an absolute path to
+/// a folder that exists.
+pub fn payload_cwd(cwd: &Path) -> Result<(), MoiraError> {
+    if !cwd.is_absolute() {
+        return Err(scope_err("the payload cwd is not an absolute path"));
+    }
+    if !cwd.is_dir() {
+        return Err(scope_err("the payload cwd is not an existing folder"));
+    }
+    Ok(())
+}
+
+/// The scope `moira rm` resolves for a call whose environment says
+/// `CLAUDE_CODE_SESSION_ID=<session_id>` and whose working directory is `cwd`.
+/// Session and folder come from the payload only; `env` is the hook process's
+/// environment, kept for git because `rm` hands git its whole environment
+/// (`USERPROFILE` decides which global configuration, hence which
+/// `safe.directory`, git reads). Reads only; [`commit`] records it.
+pub fn resolve_payload(
+    registry: &Registry,
+    session_id: &str,
+    cwd: &Path,
+    env: &Env,
+    git: &dyn Fn() -> Result<GitProgram, MoiraError>,
+) -> Result<Scope, MoiraError> {
+    let session = payload_session(session_id)?;
+    payload_cwd(cwd)?;
+    let env = Env::from_pairs(
+        env.iter()
+            .filter(|(k, _)| *k != "CLAUDE_CODE_SESSION_ID")
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .chain([("CLAUDE_CODE_SESSION_ID".to_string(), session)]),
+    );
+    resolve_with(registry, cwd, &env, git)
+}
+
 fn session_id(env: &Env) -> Result<Option<String>, MoiraError> {
     match env.get("CLAUDE_CODE_SESSION_ID") {
         None => Ok(None),

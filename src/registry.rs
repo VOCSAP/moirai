@@ -93,6 +93,21 @@ CREATE TABLE trash_entries (
 );
 "#, r#"
 ALTER TABLE trash ADD COLUMN note TEXT;
+"#, r#"
+CREATE TABLE rights_next (
+  id           INTEGER PRIMARY KEY,
+  identity     BLOB    NOT NULL CHECK (length(identity) = 24),
+  path         TEXT    NOT NULL,
+  scope        TEXT    NOT NULL,
+  origin       TEXT    NOT NULL CHECK (origin IN ('mktemp', 'grant', 'hook')),
+  created_at   INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  UNIQUE (identity, scope)
+);
+INSERT INTO rights_next SELECT * FROM rights;
+DROP TABLE rights;
+ALTER TABLE rights_next RENAME TO rights;
 "#];
 
 const TRASH_KEY_PREFIX: &str = "trash_dir:";
@@ -1561,6 +1576,50 @@ mod tests {
         assert!(r.trash_notes().unwrap().is_empty());
         r.mark_stuck(&rows[0], "why").unwrap();
         assert_eq!(r.trash_notes().unwrap().get("T1").map(String::as_str), Some("why"));
+    }
+
+    #[test]
+    fn a_database_at_version_four_keeps_its_rights_and_then_accepts_only_the_known_origins() {
+        let d = dir();
+        {
+            let c = Connection::open(d.path().join(DB_FILE)).unwrap();
+            c.pragma_update(None, "journal_mode", "wal").unwrap();
+            for body in &MIGRATIONS[..4] {
+                c.execute_batch(body).unwrap();
+            }
+            c.pragma_update(None, "user_version", 4).unwrap();
+            for (n, origin) in [(1, "mktemp"), (2, "grant")] {
+                c.execute(
+                    "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at)
+                     VALUES (?1, ?2, 'session:s', ?3, 10, 20, 30)",
+                    params![Identity::new(n, [7; 16]).to_bytes().as_slice(), format!(r"C:\x{n}"), origin],
+                )
+                .unwrap();
+            }
+        }
+        let r = Registry::open(d.path()).unwrap();
+        assert_eq!(r.user_version().unwrap(), MIGRATIONS.len() as i64);
+        let rows: Vec<(String, String, i64, i64, i64)> = r
+            .conn
+            .prepare("SELECT path, origin, created_at, last_seen_at, expires_at FROM rights ORDER BY id")
+            .unwrap()
+            .query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![(r"C:\x1".into(), "mktemp".into(), 10, 20, 30), (r"C:\x2".into(), "grant".into(), 10, 20, 30)]
+        );
+        let insert = |origin: &str, n: u64| {
+            r.conn.execute(
+                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at)
+                 VALUES (?1, 'p', 's', ?2, 1, 1, 1)",
+                params![Identity::new(n, [9; 16]).to_bytes().as_slice(), origin],
+            )
+        };
+        assert!(insert("hook", 100).is_ok());
+        assert!(insert("other", 101).is_err());
     }
 
     #[test]

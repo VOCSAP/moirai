@@ -6,7 +6,7 @@ Ce fichier guide les agents qui travaillent dans ce dépôt.
 
 `moira` est un CLI Windows en Rust. Il tient le registre des dossiers que les agents Claude Code créent ou modifient, et n'autorise une suppression récursive (`moira rm`) que sur ces dossiers, tant que le droit est valide (24 h après le dernier constat). Le plan qui fait foi est [`docs/plan.md`](docs/plan.md) ; ses décisions O1 à O13 sont celles de l'opérateur et ne se rouvrent pas sans lui.
 
-État : conception arrêtée, sondes du lot 1 mesurées ([`docs/probes.md`](docs/probes.md)), tranche A livrée (résolveur, registre, corbeille, `rm`, `mktemp`, `grant`, `ls`, `trash ls/restore/adopt`, `purge`, `config check/accept`, `db init`, `clock reset`). Les hooks d'observation n'existent pas encore. Suite selon [`docs/plan.md`](docs/plan.md) § 11 : tranches B (Write/Edit) et C (Bash/PowerShell), adaptation du garde de suppression, puis lot d'activation.
+État : conception arrêtée, sondes du lot 1 mesurées ([`docs/probes.md`](docs/probes.md)), tranche A livrée (résolveur, registre, corbeille, `rm`, `mktemp`, `grant`, `ls`, `trash ls/restore/adopt`, `purge`, `config check/accept`, `db init`, `clock reset`). Tranche B1 livrée : `moira hook <événement>` tient les fenêtres Write/Edit dans `windows.db` sans accorder de droit. Suite selon [`docs/plan.md`](docs/plan.md) § 11 : tranche B (création et octroi, renouvellement) et tranche C (Bash/PowerShell), adaptation du garde de suppression, puis lot d'activation.
 
 ## Commandes
 
@@ -31,9 +31,9 @@ probes/target/release/trash_root.exe C D    # corbeille à la racine des volumes
 
 ## Architecture visée
 
-- Un seul binaire one-shot, lancé à chaque appel d'outil : ni démon, ni réseau, à une exception : la page de configuration est le seul port en écoute et le seul processus durable : boucle locale seulement, temporaire, lancée à la demande, jamais consultée par rm, mktemp ni les hooks. Le coût est mesuré dans [`docs/measures.md`](docs/measures.md) : environ 18 ms (p50) pour un lancement à vide par CreateProcess, 80 ms (p50) pour `rm` de 10 fichiers ; la cible de 60 ms (p95) n'est pas tenue.
-- Rôles : `moira hook <event>` (visé, pas encore écrit) observe (JSON du hook sur stdin) et ne refuse rien, sauf une révocation impossible à écrire ; `moira rm` décide et supprime ; `mktemp` crée un dossier déjà enregistré. Autorisés depuis un appel d'outil : `ls`, `trash ls`, `purge`, `config check`, `config ui` et `config ui --stop`. Réservés à l'opérateur (code de confirmation saisi sur la console) et refusés depuis un appel d'outil : `grant`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`.
-- Deux bases SQLite : les fenêtres Pre/Post en `synchronous=OFF`, les droits et révocations en `NORMAL`.
+- Un seul binaire one-shot, lancé à chaque appel d'outil : ni démon, ni réseau, à une exception : la page de configuration est le seul port en écoute et le seul processus durable : boucle locale seulement, temporaire, lancée à la demande, jamais consultée par rm, mktemp ni les hooks. Le coût est mesuré dans [`docs/measures.md`](docs/measures.md) et varie avec la charge du poste : sans changement de `rm` entre elles, trois générations ont donné 74,9, 23,2 puis 143,4 ms (p95) pour `rm` de 10 fichiers, contre une cible de 60 ms. `moira hook` coûte 11 à 13 ms (p50) par événement.
+- Rôles : `moira hook <event>` observe (JSON du hook sur stdin) et ne refuse rien, sauf (visé) une révocation impossible à écrire : il sort toujours en code 0 sans rien écrire sur stdout, et n'ouvre que `windows.db` ; `moira rm` décide et supprime ; `mktemp` crée un dossier déjà enregistré. Autorisés depuis un appel d'outil : `ls`, `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop` et `hook` (Claude Code le lance toujours depuis un appel d'outil). Réservés à l'opérateur (code de confirmation saisi sur la console) et refusés depuis un appel d'outil : `grant`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`.
+- Deux bases SQLite : les fenêtres Pre/Post (`windows.db`, ouverte par `moira hook` seulement) en `synchronous=OFF`, les droits et révocations (`moira.db`) en `NORMAL`.
 - Les détails (modes d'emplacement, renouvellement, déplacements, corbeille) sont dans le plan.
 
 ## Invariants

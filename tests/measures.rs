@@ -5,8 +5,9 @@
 
 #![cfg(feature = "test-hooks")]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const LAUNCHES: usize = 20;
@@ -49,6 +50,41 @@ fn run(rig: &Rig, args: &[&std::ffi::OsStr]) -> (Duration, String) {
 
 fn os(s: &str) -> &std::ffi::OsStr {
     std::ffi::OsStr::new(s)
+}
+
+/// A hook payload of a `Write` call, with a few kilobytes of file content as
+/// the real ones carry.
+fn write_payload(rig: &Rig, event: &str, tool_use_id: &str) -> String {
+    let mut p = serde_json::json!({
+        "session_id": SESSION,
+        "transcript_path": rig.root.join("transcript.jsonl").to_str(),
+        "cwd": rig.work.to_str(),
+        "permission_mode": "acceptEdits",
+        "hook_event_name": event,
+        "tool_name": "Write",
+        "tool_use_id": tool_use_id,
+        "tool_input": {"file_path": rig.work.join("notes.txt").to_str(), "content": "line of text\n".repeat(300)},
+    });
+    if event == "PostToolUse" {
+        p["tool_response"] = serde_json::json!({"type": "create", "filePath": rig.work.join("notes.txt").to_str(), "structuredPatch": []});
+    }
+    p.to_string()
+}
+
+/// One `moira hook` launch by `CreateProcess`, payload on stdin; the time
+/// includes writing it.
+fn hook(rig: &Rig, event: &str, tool_use_id: &str) -> Duration {
+    let payload = write_payload(rig, event, tool_use_id);
+    let mut c = command(rig);
+    c.args(["hook", event]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let t = Instant::now();
+    let mut child = c.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let took = t.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    took
 }
 
 fn mktemp_in(rig: &Rig, dir: &Path) -> PathBuf {
@@ -95,6 +131,8 @@ const TARGET_RM_MS: f64 = 60.0;
 const TARGET_SESSIONS_MS: f64 = 25.0;
 const IDLE: &str = "idle launch (`paths`)";
 const LS: &str = "`ls`";
+const HOOK_PRE: &str = "`hook PreToolUse`, Write payload";
+const HOOK_POST: &str = "`hook PostToolUse`, Write payload";
 /// The `rm` rows of 10 files, with how the paragraph names each.
 const RM_10: [(&str, &str); 3] = [
     ("`rm`, deletion mode, 10 files, beside the parent", "en mode suppression, à côté du parent"),
@@ -221,13 +259,27 @@ fn launch_times() {
         run(&rig, &[os("purge")]).0
     }));
 
+    let (mut pre_n, mut post_n) = (0u32, 0u32);
+    rows.push(sample(HOOK_PRE, || {
+        pre_n += 1;
+        hook(&rig, "PreToolUse", &format!("toolu_pre_{pre_n}"))
+    }));
+    rows.push(sample(HOOK_POST, || {
+        post_n += 1;
+        let id = format!("toolu_post_{post_n}");
+        hook(&rig, "PreToolUse", &id);
+        hook(&rig, "PostToolUse", &id)
+    }));
+
     let mut doc = String::from(
         "# Mesures de lancement\n\n\
          Produit par `tests/measures.rs` (test ignoré), sur le binaire de release compilé avec `test-hooks`. \
          Chaque ligne donne la médiane (p50) et le 95e centile (p95), en millisecondes, de 20 lancements par \
          `CreateProcess`, sur un volume NTFS local. Les arbres de la suite sont créés avant le lancement mesuré. \
          Le binaire mesuré est celui des tests, compilé avec `test-hooks` : son `startup_check` coûte 6 à 12 ms \
-         que le binaire installé ne paie pas.\n\n\
+         que le binaire installé ne paie pas. Les lignes `hook` lancent `moira hook <événement>` avec, sur stdin, la \
+         charge utile d'un appel `Write` (environ 4 Ko) ; le temps inclut son écriture, et `PostToolUse` ferme la \
+         fenêtre qu'un `PreToolUse` non mesuré vient d'ouvrir.\n\n\
          Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution \
          du scope, moins de 25 ms avec la table `sessions`.\n\n",
     );

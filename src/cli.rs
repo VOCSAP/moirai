@@ -13,7 +13,7 @@ use crate::paths::Dirs;
 use crate::purge::Carry;
 use crate::registry::Registry;
 use crate::render::{self, PathFormat};
-use crate::{grant, ls, mktemp, purge, rm, startup, trash, ui};
+use crate::{grant, ls, mktemp, observe, purge, rm, startup, trash, ui};
 
 pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|wsl]\n\
        moira rm [--] <path>...\n\
@@ -25,6 +25,7 @@ pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|ws
        moira ls [--all] [--json]\n\
        moira config check | config accept | config ui [--stop]\n\
        moira db init | clock reset\n\
+       moira hook <event>\n\
        moira paths";
 
 pub struct Context<'a> {
@@ -106,6 +107,9 @@ pub enum Command {
     ConfigUi { action: UiAction },
     DbInit,
     ClockReset,
+    /// Any arguments parse: an unusable invocation must not exit non-zero,
+    /// which Claude Code would read as a decision.
+    Hook { event: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +276,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             [a] if a == "reset" => Ok(Command::ClockReset),
             _ => Err("clock takes reset".into()),
         },
+        "hook" => Ok(Command::Hook {
+            event: rest.first().cloned().unwrap_or_default(),
+        }),
         other => Err(format!("unknown command {}", escape(other))),
     }
 }
@@ -330,6 +337,7 @@ fn dispatch(args: &[String], ctx: &Context, carry: &mut Option<Carry>) -> Result
         },
         Command::DbInit => db_init(ctx),
         Command::ClockReset => clock_reset(ctx),
+        Command::Hook { event } => observe::run(ctx, &event),
     }
 }
 
@@ -524,6 +532,17 @@ mod tests {
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn hook_takes_any_arguments_and_is_no_operator_command() {
+        for args in [&["hook"][..], &["hook", "PreToolUse"], &["hook", "x", "y", "--z"]] {
+            let cmd = p(args).unwrap();
+            assert!(matches!(cmd, Command::Hook { .. }), "{args:?}");
+            assert!(cmd.operator_label().is_none(), "{args:?}");
+        }
+        assert_eq!(p(&["hook", "Stop"]), Ok(Command::Hook { event: "Stop".into() }));
+        assert_eq!(p(&["hook"]), Ok(Command::Hook { event: String::new() }));
     }
 
     #[test]
