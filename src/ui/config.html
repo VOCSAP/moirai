@@ -1,0 +1,1532 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Configuration de moira</title>
+<style nonce="{{NONCE}}">
+:root {
+  color-scheme: light dark;
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "SFMono-Regular", ui-monospace, monospace;
+
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+  --s7: 48px;
+
+  --r1: 4px;
+  --r2: 6px;
+
+  /* surfaces: vellum page, linen panels, wells for inputs (inset = darker) */
+  --vellum: #efeadf;
+  --linen: #f8f5ee;
+  --well: #e8e2d4;
+
+  /* text: four levels */
+  --ink-1: #211d17;
+  --ink-2: #463f34;
+  --ink-3: #6b6354;
+  --ink-4: #8c8472;
+
+  /* borders: soft, standard, strong */
+  --line-soft: rgba(70, 52, 28, 0.10);
+  --line: rgba(70, 52, 28, 0.22);
+  --line-strong: rgba(70, 52, 28, 0.42);
+
+  /* one hue for interaction state, three for meaning */
+  --indigo: #2f4b78;
+  --indigo-tint: rgba(47, 75, 120, 0.10);
+  --madder: #a1362b;
+  --madder-tint: rgba(161, 54, 43, 0.09);
+  --ochre: #7d5710;
+  --ochre-tint: rgba(168, 120, 20, 0.12);
+  --moss: #3b6a3a;
+  --moss-tint: rgba(59, 106, 58, 0.10);
+
+  --btn-bg: #2a251d;
+  --btn-fg: #f8f5ee;
+  --focus: 0 0 0 2px var(--linen), 0 0 0 4px var(--indigo);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --vellum: #15130e;
+    --linen: #1c1a14;
+    --well: #100f0a;
+    --ink-1: #ede7d9;
+    --ink-2: #cfc8b7;
+    --ink-3: #a39b88;
+    --ink-4: #7d7666;
+    --line-soft: rgba(235, 225, 200, 0.09);
+    --line: rgba(235, 225, 200, 0.20);
+    --line-strong: rgba(235, 225, 200, 0.38);
+    --indigo: #93b2e8;
+    --indigo-tint: rgba(147, 178, 232, 0.12);
+    --madder: #e88b7f;
+    --madder-tint: rgba(232, 139, 127, 0.11);
+    --ochre: #dcab4c;
+    --ochre-tint: rgba(220, 171, 76, 0.12);
+    --moss: #8fc48a;
+    --moss-tint: rgba(143, 196, 138, 0.11);
+    --btn-bg: #ede7d9;
+    --btn-fg: #15130e;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html { background: var(--vellum); }
+body {
+  margin: 0;
+  color: var(--ink-1);
+  font: 15px/1.5 var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.page {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: var(--s6) var(--s5) var(--s7);
+}
+
+code, .mono { font-family: var(--font-mono); font-size: 0.9em; }
+code {
+  padding: 1px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r1);
+  background: var(--well);
+}
+
+.ico {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---------- masthead ---------- */
+
+.masthead { margin-bottom: var(--s5); }
+.masthead-top {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s3);
+  flex-wrap: wrap;
+}
+.wordmark {
+  margin: 0;
+  font: 600 28px/1.1 var(--font-serif);
+  letter-spacing: -0.01em;
+}
+.wordmark small {
+  font: 500 15px/1 var(--font-sans);
+  letter-spacing: 0;
+  color: var(--ink-3);
+  margin-left: var(--s2);
+}
+.file-line {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  flex-wrap: wrap;
+  margin-top: var(--s3);
+  color: var(--ink-2);
+}
+.file-path {
+  font: 13.5px/1.4 var(--font-mono);
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 var(--s2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.chip::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.chip[data-tone="ok"] { color: var(--moss); border-color: var(--moss); background: var(--moss-tint); }
+.chip[data-tone="warn"] { color: var(--ochre); border-color: var(--ochre); background: var(--ochre-tint); }
+.chip[data-tone="err"] { color: var(--madder); border-color: var(--madder); background: var(--madder-tint); }
+
+.test-banner {
+  margin: 0 0 var(--s4);
+  padding: var(--s2) var(--s3);
+  border: 1px dashed var(--ochre);
+  border-radius: var(--r1);
+  color: var(--ochre);
+  background: var(--ochre-tint);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* ---------- notices ---------- */
+
+.notice {
+  display: grid;
+  grid-template-columns: 16px 1fr auto;
+  column-gap: var(--s3);
+  align-items: start;
+  margin: 0 0 var(--s4);
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--line);
+  border-left-width: 3px;
+  border-radius: var(--r1);
+  background: var(--linen);
+}
+.notice .ico { margin-top: 3px; }
+.notice-title { margin: 0; font-weight: 600; }
+.notice-body { margin: var(--s1) 0 0; color: var(--ink-2); overflow-wrap: anywhere; }
+.notice-body:empty { display: none; }
+.notice-body.mono { white-space: pre-wrap; }
+.notice-body + .notice-body { margin-top: var(--s2); }
+.notice .btn { align-self: center; }
+
+.notice .ico[class*="ico-"] { display: none; }
+.notice[data-tone="info"] { border-left-color: var(--indigo); }
+.notice[data-tone="info"] .ico-info { display: block; color: var(--indigo); }
+.notice[data-tone="ok"] { border-left-color: var(--moss); background: linear-gradient(var(--moss-tint), var(--moss-tint)), var(--linen); }
+.notice[data-tone="ok"] .ico-ok { display: block; color: var(--moss); }
+.notice[data-tone="warn"] { border-left-color: var(--ochre); background: linear-gradient(var(--ochre-tint), var(--ochre-tint)), var(--linen); }
+.notice[data-tone="warn"] .ico-warn { display: block; color: var(--ochre); }
+.notice[data-tone="err"] { border-left-color: var(--madder); background: linear-gradient(var(--madder-tint), var(--madder-tint)), var(--linen); }
+.notice[data-tone="err"] .ico-err { display: block; color: var(--madder); }
+
+/* ---------- sections ---------- */
+
+.section { margin: 0 0 var(--s6); }
+.section-head { margin: 0 0 var(--s3); }
+.section-title { margin: 0; font: 600 19px/1.3 var(--font-serif); }
+.section-sub { margin: var(--s1) 0 0; color: var(--ink-3); font-size: 13.5px; max-width: 64ch; }
+.bare { margin: 0; padding: 0; min-width: 0; border: 0; }
+
+/* ---------- the thread ---------- */
+
+.thread {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  background: var(--linen);
+}
+.stop {
+  position: relative;
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  padding: var(--s4) var(--s4) var(--s4) 0;
+  border-top: 1px solid var(--line-soft);
+}
+.stop:first-child { border-top: 0; }
+.stop::before {
+  content: "";
+  position: absolute;
+  left: 23px;
+  top: 56px;
+  bottom: -56px;
+  width: 2px;
+  background: var(--line-strong);
+}
+.stop.last::before { display: none; }
+.stop.last.fallback::before { display: block; top: 0; bottom: auto; height: 56px; }
+.stop.last-row::before { bottom: -33px; }
+.add-stop .rail { padding-top: 9px; }
+
+.rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding-top: 32px;
+  position: relative;
+  z-index: 1;
+}
+.rank {
+  padding: 1px 3px;
+  background: var(--linen);
+  font: 600 11px/1 var(--font-mono);
+  color: var(--ink-3);
+}
+
+/* knot shapes carry the mode without relying on colour:
+   protected = solid, touched = ring with centre, created = hollow ring */
+.knot, .pip {
+  display: inline-block;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid var(--ink-1);
+  background: var(--linen);
+}
+.knot { width: 16px; height: 16px; }
+.pip { width: 11px; height: 11px; border-width: 1.5px; }
+[data-mode="protected"] > .rail .knot,
+.pip[data-mode="protected"] { background: var(--ink-1); }
+[data-mode="touched"] > .rail .knot,
+.pip[data-mode="touched"] { background: radial-gradient(circle, var(--ink-1) 0 30%, var(--linen) 34%); }
+.knot-end {
+  display: block;
+  width: 16px;
+  height: 16px;
+  position: relative;
+}
+.knot-end::before {
+  content: "";
+  position: absolute;
+  left: -2px;
+  top: 7px;
+  width: 20px;
+  height: 2px;
+  background: var(--ink-1);
+  transform: rotate(-38deg);
+}
+.knot-add { border-style: dashed; border-color: var(--line-strong); }
+
+.loc-body { display: grid; gap: var(--s3); min-width: 0; }
+.loc-head { display: flex; gap: var(--s3); align-items: flex-end; }
+.row-tools { display: flex; gap: var(--s1); flex: none; }
+
+.field { display: grid; gap: var(--s1); min-width: 0; }
+.field.grow { flex: 1; }
+.lbl {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-3);
+  padding: 0;
+}
+legend.lbl { float: none; }
+
+.controls { display: flex; flex-wrap: wrap; gap: var(--s3) var(--s5); align-items: flex-start; }
+.hint { margin: 0; color: var(--ink-3); font-size: 13px; max-width: 72ch; }
+.hint-line { display: flex; gap: var(--s2); align-items: baseline; flex-wrap: wrap; }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 var(--s2);
+  border-radius: var(--r1);
+  border: 1px solid var(--madder);
+  color: var(--madder);
+  background: var(--madder-tint);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.empty {
+  padding: var(--s4);
+  color: var(--ink-3);
+  border-top: 1px solid var(--line-soft);
+}
+
+/* ---------- inputs ---------- */
+
+.in {
+  width: 100%;
+  height: 34px;
+  padding: 0 var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  background: var(--well);
+  color: var(--ink-1);
+  font: 14px/1 var(--font-sans);
+}
+.in.mono { font: 13.5px/1 var(--font-mono); }
+.in:hover { border-color: var(--line-strong); }
+.in:focus-visible { outline: none; border-color: var(--indigo); box-shadow: var(--focus); }
+.in:disabled { opacity: 0.6; cursor: not-allowed; }
+.in::placeholder { color: var(--ink-4); }
+.in.num { width: 84px; text-align: right; font-family: var(--font-mono); font-size: 13.5px; }
+
+.seg { display: inline-flex; }
+.seg-opt { position: relative; display: block; }
+.seg-opt input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.seg-opt span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 var(--s3);
+  border: 1px solid var(--line);
+  margin-left: -1px;
+  background: var(--well);
+  color: var(--ink-2);
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+.seg-opt:first-child span { margin-left: 0; border-radius: var(--r1) 0 0 var(--r1); }
+.seg-opt:last-child span { border-radius: 0 var(--r1) var(--r1) 0; }
+.seg-opt:only-child span { border-radius: var(--r1); }
+.seg-opt:hover span { border-color: var(--line-strong); color: var(--ink-1); }
+.seg-opt input:checked + span {
+  position: relative;
+  z-index: 1;
+  border-color: var(--indigo);
+  background: var(--indigo-tint);
+  color: var(--ink-1);
+  font-weight: 600;
+}
+.seg-opt input:focus-visible + span { z-index: 2; box-shadow: var(--focus); }
+.seg-opt input:disabled { cursor: not-allowed; }
+.seg-opt input:disabled + span { opacity: 0.6; }
+
+.trash { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+.trash-hint { flex-basis: 100%; }
+
+/* ---------- buttons ---------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s2);
+  height: 34px;
+  padding: 0 var(--s4);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r1);
+  background: transparent;
+  color: var(--ink-1);
+  font: 600 13.5px/1 var(--font-sans);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn:hover { background: var(--indigo-tint); }
+.btn:active { transform: translateY(1px); }
+.btn:focus-visible { outline: none; box-shadow: var(--focus); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; background: transparent; }
+.btn.primary { background: var(--btn-bg); border-color: var(--btn-bg); color: var(--btn-fg); }
+.btn.primary:hover { background: var(--btn-bg); filter: brightness(1.18); }
+.btn.primary:disabled { filter: none; }
+.btn.danger { color: var(--madder); border-color: var(--madder); }
+.btn.danger:hover { background: var(--madder-tint); }
+.btn.armed { background: var(--madder); border-color: var(--madder); color: var(--linen); }
+.btn.armed:hover { background: var(--madder); filter: brightness(1.1); }
+.btn.add { border-style: dashed; justify-content: flex-start; }
+.btn.small { height: 28px; padding: 0 var(--s3); font-size: 13px; }
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.icon-btn:hover { background: var(--indigo-tint); border-color: var(--line-strong); color: var(--ink-1); }
+.icon-btn:focus-visible { outline: none; box-shadow: var(--focus); }
+.icon-btn:disabled { opacity: 0.4; cursor: not-allowed; background: transparent; }
+.icon-btn.remove:hover { background: var(--madder-tint); border-color: var(--madder); color: var(--madder); }
+
+/* ---------- default rule ---------- */
+
+.stop.fallback .loc-body { gap: var(--s3); }
+
+/* ---------- check panel ---------- */
+
+.panel {
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  background: var(--linen);
+}
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  flex-wrap: wrap;
+  padding: var(--s3) var(--s4);
+  border-bottom: 1px solid var(--line-soft);
+}
+.panel-head .section-title { font-size: 17px; }
+.panel-head .spacer { flex: 1; }
+.panel-body { padding: var(--s3) var(--s4) var(--s4); display: grid; gap: var(--s3); }
+.out {
+  margin: 0;
+  padding: var(--s2) 0;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r1);
+  background: var(--well);
+  font: 12.5px/1.6 var(--font-mono);
+  overflow-x: auto;
+}
+.out .ln {
+  display: block;
+  padding: 0 var(--s3);
+  border-left: 3px solid transparent;
+  white-space: pre;
+  color: var(--ink-2);
+}
+.out .ln.is-changed {
+  border-left-color: var(--madder);
+  background: var(--madder-tint);
+  color: var(--ink-1);
+  font-weight: 600;
+}
+.out .ln.is-head { color: var(--ink-1); }
+.stale { margin: 0; color: var(--ochre); font-size: 13px; }
+
+/* ---------- read-only view ---------- */
+
+.raw {
+  margin: 0;
+  max-height: 360px;
+  overflow: auto;
+  padding: var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  background: var(--well);
+  font: 12.5px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* ---------- loading, fatal ---------- */
+
+.loading { color: var(--ink-3); padding: var(--s5) 0; }
+.skeleton {
+  height: 220px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r2);
+  display: grid;
+  place-items: center;
+  color: var(--ink-3);
+}
+
+/* ---------- dock ---------- */
+
+.dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  border-top: 1px solid var(--line);
+  background: var(--linen);
+}
+.dock-in {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: var(--s3) var(--s5);
+}
+.dock .notice { margin-bottom: var(--s3); max-height: 38vh; overflow: auto; }
+.dock-row { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
+.dock-row .grow { flex: 1; }
+.dirty { display: inline-flex; align-items: center; gap: var(--s2); color: var(--ink-3); font-size: 13px; }
+.dirty::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--ink-4); }
+.dirty[data-dirty="yes"] { color: var(--ochre); font-weight: 600; }
+.dirty[data-dirty="yes"]::before { background: var(--ochre); border-color: var(--ochre); }
+
+.foot { margin-top: var(--s6); color: var(--ink-3); font-size: 12.5px; }
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .page { padding: var(--s4) var(--s3) var(--s6); }
+  .dock-in { padding: var(--s3); }
+  .stop { grid-template-columns: 40px minmax(0, 1fr); padding-right: var(--s3); }
+  .stop::before { left: 19px; }
+  .loc-head { flex-direction: column; align-items: stretch; }
+  .row-tools { justify-content: flex-end; }
+  .dock-row .btn { flex: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .btn, .icon-btn, .in, .seg-opt span { transition: background-color 0.12s ease-out, border-color 0.12s ease-out, color 0.12s ease-out; }
+}
+</style>
+</head>
+<body>
+
+<div class="page">
+
+  <header class="masthead">
+    <div class="masthead-top">
+      <h1 class="wordmark">moira<small>configuration</small></h1>
+    </div>
+    <div class="file-line" id="file-line" hidden>
+      <span class="file-path" id="file-path"></span>
+      <span class="chip" id="source-chip" data-tone=""></span>
+    </div>
+  </header>
+
+  <p class="test-banner" id="test-banner" role="note" hidden>Build de test. Ne pas utiliser en production.</p>
+
+  <!-- shown whenever the server is gone -->
+  <div class="notice" id="n-stopped" data-tone="err" role="alert" hidden>
+    <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
+    <div>
+      <p class="notice-title">Serveur arrêté</p>
+      <p class="notice-body" id="stopped-why"></p>
+      <p class="notice-body">Relancez <code>moira config ui</code> pour rouvrir la page. Rien ne redémarre tout seul.</p>
+    </div>
+  </div>
+
+  <!-- no token in the address -->
+  <section id="view-notoken" hidden>
+    <div class="notice" data-tone="info">
+      <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
+      <div>
+        <h2 class="notice-title">Adresse incomplète</h2>
+        <p class="notice-body">Cette page a besoin du jeton qui suit le <code>#</code> dans l'adresse. Ouvrez l'adresse exacte affichée par <code>moira config ui</code>.</p>
+      </div>
+    </div>
+  </section>
+
+  <main id="main">
+
+    <section id="view-loading" class="loading" aria-live="polite">
+      <div class="skeleton">Chargement de config.toml</div>
+    </section>
+
+    <!-- config.toml unreadable or gone: no form, no save, no default table -->
+    <section id="view-readonly" hidden>
+      <div class="notice" data-tone="err" role="alert">
+        <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
+        <div>
+          <h2 class="notice-title" id="ro-title">config.toml est inutilisable</h2>
+          <p class="notice-body mono" id="ro-error"></p>
+          <p class="notice-body">Cette vue est en lecture seule. Elle ne propose ni enregistrement ni table par défaut : remplacer les protections de l'opérateur par une table intégrée n'est pas une décision à prendre depuis cette page. Réparez ou restaurez le fichier, puis rechargez.</p>
+        </div>
+      </div>
+      <div class="section" id="ro-raw-wrap" hidden>
+        <div class="section-head">
+          <h2 class="section-title">Contenu actuel du fichier</h2>
+          <p class="section-sub">Texte brut, en lecture seule.</p>
+        </div>
+        <pre class="raw" id="ro-raw" tabindex="0"></pre>
+      </div>
+    </section>
+
+    <form id="editor" hidden novalidate autocomplete="off">
+
+      <div class="notice" id="n-canonical" data-tone="warn" role="note" hidden>
+        <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
+        <div>
+          <h2 class="notice-title">L'enregistrement réécrit config.toml sous sa forme canonique</h2>
+          <p class="notice-body">Les commentaires, les lignes vides et l'ordre des clés du fichier actuel ne sont pas conservés. Les valeurs le sont. Cette page écrit toujours la même forme, avec un commentaire d'en-tête fixe.</p>
+        </div>
+      </div>
+
+      <div class="notice" id="n-builtin" data-tone="info" role="note" hidden>
+        <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
+        <div>
+          <h2 class="notice-title">Aucun config.toml sur le disque</h2>
+          <p class="notice-body">La table intégrée de moira est affichée. Enregistrer crée le fichier avec ce contenu, modifié comme vous le souhaitez.</p>
+        </div>
+      </div>
+
+      <fieldset class="bare" id="editor-fields">
+        <legend class="visually-hidden">Contenu de config.toml</legend>
+
+        <section class="section" aria-labelledby="h-locations">
+          <div class="section-head">
+            <h2 class="section-title" id="h-locations">Emplacements</h2>
+            <p class="section-sub">L'ordre affiché est celui du fichier. Il ne change pas les règles : la protection vaut pour chaque emplacement protégé, et le mode d'un dossier vient de l'emplacement non protégé le plus proche au-dessus de lui.</p>
+          </div>
+
+          <ol class="thread" id="thread" aria-label="Emplacements"></ol>
+        </section>
+
+        <section class="section" aria-labelledby="h-default">
+          <div class="section-head">
+            <h2 class="section-title" id="h-default">Règle par défaut</h2>
+            <p class="section-sub">Pour un dossier qui n'est sous aucun emplacement non protégé, le mode et la corbeille viennent d'ici.</p>
+          </div>
+          <div class="thread">
+            <div class="stop last fallback">
+              <div class="rail"><span class="knot-end" aria-hidden="true"></span></div>
+              <div class="loc-body">
+                <div class="controls">
+                  <fieldset class="bare field">
+                    <legend class="lbl">Mode</legend>
+                    <div class="seg" role="radiogroup" aria-label="Mode par défaut">
+                      <label class="seg-opt"><input type="radio" name="def-mode" value="touched" data-ref="def-touched"><span><i class="pip" data-mode="touched"></i>touched</span></label>
+                      <label class="seg-opt"><input type="radio" name="def-mode" value="created" data-ref="def-created"><span><i class="pip" data-mode="created"></i>created</span></label>
+                    </div>
+                  </fieldset>
+                  <div class="field" id="def-trash-slot"></div>
+                </div>
+                <p class="hint" id="def-hint"></p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </fieldset>
+    </form>
+
+    <section class="section" id="check" aria-labelledby="h-check" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="section-title" id="h-check">Contrôle de la configuration</h2>
+          <span class="chip" id="check-chip" data-tone=""></span>
+          <span class="spacer"></span>
+          <span class="hint">Sortie de <code>moira config check</code></span>
+        </div>
+        <div class="panel-body">
+          <p class="stale" id="check-stale" hidden>Ce contrôle décrit le fichier sur le disque, pas vos modifications non enregistrées.</p>
+          <div class="notice" id="check-error" data-tone="err" role="alert" hidden>
+            <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
+            <div>
+              <p class="notice-title">Le contrôle a échoué</p>
+              <p class="notice-body mono" id="check-error-text"></p>
+            </div>
+          </div>
+          <pre class="out" id="check-out" tabindex="0" aria-label="Sortie de moira config check"></pre>
+          <div class="notice" id="n-accept" data-tone="warn" role="note" hidden>
+            <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
+            <div>
+              <p class="notice-title">Un emplacement a changé d'identité depuis la dernière acceptation</p>
+              <p class="notice-body">Dans un terminal séparé, exécutez <code>moira config accept</code>. Cette page ne peut ni accepter ni confirmer : l'opérateur seul valide les nouvelles identités. Tant que ce n'est pas fait, <code>moira rm</code> refuse.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <p class="foot" id="foot">Page temporaire servie par moira sur 127.0.0.1 uniquement. Elle s'arrête seule après 30 minutes d'inactivité.</p>
+  </main>
+</div>
+
+<div class="dock" id="dock">
+  <div class="dock-in">
+    <div class="notice" id="result" data-tone="" hidden>
+      <svg class="ico ico-ok" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM5.4 8.2l1.8 1.8 3.4-3.6"/></svg>
+      <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
+      <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
+      <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
+      <div>
+        <p class="notice-title" id="result-title"></p>
+        <p class="notice-body" id="result-body"></p>
+      </div>
+      <button type="button" class="btn small" id="result-reload" hidden>Recharger</button>
+    </div>
+    <div class="dock-row">
+      <button type="button" class="btn danger" id="btn-stop">
+        <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 4.5h7v7h-7z"/></svg>
+        <span id="btn-stop-label">Arrêter le serveur</span>
+      </button>
+      <span class="grow"></span>
+      <span class="dirty" id="dirty" data-dirty="no" role="status" hidden>Aucune modification</span>
+      <button type="button" class="btn" id="btn-reload">
+        <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3"/></svg>
+        <span id="btn-reload-label">Recharger</span>
+      </button>
+      <button type="button" class="btn primary" id="btn-save" hidden>
+        <span id="btn-save-label">Enregistrer</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- trash control, cloned for each row and for the default rule -->
+<template id="tpl-trash">
+  <div class="trash">
+    <div class="seg" role="radiogroup" aria-label="Corbeille">
+      <label class="seg-opt"><input type="radio" data-ref="kind-none" value="none"><span>Suppression directe</span></label>
+      <label class="seg-opt"><input type="radio" data-ref="kind-keep" value="keep"><span>Corbeille</span></label>
+    </div>
+    <span class="trash-keep" data-ref="keep-box">
+      <span class="trash">
+        <input class="in num" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" data-ref="n" aria-label="Durée de conservation">
+        <span class="seg" role="radiogroup" aria-label="Unité de la durée">
+          <label class="seg-opt"><input type="radio" data-ref="unit-h" value="h"><span>heures</span></label>
+          <label class="seg-opt"><input type="radio" data-ref="unit-d" value="d"><span>jours</span></label>
+        </span>
+      </span>
+    </span>
+    <p class="hint trash-hint" data-ref="trash-hint"></p>
+  </div>
+</template>
+
+<template id="tpl-add">
+  <li class="stop last add-stop">
+    <div class="rail" aria-hidden="true"><span class="knot knot-add"></span></div>
+    <div>
+      <button type="button" class="btn add" id="btn-add">
+        <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10"/></svg>
+        <span>Ajouter un emplacement</span>
+      </button>
+    </div>
+  </li>
+</template>
+
+<!-- one location row -->
+<template id="tpl-row">
+  <li class="stop loc" data-mode="protected">
+    <div class="rail" aria-hidden="true">
+      <span class="knot"></span>
+      <span class="rank" data-ref="rank"></span>
+    </div>
+    <div class="loc-body">
+      <div class="loc-head">
+        <label class="field grow">
+          <span class="lbl">Chemin</span>
+          <input class="in mono" type="text" data-ref="path" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="%USERPROFILE%\dossier">
+        </label>
+        <div class="row-tools">
+          <button type="button" class="icon-btn" data-ref="up"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 10 8 5.5l4.5 4.5"/></svg></button>
+          <button type="button" class="icon-btn" data-ref="down"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 6 8 10.5 12.5 6"/></svg></button>
+          <button type="button" class="icon-btn remove" data-ref="remove"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+        </div>
+      </div>
+      <div class="controls">
+        <fieldset class="bare field">
+          <legend class="lbl">Mode</legend>
+          <div class="seg" role="radiogroup" aria-label="Mode">
+            <label class="seg-opt"><input type="radio" value="protected" data-ref="m-protected"><span><i class="pip" data-mode="protected"></i>protected</span></label>
+            <label class="seg-opt"><input type="radio" value="touched" data-ref="m-touched"><span><i class="pip" data-mode="touched"></i>touched</span></label>
+            <label class="seg-opt"><input type="radio" value="created" data-ref="m-created"><span><i class="pip" data-mode="created"></i>created</span></label>
+          </div>
+        </fieldset>
+        <fieldset class="bare field" data-ref="applies-box">
+          <legend class="lbl">Portée de la protection</legend>
+          <div class="seg" role="radiogroup" aria-label="Portée">
+            <label class="seg-opt"><input type="radio" value="self" data-ref="a-self"><span>self</span></label>
+            <label class="seg-opt"><input type="radio" value="tree" data-ref="a-tree"><span>tree</span></label>
+          </div>
+        </fieldset>
+        <div class="field" data-ref="trash-box"></div>
+      </div>
+      <div class="hint-line">
+        <p class="hint" data-ref="hint"></p>
+        <span class="badge" data-ref="badge" hidden>identité changée</span>
+      </div>
+    </div>
+  </li>
+</template>
+
+<script nonce="{{NONCE}}">
+(function () {
+  'use strict';
+
+  var HINTS = {
+    protected: 'Jamais supprimé par moira rm.',
+    touched: 'Un droit de suppression naît sur un dossier créé ou modifié ici, jamais sur la racine elle-même.',
+    created: 'Un droit de suppression naît seulement sur un dossier créé ici.'
+  };
+  var DEFAULT_HINTS = {
+    touched: 'Un droit de suppression naît sur un dossier créé ou modifié par un agent.',
+    created: 'Un droit de suppression naît seulement sur un dossier créé par un agent.'
+  };
+  var APPLIES_HINTS = {
+    self: 'self : l\'emplacement lui-même est protégé.',
+    tree: 'tree : l\'emplacement et tout ce qu\'il contient sont protégés.'
+  };
+  var TRASH_HINT_NONE = 'La suppression est définitive.';
+  var TRASH_HINT_KEEP = 'Durée de conservation dans la corbeille, 365 jours au plus.';
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  /* The token lives in this closure and in sessionStorage (so a reload still
+     works); it leaves the address bar and the history at once. */
+  var TOKEN = (function () {
+    var valid = function (v) { return v && /^[A-Za-z0-9_-]{8,256}$/.test(v) ? v : ''; };
+    var t = valid(new URLSearchParams(location.hash.slice(1)).get('t'));
+    try {
+      if (t) sessionStorage.setItem('moira-ui-token', t);
+      else t = valid(sessionStorage.getItem('moira-ui-token'));
+    } catch (e) { /* storage refused: the closure alone keeps the token */ }
+    if (location.hash) history.replaceState(null, '', location.pathname);
+    return t;
+  })();
+
+  var S = {
+    view: 'loading',
+    stopped: false,
+    busy: false,
+    conflict: false,
+    confirmed: false,
+    file: '',
+    source: '',
+    fp: '',
+    canonical: true,
+    testHooks: false,
+    rows: [],
+    def: { mode: 'created', trash: parseTrash('72h') },
+    snapshot: '',
+    dirty: false,
+    check: null,
+    changedPaths: Object.create(null),
+    error: '',
+    raw: '',
+    nextId: 1
+  };
+
+  var armed = { stop: false, reload: false };
+  var armTimer = { stop: 0, reload: 0 };
+
+  /* ---------- trash value model ---------- */
+
+  function parseTrash(s) {
+    s = typeof s === 'string' ? s : '';
+    if (s === 'none') return { kind: 'none', n: '', unit: 'h' };
+    var m = /^(\d+)([hd])$/.exec(s);
+    if (m) return { kind: 'keep', n: m[1], unit: m[2] };
+    return { kind: 'keep', n: s, unit: s === '' ? 'h' : '' };
+  }
+
+  function trashText(t) {
+    if (t.kind === 'none') return 'none';
+    return t.n === '' ? '' : t.n + t.unit;
+  }
+
+  function str(v) { return v === null || v === undefined ? '' : String(v); }
+
+  function sentence(v) {
+    var s = str(v).trim();
+    s = s.charAt(0).toUpperCase() + s.slice(1);
+    return s === '' || /[.!?]$/.test(s) ? (s === '' ? '' : s + ' ') : s + '. ';
+  }
+
+  /* ---------- form model ---------- */
+
+  function rowFields(r) {
+    var p = r.mode === 'protected';
+    return [r.path, r.mode, p ? r.applies : '', p ? '' : trashText(r.trash)];
+  }
+
+  function takeSnapshot() {
+    return JSON.stringify([S.def.mode, trashText(S.def.trash), S.rows.map(rowFields)]);
+  }
+
+  function enc(v) { return encodeURIComponent(v); }
+
+  function buildBody() {
+    var parts = [['base', S.fp], ['default_mode', S.def.mode], ['default_trash', trashText(S.def.trash)]];
+    S.rows.forEach(function (r) {
+      var f = rowFields(r);
+      parts.push(['path', f[0]], ['mode', f[1]], ['applies', f[2]], ['trash', f[3]]);
+    });
+    return parts.map(function (kv) { return enc(kv[0]) + '=' + enc(kv[1]); }).join('&');
+  }
+
+  function newRow(src) {
+    src = src || {};
+    return {
+      id: S.nextId++,
+      path: str(src.path),
+      mode: src.mode === undefined ? 'protected' : str(src.mode),
+      applies: src.applies === undefined ? 'self' : str(src.applies),
+      trash: src.trash === undefined ? parseTrash('72h') : parseTrash(str(src.trash))
+    };
+  }
+
+  /* ---------- DOM helpers ---------- */
+
+  function refs(root) {
+    var map = {};
+    root.querySelectorAll('[data-ref]').forEach(function (el) { map[el.getAttribute('data-ref')] = el; });
+    return map;
+  }
+
+  function setText(el, text) { el.textContent = text; }
+
+  function setNotice(el, tone, title, body) {
+    el.setAttribute('data-tone', tone);
+    if (title !== null) setText(el.querySelector('.notice-title'), title);
+    if (body !== null) setText(el.querySelector('.notice-body'), body);
+  }
+
+  /* ---------- trash widget ---------- */
+
+  function bindTrash(slot, t, uid, onChange) {
+    var node = $('tpl-trash').content.cloneNode(true);
+    var r = refs(node);
+    r['kind-none'].name = 'tk-' + uid;
+    r['kind-keep'].name = 'tk-' + uid;
+    r['unit-h'].name = 'tu-' + uid;
+    r['unit-d'].name = 'tu-' + uid;
+
+    function sync() {
+      r['kind-none'].checked = t.kind === 'none';
+      r['kind-keep'].checked = t.kind === 'keep';
+      r['unit-h'].checked = t.unit === 'h';
+      r['unit-d'].checked = t.unit === 'd';
+      r['keep-box'].hidden = t.kind !== 'keep';
+      if (r.n.value !== t.n) r.n.value = t.n;
+      setText(r['trash-hint'], t.kind === 'none' ? TRASH_HINT_NONE : TRASH_HINT_KEEP);
+    }
+
+    r['kind-none'].addEventListener('change', function () { if (r['kind-none'].checked) { t.kind = 'none'; sync(); onChange(); } });
+    r['kind-keep'].addEventListener('change', function () { if (r['kind-keep'].checked) { t.kind = 'keep'; if (t.unit === '') t.unit = 'h'; sync(); onChange(); } });
+    r['unit-h'].addEventListener('change', function () { if (r['unit-h'].checked) { t.unit = 'h'; onChange(); } });
+    r['unit-d'].addEventListener('change', function () { if (r['unit-d'].checked) { t.unit = 'd'; onChange(); } });
+    r.n.addEventListener('input', function () { t.n = r.n.value.trim(); onChange(); });
+
+    sync();
+    slot.replaceChildren(node);
+    var lbl = document.createElement('span');
+    lbl.className = 'lbl';
+    lbl.textContent = 'Corbeille';
+    slot.insertBefore(lbl, slot.firstChild);
+  }
+
+  /* ---------- rows ---------- */
+
+  function buildRow(r, i, total) {
+    var node = $('tpl-row').content.cloneNode(true);
+    var li = node.querySelector('li');
+    var x = refs(node);
+
+    x.rank.textContent = String(i + 1);
+    x.path.value = r.path;
+    x['m-protected'].name = x['m-touched'].name = x['m-created'].name = 'm-' + r.id;
+    x['a-self'].name = x['a-tree'].name = 'a-' + r.id;
+    x.path.setAttribute('aria-label', 'Chemin de l\'emplacement ' + (i + 1));
+    x.up.setAttribute('aria-label', 'Monter l\'emplacement ' + (i + 1));
+    x.up.setAttribute('title', 'Monter');
+    x.down.setAttribute('aria-label', 'Descendre l\'emplacement ' + (i + 1));
+    x.down.setAttribute('title', 'Descendre');
+    x.remove.setAttribute('aria-label', 'Supprimer l\'emplacement ' + (i + 1) + ' de la liste');
+    x.remove.setAttribute('title', 'Retirer de la liste');
+    x.up.disabled = i === 0;
+    x.down.disabled = i === total - 1;
+    if (i === total - 1) li.classList.add('last-row');
+
+    bindTrash(x['trash-box'], r.trash, 'r' + r.id, onEdit);
+
+    function sync() {
+      li.setAttribute('data-mode', r.mode);
+      x['m-protected'].checked = r.mode === 'protected';
+      x['m-touched'].checked = r.mode === 'touched';
+      x['m-created'].checked = r.mode === 'created';
+      x['a-self'].checked = r.applies === 'self';
+      x['a-tree'].checked = r.applies === 'tree';
+      var p = r.mode === 'protected';
+      x['applies-box'].hidden = !p;
+      x['trash-box'].hidden = p;
+      var h = HINTS[r.mode] || 'Mode inconnu.';
+      if (p && APPLIES_HINTS[r.applies]) h += ' ' + APPLIES_HINTS[r.applies];
+      setText(x.hint, h);
+      x.badge.hidden = !S.changedPaths[r.path];
+    }
+    li.__sync = sync;
+
+    x.path.addEventListener('input', function () { r.path = x.path.value; x.badge.hidden = !S.changedPaths[r.path]; onEdit(); });
+    ['protected', 'touched', 'created'].forEach(function (m) {
+      x['m-' + m].addEventListener('change', function () { if (x['m-' + m].checked) { r.mode = m; sync(); onEdit(); } });
+    });
+    ['self', 'tree'].forEach(function (a) {
+      x['a-' + a].addEventListener('change', function () { if (x['a-' + a].checked) { r.applies = a; sync(); onEdit(); } });
+    });
+    x.up.addEventListener('click', function () { moveRow(r, -1, 'up'); });
+    x.down.addEventListener('click', function () { moveRow(r, 1, 'down'); });
+    x.remove.addEventListener('click', function () { removeRow(r); });
+
+    sync();
+    return node;
+  }
+
+  function renderRows(focus) {
+    var list = $('thread');
+    list.replaceChildren();
+    var total = S.rows.length;
+    S.rows.forEach(function (r, i) { list.appendChild(buildRow(r, i, total)); });
+    if (total === 0) {
+      var empty = document.createElement('li');
+      empty.className = 'empty';
+      empty.textContent = 'Aucun emplacement : seule la règle par défaut s\'applique.';
+      list.appendChild(empty);
+    }
+    var addNode = $('tpl-add').content.cloneNode(true);
+    addNode.querySelector('#btn-add').addEventListener('click', addRow);
+    list.appendChild(addNode);
+
+    if (focus) {
+      var target = null;
+      if (focus.kind === 'row-path') target = list.querySelectorAll('li.loc')[focus.index];
+      if (target) {
+        var el = target.querySelector(focus.sel);
+        if (el && !el.disabled) el.focus();
+        else {
+          var alt = target.querySelector(focus.alt || 'input');
+          if (alt) alt.focus();
+        }
+      }
+    }
+    updateDisabled();
+  }
+
+  function addRow() {
+    S.rows.push(newRow());
+    renderRows({ kind: 'row-path', index: S.rows.length - 1, sel: '[data-ref="path"]' });
+    onEdit();
+  }
+
+  function removeRow(r) {
+    var i = S.rows.indexOf(r);
+    if (i < 0) return;
+    S.rows.splice(i, 1);
+    var idx = Math.min(i, S.rows.length - 1);
+    renderRows(idx >= 0 ? { kind: 'row-path', index: idx, sel: '[data-ref="path"]' } : null);
+    if (idx < 0) $('btn-add').focus();
+    onEdit();
+  }
+
+  function moveRow(r, delta, which) {
+    var i = S.rows.indexOf(r);
+    var j = i + delta;
+    if (i < 0 || j < 0 || j >= S.rows.length) return;
+    S.rows.splice(i, 1);
+    S.rows.splice(j, 0, r);
+    renderRows({ kind: 'row-path', index: j, sel: '[data-ref="' + which + '"]', alt: '[data-ref="path"]' });
+    onEdit();
+  }
+
+  /* ---------- default rule ---------- */
+
+  function renderDefault() {
+    var touched = document.querySelector('[data-ref="def-touched"]');
+    var created = document.querySelector('[data-ref="def-created"]');
+    touched.checked = S.def.mode === 'touched';
+    created.checked = S.def.mode === 'created';
+    var h = DEFAULT_HINTS[S.def.mode] || 'Le mode par défaut ne peut pas être protected : enregistrer sera refusé.';
+    setText($('def-hint'), h);
+    bindTrash($('def-trash-slot'), S.def.trash, 'def', onEdit);
+  }
+
+  function bindDefaultMode() {
+    ['touched', 'created'].forEach(function (m) {
+      var el = document.querySelector('[data-ref="def-' + m + '"]');
+      el.addEventListener('change', function () {
+        if (el.checked) {
+          S.def.mode = m;
+          setText($('def-hint'), DEFAULT_HINTS[m]);
+          onEdit();
+        }
+      });
+    });
+  }
+
+  /* ---------- check panel ---------- */
+
+  function renderCheck() {
+    var c = S.check;
+    $('check').hidden = !c || S.view !== 'editor';
+    if (!c) return;
+
+    var chip = $('check-chip');
+    var changed = !!c.changed;
+    var out = $('check-out');
+    var lines = str(c.text).split('\n');
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+
+    var changedPaths = Object.create(null);
+    out.replaceChildren();
+    lines.forEach(function (line, i) {
+      var span = document.createElement('span');
+      span.className = 'ln';
+      if (/\bfingerprint=changed\s*$/.test(line)) {
+        span.classList.add('is-changed');
+        changed = true;
+        changedPaths[line.split('\t')[0]] = true;
+      } else if (i < 3) {
+        span.classList.add('is-head');
+      }
+      span.textContent = line === '' ? ' ' : line;
+      out.appendChild(span);
+    });
+    out.hidden = lines.length === 0;
+    S.changedPaths = changedPaths;
+
+    var hasErr = !!c.error;
+    $('check-error').hidden = !hasErr;
+    if (hasErr) setText($('check-error-text'), str(c.error));
+
+    if (hasErr || (c.ok === false && !changed)) {
+      chip.setAttribute('data-tone', 'err');
+      setText(chip, 'Erreur');
+    } else if (changed) {
+      chip.setAttribute('data-tone', 'warn');
+      setText(chip, 'À accepter');
+    } else {
+      chip.setAttribute('data-tone', 'ok');
+      setText(chip, 'Conforme');
+    }
+    $('n-accept').hidden = !changed;
+    $('check-stale').hidden = !S.dirty;
+
+    document.querySelectorAll('#thread li.loc').forEach(function (li) { if (li.__sync) li.__sync(); });
+  }
+
+  /* ---------- results in the dock ---------- */
+
+  function setResult(tone, title, body, withReload) {
+    var el = $('result');
+    el.setAttribute('role', tone === 'err' || tone === 'warn' ? 'alert' : 'status');
+    el.setAttribute('data-tone', tone);
+    setText($('result-title'), title);
+    setText($('result-body'), body || '');
+    $('result-reload').hidden = !withReload;
+    el.hidden = false;
+  }
+
+  function clearResult() {
+    $('result').hidden = true;
+    $('result-reload').hidden = true;
+  }
+
+  /* ---------- overall render ---------- */
+
+  function needConfirm() {
+    return S.view === 'editor' && S.source === 'file' && !S.canonical;
+  }
+
+  function updateDisabled() {
+    var off = S.busy || S.stopped;
+    $('editor-fields').disabled = off;
+    var editor = S.view === 'editor';
+    $('btn-save').hidden = !editor;
+    $('btn-save').disabled = off || S.conflict;
+    $('btn-reload').disabled = S.busy || S.stopped;
+    $('btn-stop').disabled = S.busy || S.stopped;
+    $('result-reload').disabled = S.busy || S.stopped;
+    $('dirty').hidden = !editor;
+  }
+
+  function renderDock() {
+    updateDisabled();
+    var d = $('dirty');
+    d.setAttribute('data-dirty', S.dirty ? 'yes' : 'no');
+    setText(d, S.dirty ? 'Modifications non enregistrées' : 'Aucune modification');
+    var confirming = needConfirm() && S.confirmed;
+    setText($('btn-save-label'), confirming ? 'Confirmer et réécrire' : 'Enregistrer');
+    $('btn-save').classList.toggle('armed', confirming);
+    setText($('btn-stop-label'), armed.stop ? 'Confirmer : perdre les modifications' : 'Arrêter le serveur');
+    $('btn-stop').classList.toggle('armed', armed.stop);
+    setText($('btn-reload-label'), armed.reload ? 'Abandonner les modifications' : 'Recharger');
+    $('btn-reload').classList.toggle('armed', armed.reload);
+    $('check-stale').hidden = !S.dirty || !S.check;
+  }
+
+  function renderHeader() {
+    $('test-banner').hidden = !S.testHooks;
+    var hasFile = S.file !== '';
+    $('file-line').hidden = !hasFile;
+    setText($('file-path'), S.file);
+    var chip = $('source-chip');
+    if (S.view === 'readonly') {
+      chip.setAttribute('data-tone', 'err');
+      setText(chip, 'inexploitable');
+    } else if (S.source === 'built-in') {
+      chip.setAttribute('data-tone', 'warn');
+      setText(chip, 'table intégrée, fichier absent');
+    } else {
+      chip.setAttribute('data-tone', 'ok');
+      setText(chip, 'fichier');
+    }
+  }
+
+  function render() {
+    $('view-notoken').hidden = S.view !== 'notoken';
+    $('view-loading').hidden = S.view !== 'loading';
+    $('view-readonly').hidden = S.view !== 'readonly';
+    $('editor').hidden = S.view !== 'editor';
+    $('foot').hidden = S.view === 'notoken';
+    $('dock').hidden = S.view === 'notoken';
+    $('n-stopped').hidden = !S.stopped;
+
+    if (S.view === 'editor') {
+      $('n-canonical').hidden = !(S.source === 'file' && !S.canonical);
+      $('n-builtin').hidden = S.source !== 'built-in';
+    }
+    if (S.view === 'readonly') {
+      setText($('ro-error'), S.error);
+      $('ro-raw-wrap').hidden = S.raw === '';
+      setText($('ro-raw'), S.raw);
+    }
+    if (S.view !== 'notoken') renderHeader();
+    renderCheck();
+    renderDock();
+  }
+
+  function onEdit() {
+    S.dirty = takeSnapshot() !== S.snapshot;
+    var r = $('result');
+    if (!r.hidden && r.getAttribute('data-tone') === 'ok') clearResult();
+    renderDock();
+  }
+
+  /* ---------- network ---------- */
+
+  function call(method, path, body) {
+    var headers = { 'X-Moira-Token': TOKEN };
+    var opts = {
+      method: method,
+      headers: headers,
+      cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      redirect: 'error'
+    };
+    if (method === 'POST') {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      opts.body = body || '';
+    }
+    function attempt() {
+      return fetch(path, opts).then(function (res) {
+        return res.json().then(
+          function (json) { return { status: res.status, json: json }; },
+          function () { return { status: res.status, json: null }; }
+        );
+      }, function () {
+        return { down: true };
+      });
+    }
+    /* One refused or dropped connection (the server closes a ninth one
+       without an answer) does not end the page: retry once. */
+    return attempt().then(function (r) {
+      if (!r.down) return r;
+      return new Promise(function (resolve) { setTimeout(resolve, 500); }).then(attempt);
+    });
+  }
+
+  function goStopped(why) {
+    S.stopped = true;
+    S.busy = false;
+    if (S.view === 'loading') S.view = 'gone';
+    var extra = S.dirty ? ' Les modifications non enregistrées n\'ont pas été écrites.' : '';
+    setText($('stopped-why'), why + extra);
+    clearResult();
+    render();
+    $('n-stopped').scrollIntoView({ block: 'nearest' });
+  }
+
+  /* Network failure, 403 or a body that is not JSON: the page cannot trust
+     the server any more, so it stops. Any other JSON answer proves the server
+     is alive and is shown as an error by the caller. */
+  function unreachable(r) {
+    if (r.down) {
+      goStopped('Le serveur ne répond plus : il a été arrêté, ou il s\'est arrêté seul après 30 minutes d\'inactivité.');
+      return true;
+    }
+    if (r.status === 403) {
+      goStopped('Le serveur a refusé la requête : jeton ou adresse invalides. Il a peut-être été relancé avec un autre jeton.');
+      return true;
+    }
+    if (!r.json || typeof r.json !== 'object') {
+      goStopped('Réponse inattendue du serveur (code ' + r.status + '). L\'état du serveur est inconnu.');
+      return true;
+    }
+    return false;
+  }
+
+  function setBusy(b) {
+    S.busy = b;
+    renderDock();
+  }
+
+  function applyDocument(d) {
+    S.file = str(d.file);
+    S.source = str(d.source);
+    S.fp = str(d.fingerprint);
+    S.canonical = d.canonical === true;
+    S.testHooks = d.test_hooks === true;
+    S.check = d.check && typeof d.check === 'object' ? d.check : null;
+    S.confirmed = false;
+    S.conflict = false;
+    S.error = str(d.error);
+    S.raw = str(d.raw);
+    armed.stop = armed.reload = false;
+    clearResult();
+
+    var doc = d.document;
+    if (doc && typeof doc === 'object') {
+      S.rows = (doc.locations || []).map(function (l) {
+        return newRow({ path: str(l.path), mode: str(l.mode), applies: str(l.applies), trash: str(l.trash) });
+      });
+      var dd = doc.default || {};
+      S.def = { mode: str(dd.mode), trash: parseTrash(str(dd.trash)) };
+      S.view = 'editor';
+      renderRows(null);
+      renderDefault();
+      S.snapshot = takeSnapshot();
+      S.dirty = false;
+    } else {
+      S.rows = [];
+      S.view = 'readonly';
+      S.snapshot = '';
+      S.dirty = false;
+      if (S.error === '') S.error = 'Le serveur n\'a renvoyé aucun contenu exploitable.';
+    }
+    render();
+  }
+
+  function load() {
+    S.view = 'loading';
+    render();
+    setBusy(true);
+    return call('GET', '/api/document').then(function (r) {
+      setBusy(false);
+      if (unreachable(r)) return;
+      if (r.status !== 200) {
+        applyDocument({ document: null, error: str(r.json.error) || 'Réponse inattendue du serveur (code ' + r.status + ').', source: 'invalid', check: null });
+        return;
+      }
+      applyDocument(r.json);
+    });
+  }
+
+  function save() {
+    if (needConfirm() && !S.confirmed) {
+      S.confirmed = true;
+      renderDock();
+      var n = $('n-canonical');
+      n.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
+    var body;
+    try {
+      body = buildBody();
+    } catch (e) {
+      setResult('err', 'Enregistrement impossible', 'Un champ contient un caractère qui n\'est pas du texte valide. Rien n\'a été envoyé.', false);
+      return;
+    }
+    clearResult();
+    setBusy(true);
+    call('POST', '/api/save', body).then(function (r) {
+      setBusy(false);
+      if (unreachable(r)) return;
+      var j = r.json;
+      if (r.status === 200 && (j.status === 'saved' || j.status === 'unchanged')) {
+        S.fp = str(j.fingerprint);
+        S.canonical = true;
+        S.source = 'file';
+        S.confirmed = false;
+        S.conflict = false;
+        S.snapshot = takeSnapshot();
+        S.dirty = false;
+        if (j.check && typeof j.check === 'object') S.check = j.check;
+        if (j.test_hooks === true) S.testHooks = true;
+        render();
+        if (j.status === 'saved') {
+          setResult('ok', 'Enregistré', 'config.toml a été réécrit. Le contrôle ci-dessous reflète le nouveau fichier.', false);
+        } else {
+          setResult('ok', 'Déjà à jour', 'Le fichier contenait déjà exactement ce texte : rien n\'a été écrit.', false);
+        }
+        return;
+      }
+      if (r.status === 409) {
+        S.conflict = true;
+        render();
+        setResult('warn', 'Le fichier a changé sur le disque depuis le chargement', sentence(j.error) + 'L\'autre version est conservée. Rechargez pour repartir d\'elle ; vos modifications resteront visibles ici jusque-là.', true);
+        return;
+      }
+      if (r.status === 422) {
+        setResult('err', 'Enregistrement refusé, rien n\'a été écrit', str(j.error), false);
+        return;
+      }
+      if (r.status === 503) {
+        setResult('err', 'Écriture impossible, l\'ancien fichier est intact', str(j.error), false);
+        return;
+      }
+      var why = {
+        400: 'Requête mal formée',
+        408: 'Le serveur n\'a pas reçu la requête à temps',
+        413: 'Document trop volumineux (64 Kio au plus)'
+      }[r.status] || 'Enregistrement refusé par le serveur (code ' + r.status + ')';
+      setResult('err', why, sentence(j.error) + 'Rien n\'a été écrit.', false);
+    });
+  }
+
+  function stop() {
+    setBusy(true);
+    call('POST', '/api/stop', '').then(function (r) {
+      setBusy(false);
+      if (r.down || r.status === 200) {
+        goStopped('Le serveur a été arrêté à votre demande.');
+        return;
+      }
+      if (unreachable(r)) return;
+      setResult('err', 'Arrêt impossible', str(r.json.error) || 'Réponse inattendue du serveur (code ' + r.status + ').', false);
+    });
+  }
+
+  /* ---------- two-step actions when edits would be lost ---------- */
+
+  function disarm(which) {
+    armed[which] = false;
+    clearTimeout(armTimer[which]);
+    renderDock();
+  }
+
+  function guarded(which, action) {
+    return function () {
+      if (S.dirty && !armed[which]) {
+        armed[which] = true;
+        armTimer[which] = setTimeout(function () { disarm(which); }, 6000);
+        renderDock();
+        return;
+      }
+      disarm(which);
+      action();
+    };
+  }
+
+  /* ---------- boot ---------- */
+
+  function boot() {
+    bindDefaultMode();
+    $('btn-save').addEventListener('click', save);
+    $('btn-stop').addEventListener('click', guarded('stop', stop));
+    $('btn-reload').addEventListener('click', guarded('reload', load));
+    $('result-reload').addEventListener('click', function () { load(); });
+    $('editor').addEventListener('submit', function (e) { e.preventDefault(); });
+    window.addEventListener('beforeunload', function (e) {
+      if (S.dirty && !S.stopped) { e.preventDefault(); e.returnValue = ''; }
+    });
+
+    if (TOKEN === '') {
+      S.view = 'notoken';
+      render();
+      return;
+    }
+    load();
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

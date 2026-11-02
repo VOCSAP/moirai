@@ -53,12 +53,39 @@ pub enum Mode {
     Created,
 }
 
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Protected => "protected",
+            Mode::Touched => "touched",
+            Mode::Created => "created",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Mode> {
+        [Mode::Protected, Mode::Touched, Mode::Created].into_iter().find(|m| m.as_str() == s)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Applies {
     #[serde(rename = "self")]
     SelfOnly,
     #[serde(rename = "tree")]
     Tree,
+}
+
+impl Applies {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Applies::SelfOnly => "self",
+            Applies::Tree => "tree",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Applies> {
+        [Applies::SelfOnly, Applies::Tree].into_iter().find(|a| a.as_str() == s)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,11 +267,7 @@ fn load_inner(
         for prior in [in_state.as_deref(), in_db.as_deref()].into_iter().flatten() {
             match locations_change(prior, &current) {
                 None => {}
-                Some(Change::Retargeted) => {
-                    return Err(cfg_err(
-                        "locations changed since last accepted; the operator must confirm (`moira config accept`)",
-                    ))
-                }
+                Some(Change::Retargeted) => return Err(changed_error()),
                 Some(Change::AppearedAsLink) => {
                     return Err(cfg_err(
                         "location appeared as a link; the operator must accept (`moira config accept`)",
@@ -273,6 +296,24 @@ fn load_inner(
     Ok(config)
 }
 
+fn disappeared(file: &Path) -> MoiraError {
+    cfg_err(format!(
+        "the configuration file {} has disappeared after it was loaded; restore it (rm is refused until then)",
+        escape(&file.display().to_string())
+    ))
+}
+
+/// `Some` when the file is absent although a configuration was accepted
+/// before: the built-in table must then not stand in for it.
+pub fn disappearance(dirs: &Dirs, registry: &Registry) -> Result<Option<MoiraError>, MoiraError> {
+    let seen_state = state::read(&dirs.config_dir)?.is_some_and(|s| s.config_seen.is_some());
+    Ok((seen_state || registry.config_seen()?.is_some()).then(|| disappeared(&dirs.config_file())))
+}
+
+pub fn changed_error() -> MoiraError {
+    cfg_err("locations changed since last accepted; the operator must confirm (`moira config accept`)")
+}
+
 struct Evaluated {
     config: Config,
     content_fp: Option<String>,
@@ -297,10 +338,7 @@ fn evaluate(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Res
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if seen_state.is_some() || seen_db.is_some() {
-                return Err(cfg_err(format!(
-                    "the configuration file {} has disappeared after it was loaded; restore it (rm is refused until then)",
-                    escape(&file.display().to_string())
-                )));
+                return Err(disappeared(&file));
             }
             (build(BUILTIN, Source::BuiltIn, folders)?, None)
         }
@@ -368,6 +406,46 @@ impl CheckReport {
     pub fn any_changed(&self) -> bool {
         self.locations.iter().any(|l| l.fingerprint == FingerprintState::Changed)
     }
+}
+
+pub fn mode_name(m: Mode) -> &'static str {
+    m.as_str()
+}
+
+pub fn trash_name(t: Option<TrashPolicy>) -> String {
+    match t {
+        None => "-".into(),
+        Some(TrashPolicy::None) => "none".into(),
+        Some(TrashPolicy::Keep(s)) if s % 86_400 == 0 => format!("{}d", s / 86_400),
+        Some(TrashPolicy::Keep(s)) => format!("{}h", s / 3_600),
+    }
+}
+
+/// What `moira config check` prints on stdout, and what the configuration
+/// page shows.
+pub fn check_text(report: &CheckReport) -> String {
+    let source = match report.source {
+        Source::BuiltIn => "built-in",
+        Source::File => "file",
+    };
+    let mut out = format!(
+        "source: {source}\ndefault: mode={} trash={}\ntemp: {}\n",
+        mode_name(report.default.mode),
+        trash_name(Some(report.default.trash)),
+        if report.temp_mismatch { "mismatch" } else { "ok" }
+    );
+    for l in &report.locations {
+        out.push_str(&format!(
+            "{}\tresolved={}\tmode={}\tapplies={}\ttrash={}\tfingerprint={}\n",
+            escape(&l.configured),
+            l.resolved.as_deref().map_or("-".to_string(), escape),
+            l.mode.map_or("-", mode_name),
+            l.applies.map_or("-", Applies::as_str),
+            trash_name(l.trash),
+            l.fingerprint.as_str()
+        ));
+    }
+    out
 }
 
 /// Validates the configuration and reports each location against what was last
@@ -509,12 +587,114 @@ fn merge_entries(priors: &[Option<&str>], current: &str) -> String {
     merged.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
 }
 
-fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Config, MoiraError> {
+/// TOML and schema shape: no resolution, no check of the values.
+fn parse_raw(body: &str) -> Result<(Vec<RawLocation>, RawDefault), MoiraError> {
     let raw: RawConfig = toml::from_str(body).map_err(|e| cfg_err(format!("the configuration is malformed: {e}")))?;
     if raw.schema != 1 {
         return Err(cfg_err(format!("unknown configuration schema {}; this moira reads schema 1", raw.schema)));
     }
-    let raw_default = raw.default.ok_or_else(|| cfg_err("the configuration has no [default] section"))?;
+    let default = raw.default.ok_or_else(|| cfg_err("the configuration has no [default] section"))?;
+    Ok((raw.location, default))
+}
+
+/// The configuration as the file spells it, in file order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Document {
+    pub locations: Vec<DocLocation>,
+    pub default: DocDefault,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocLocation {
+    pub path: String,
+    pub mode: Mode,
+    pub applies: Option<Applies>,
+    pub trash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocDefault {
+    pub mode: Mode,
+    pub trash: String,
+}
+
+pub fn parse_document(text: &str) -> Result<Document, MoiraError> {
+    let (locations, default) = parse_raw(text)?;
+    Ok(Document {
+        locations: locations
+            .into_iter()
+            .map(|l| DocLocation {
+                path: l.path,
+                mode: l.mode,
+                applies: l.applies,
+                trash: l.trash,
+            })
+            .collect(),
+        default: DocDefault {
+            mode: default.mode,
+            trash: default.trash,
+        },
+    })
+}
+
+pub fn builtin_document() -> Document {
+    parse_document(BUILTIN).expect("the built-in table is a valid document")
+}
+
+fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c < ' ' || c == '\u{7f}' => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The canonical text of a document: comments and layout of a file are not
+/// kept. LF line endings, no byte order mark.
+pub fn emit(doc: &Document) -> String {
+    let mut out = String::from(
+        "# Written by `moira config ui`; comments in this file are not kept.\nschema = 1\n",
+    );
+    for l in &doc.locations {
+        out.push_str(&format!("\n[[location]]\npath = {}\nmode = \"{}\"\n", toml_string(&l.path), l.mode.as_str()));
+        if let Some(a) = l.applies {
+            out.push_str(&format!("applies = \"{}\"\n", a.as_str()));
+        }
+        if let Some(t) = &l.trash {
+            out.push_str(&format!("trash = {}\n", toml_string(t)));
+        }
+    }
+    out.push_str(&format!(
+        "\n[default]\nmode = \"{}\"\ntrash = {}\n",
+        doc.default.mode.as_str(),
+        toml_string(&doc.default.trash)
+    ));
+    out
+}
+
+/// Whether `text` would load: exactly what every moira load decides with.
+pub fn validate(text: &str, folders: &dyn FolderSource) -> Result<(), MoiraError> {
+    build(text, Source::File, folders).map(|_| ())
+}
+
+pub fn content_fingerprint(bytes: &[u8]) -> String {
+    fnv1a_hex(bytes)
+}
+
+fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Config, MoiraError> {
+    let (raw_locations, raw_default) = parse_raw(body)?;
     if raw_default.mode == Mode::Protected {
         return Err(cfg_err("[default] mode cannot be \"protected\""));
     }
@@ -526,7 +706,7 @@ fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Confi
     let profile = folders.profile()?;
     let mut locations: Vec<Location> = Vec::new();
     let mut absent: Vec<String> = Vec::new();
-    for rl in &raw.location {
+    for rl in &raw_locations {
         let (applies, trash) = check_shape(rl)?;
         let Some((link, target, redirected)) = resolve_pair(&rl.path, folders)? else {
             if rl.mode != Mode::Protected {
@@ -626,6 +806,124 @@ fn temp_mismatch(folders: &dyn FolderSource) -> bool {
         (Some(a), Some(b)) => a != b,
         _ => true,
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Saved {
+    Written,
+    Unchanged,
+}
+
+#[derive(Debug)]
+pub enum SaveRefusal {
+    /// The document or the file on disk cannot be saved over; nothing was written.
+    Invalid(MoiraError),
+    /// The file on disk is not the one the edit started from.
+    Conflict(MoiraError),
+    /// The file could not be replaced; the old one is intact.
+    Unavailable(MoiraError),
+}
+
+const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+pub fn is_reparse(p: &Path) -> Result<bool, std::io::Error> {
+    use std::os::windows::fs::MetadataExt;
+    Ok(std::fs::symlink_metadata(p)?.file_attributes() & ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+/// The whole save, under the caller's lock: the document goes through the
+/// emitter, its own parser and `build` before any byte is written. `base` is
+/// the fingerprint of the file the edit started from, empty for no file.
+pub fn save_document(
+    folders: &dyn FolderSource,
+    dirs: &Dirs,
+    registry: &Registry,
+    doc: &Document,
+    base: &str,
+) -> Result<(Saved, String), SaveRefusal> {
+    save_document_with(folders, dirs, registry, doc, base, &|dir, name, text| crate::atomic::write_file(dir, name, text))
+}
+
+pub fn save_document_with(
+    folders: &dyn FolderSource,
+    dirs: &Dirs,
+    registry: &Registry,
+    doc: &Document,
+    base: &str,
+    write: &dyn Fn(&Path, &str, &str) -> Result<(), crate::atomic::WriteFailure>,
+) -> Result<(Saved, String), SaveRefusal> {
+    let text = emit(doc);
+    if parse_document(&text).as_ref().ok() != Some(doc) {
+        return Err(SaveRefusal::Invalid(cfg_err("the document does not survive being written; nothing was saved")));
+    }
+    validate(&text, folders).map_err(SaveRefusal::Invalid)?;
+
+    let file = dirs.config_file();
+    for p in [dirs.config_dir.as_path(), file.as_path()] {
+        match is_reparse(p) {
+            Ok(true) => {
+                return Err(SaveRefusal::Invalid(MoiraError::new(
+                    Code::Reparse,
+                    format!("{} is a link; nothing is followed or replaced", escape(&p.display().to_string())),
+                )))
+            }
+            Ok(false) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound && p == file => {}
+            Err(e) => {
+                return Err(SaveRefusal::Invalid(cfg_err(format!(
+                    "cannot examine {}: {e}",
+                    escape(&p.display().to_string())
+                ))))
+            }
+        }
+    }
+    let on_disk = match std::fs::read(&file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(SaveRefusal::Invalid(cfg_err(format!(
+                "cannot read the configuration file {}: {e}",
+                escape(&file.display().to_string())
+            ))))
+        }
+    };
+    let disk_fp = on_disk.as_deref().map(fnv1a_hex).unwrap_or_default();
+    if disk_fp != base {
+        return Err(SaveRefusal::Conflict(cfg_err(
+            "the configuration file changed since the page read it; reload before saving",
+        )));
+    }
+    match &on_disk {
+        Some(bytes) => {
+            let parses = std::str::from_utf8(bytes).ok().and_then(|t| parse_document(t).ok()).is_some();
+            if !parses {
+                return Err(SaveRefusal::Invalid(cfg_err(
+                    "the configuration file on disk cannot be read as a configuration; fix it by hand",
+                )));
+            }
+        }
+        None => {
+            if let Some(e) = disappearance(dirs, registry).map_err(SaveRefusal::Invalid)? {
+                return Err(SaveRefusal::Invalid(e));
+            }
+        }
+    }
+    let new_fp = fnv1a_hex(text.as_bytes());
+    if on_disk.as_deref() == Some(text.as_bytes()) {
+        return Ok((Saved::Unchanged, new_fp));
+    }
+    write(&dirs.config_dir, crate::paths::CONFIG_FILE, &text).map_err(|f| {
+        SaveRefusal::Unavailable(MoiraError::new(
+            Code::Io,
+            format!(
+                "cannot {} the configuration file in {}: {}",
+                f.action,
+                escape(&dirs.config_dir.display().to_string()),
+                f.error
+            ),
+        ))
+    })?;
+    Ok((Saved::Written, new_fp))
 }
 
 /// Protection is judged over every location; the deletion mode comes from the

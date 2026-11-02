@@ -24,6 +24,7 @@ pub enum Code {
     Partial,
     NoEntry,
     Occupied,
+    Elevated,
 }
 
 impl Code {
@@ -51,6 +52,7 @@ impl Code {
             Code::Partial => "MOIRA-E-PARTIAL",
             Code::NoEntry => "MOIRA-E-NO-ENTRY",
             Code::Occupied => "MOIRA-E-OCCUPIED",
+            Code::Elevated => "MOIRA-E-ELEVATED",
         }
     }
 }

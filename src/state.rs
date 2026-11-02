@@ -5,7 +5,6 @@
 
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{escape, Code, MoiraError};
 
@@ -62,12 +61,6 @@ pub fn read(config_dir: &Path) -> Result<Option<State>, MoiraError> {
     }
 }
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Nothing is written when the content is already there. Otherwise the new
-/// content goes through a temporary file with a name of its own and a rename,
-/// so a reader sees the old or the new content, never half of it, and two
-/// writers never share a temporary file.
 pub fn write(config_dir: &Path, state: &State) -> Result<(), MoiraError> {
     write_with(config_dir, state, &|path, content| std::fs::write(path, content))
 }
@@ -77,50 +70,16 @@ fn write_with(
     state: &State,
     put: &dyn Fn(&Path, &str) -> std::io::Result<()>,
 ) -> Result<(), MoiraError> {
-    let io = |what: &str, e: std::io::Error| {
-        err(format!("cannot {what} the state file in {}: {e}", escape(&config_dir.display().to_string())))
-    };
-    let content = state.render();
-    let target = config_dir.join(STATE_FILE);
-    if std::fs::read_to_string(&target).is_ok_and(|current| current == content) {
-        return Ok(());
-    }
-    std::fs::create_dir_all(config_dir).map_err(|e| io("create the folder of", e))?;
-    let tmp = config_dir.join(format!(
-        "{STATE_FILE}.{}.{}.tmp",
-        std::process::id(),
-        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    put(&tmp, &content).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io("write", e)
-    })?;
-    rename_with(&tmp, &target, &|from, to| std::fs::rename(from, to)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io("replace", e)
-    })
-}
-
-const ERROR_ACCESS_DENIED: i32 = 5;
-const RENAME_ATTEMPTS: u32 = 4;
-
-/// A rename over a file another process is reading at that instant fails with
-/// access denied; that error alone is retried, three more times at 50 ms.
-fn rename_with(
-    from: &Path,
-    to: &Path,
-    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let mut attempt = 1;
-    loop {
-        match rename(from, to) {
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) && attempt < RENAME_ATTEMPTS => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            other => return other,
-        }
-    }
+    crate::atomic::write_with(config_dir, STATE_FILE, &state.render(), put, &|from, to| std::fs::rename(from, to)).map_err(
+        |f| {
+            err(format!(
+                "cannot {} the state file in {}: {}",
+                f.action,
+                escape(&config_dir.display().to_string()),
+                f.error
+            ))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -129,44 +88,6 @@ mod tests {
 
     fn dir() -> tempfile::TempDir {
         tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap()
-    }
-
-    fn flaky(
-        fail_times: u32,
-        code: i32,
-    ) -> (std::rc::Rc<std::cell::Cell<u32>>, impl Fn(&Path, &Path) -> std::io::Result<()>) {
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        let seen = calls.clone();
-        let f = move |_: &Path, _: &Path| {
-            seen.set(seen.get() + 1);
-            if seen.get() <= fail_times {
-                Err(std::io::Error::from_raw_os_error(code))
-            } else {
-                Ok(())
-            }
-        };
-        (calls, f)
-    }
-
-    #[test]
-    fn rename_denied_up_to_three_times_succeeds_on_the_fourth_try() {
-        let (calls, f) = flaky(3, 5);
-        rename_with(Path::new("a"), Path::new("b"), &f).unwrap();
-        assert_eq!(calls.get(), 4);
-    }
-
-    #[test]
-    fn rename_denied_four_times_fails_after_four_tries() {
-        let (calls, f) = flaky(10, 5);
-        assert!(rename_with(Path::new("a"), Path::new("b"), &f).is_err());
-        assert_eq!(calls.get(), 4);
-    }
-
-    #[test]
-    fn rename_failing_for_another_reason_is_not_retried() {
-        let (calls, f) = flaky(10, 32);
-        assert!(rename_with(Path::new("a"), Path::new("b"), &f).is_err());
-        assert_eq!(calls.get(), 1);
     }
 
     #[test]

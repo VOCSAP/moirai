@@ -49,7 +49,7 @@ Conséquence : aucun démon. Un processus est lancé par appel d'outil, et le co
 
 ## 4. Architecture
 
-Un dépôt Rust séparé (O6) produit un seul binaire one-shot, `moira.exe`. Il n'y a ni démon, ni réseau, ni dépendance à un service de mémoire.
+Un dépôt Rust séparé (O6) produit un seul binaire one-shot, `moira.exe`. Il n'y a ni démon, ni réseau, ni dépendance à un service de mémoire, à une exception : la page de configuration est le seul port en écoute et le seul processus durable : boucle locale seulement, temporaire, lancée à la demande, jamais consultée par rm, mktemp ni les hooks.
 
 | Rôle | Commande | Appelant |
 |---|---|---|

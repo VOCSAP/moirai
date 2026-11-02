@@ -11,7 +11,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
+    CloseHandle, GetLastError, FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileDispositionInfoEx, SetFileInformationByHandle, DELETE, FILE_ADD_FILE,
@@ -22,7 +22,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -322,12 +323,91 @@ pub fn process_gone(pid: i64, start: i64) -> bool {
     }
 }
 
+/// Ends the process `(pid, start)` and waits up to `wait_ms` for it to be gone.
+/// The creation time is read again from the handle that terminates, so a
+/// process that reused the id is left alone. `true` when the run is gone.
+pub fn terminate(pid: i64, start: i64, wait_ms: u32) -> bool {
+    let Ok(id) = u32::try_from(pid) else { return true };
+    let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+    let h = unsafe { OpenProcess(access, 0, id) };
+    if h.is_null() {
+        return process_gone(pid, start);
+    }
+    let gone = match end_decision(creation_ticks(h), start) {
+        End::AlreadyGone => true,
+        End::Keep => false,
+        End::Terminate => unsafe {
+            TerminateProcess(h, 1);
+            WaitForSingleObject(h, wait_ms) == WAIT_OBJECT_0
+        },
+    };
+    unsafe { CloseHandle(h) };
+    gone
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// The id now belongs to another run.
+    AlreadyGone,
+    Terminate,
+    /// The run cannot be told from another one: it is left alone.
+    Keep,
+}
+
+fn end_decision(ticks: Option<i64>, start: i64) -> End {
+    match ticks {
+        Some(t) if t != start => End::AlreadyGone,
+        Some(_) => End::Terminate,
+        None => End::Keep,
+    }
+}
+
+/// Creation time of the process `pid`, if it can be examined.
+pub fn start_of(pid: u32) -> Option<i64> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let ticks = creation_ticks(h);
+    unsafe { CloseHandle(h) };
+    ticks
+}
+
+/// Full path of the image the process `pid` runs.
+pub fn image_path(pid: u32) -> Option<String> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } != 0;
+    unsafe { CloseHandle(h) };
+    ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn wp(d: &tempfile::TempDir, n: &str) -> WinPath {
         crate::path::normalize(d.path().join(n).to_str().unwrap(), std::path::Path::new(r"C:\")).unwrap()
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_identified_is_never_terminated() {
+        assert_eq!(end_decision(None, 5), End::Keep);
+        assert_eq!(end_decision(Some(6), 5), End::AlreadyGone);
+        assert_eq!(end_decision(Some(5), 5), End::Terminate);
+    }
+
+    #[test]
+    fn this_process_reports_its_start_and_its_image() {
+        let pid = std::process::id();
+        assert_eq!(start_of(pid), Some(own_start().unwrap()));
+        let image = image_path(pid).unwrap();
+        assert!(image.to_ascii_lowercase().ends_with(".exe"), "{image}");
+        assert_eq!(start_of(4_000_000_000), None);
     }
 
     #[test]

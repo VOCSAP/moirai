@@ -31,8 +31,8 @@ probes/target/release/trash_root.exe C D    # corbeille à la racine des volumes
 
 ## Architecture visée
 
-- Un seul binaire one-shot, lancé à chaque appel d'outil : ni démon, ni réseau. Le coût est mesuré dans [`docs/measures.md`](docs/measures.md) : environ 18 ms (p50) pour un lancement à vide par CreateProcess, 80 ms (p50) pour `rm` de 10 fichiers ; la cible de 60 ms (p95) n'est pas tenue.
-- Rôles : `moira hook <event>` (visé, pas encore écrit) observe (JSON du hook sur stdin) et ne refuse rien, sauf une révocation impossible à écrire ; `moira rm` décide et supprime ; `mktemp` crée un dossier déjà enregistré. Autorisés depuis un appel d'outil : `ls`, `trash ls`, `purge`, `config check`. Réservés à l'opérateur (code de confirmation saisi sur la console) et refusés depuis un appel d'outil : `grant`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`.
+- Un seul binaire one-shot, lancé à chaque appel d'outil : ni démon, ni réseau, à une exception : la page de configuration est le seul port en écoute et le seul processus durable : boucle locale seulement, temporaire, lancée à la demande, jamais consultée par rm, mktemp ni les hooks. Le coût est mesuré dans [`docs/measures.md`](docs/measures.md) : environ 18 ms (p50) pour un lancement à vide par CreateProcess, 80 ms (p50) pour `rm` de 10 fichiers ; la cible de 60 ms (p95) n'est pas tenue.
+- Rôles : `moira hook <event>` (visé, pas encore écrit) observe (JSON du hook sur stdin) et ne refuse rien, sauf une révocation impossible à écrire ; `moira rm` décide et supprime ; `mktemp` crée un dossier déjà enregistré. Autorisés depuis un appel d'outil : `ls`, `trash ls`, `purge`, `config check`, `config ui` et `config ui --stop`. Réservés à l'opérateur (code de confirmation saisi sur la console) et refusés depuis un appel d'outil : `grant`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`.
 - Deux bases SQLite : les fenêtres Pre/Post en `synchronous=OFF`, les droits et révocations en `NORMAL`.
 - Les détails (modes d'emplacement, renouvellement, déplacements, corbeille) sont dans le plan.
 

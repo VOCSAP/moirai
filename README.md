@@ -6,7 +6,7 @@
 - **Lachésis** : le droit dure 24 h après le dernier constat.
 - **Atropos** : `moira rm` supprime, seulement si le droit est valide.
 
-Principes : un binaire one-shot lancé à chaque appel d'outil, sans démon ni réseau ; échec fermé (en cas de doute, `moira rm` refuse) ; l'autorisation repose sur l'identité physique du chemin (volume + index de fichier), pas sur sa forme textuelle.
+Principes : un binaire one-shot lancé à chaque appel d'outil, sans démon ni réseau, à une exception : la page de configuration est le seul port en écoute et le seul processus durable : boucle locale seulement, temporaire, lancée à la demande, jamais consultée par rm, mktemp ni les hooks ; échec fermé (en cas de doute, `moira rm` refuse) ; l'autorisation repose sur l'identité physique du chemin (volume + index de fichier), pas sur sa forme textuelle.
 
 ## Statut
 
@@ -25,7 +25,7 @@ moira trash adopt <letter>:
 moira purge
 moira grant <dir> [--session <uuid>]
 moira ls [--all] [--json]
-moira config check | config accept
+moira config check | config accept | config ui [--stop]
 moira db init | clock reset
 moira paths
 ```

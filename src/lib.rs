@@ -1,4 +1,5 @@
 pub mod ancestry;
+pub mod atomic;
 pub mod caller;
 pub mod cli;
 pub mod config;
@@ -25,4 +26,5 @@ pub mod scope;
 pub mod startup;
 pub mod state;
 pub mod trash;
+pub mod ui;
 pub mod walk;

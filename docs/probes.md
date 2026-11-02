@@ -135,3 +135,21 @@ Conséquences pour la tranche B :
 - `MultiEdit` n'existe pas dans Claude Code 2.1.314 : aucun payload n'a pu être mesuré. Le matcher peut le garder sans effet.
 
 Reste à mesurer : l'échec à l'exécution d'`Edit` et de `NotebookEdit`, `is_interrupt: true`, `PowerShell` en arrière-plan ou en timeout, les lots d'appels parallèles d'écriture, et le comportement sans `CLAUDE_CODE_USE_POWERSHELL_TOOL`.
+
+## 6. Un serveur détaché survit à l'appel d'outil Bash qui l'a lancé
+
+`MESURÉ` le 2026-11-02, depuis un vrai appel d'outil Bash de Claude Code (Git Bash sous Windows 11). Question : le serveur de `moira config ui`, lancé avec `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, stdin, stdout et stderr à `NUL`, et les poignées standard du lanceur rendues non héritables, survit-il à la fin de l'appel, et l'appel rend-il la main ?
+
+Sonde jetable (hors dépôt) : `launch` met `HANDLE_FLAG_INHERIT` à 0 sur les trois poignées standard, relance son propre exécutable en `serve` avec ces drapeaux de création, affiche le pid et sort ; `serve` écoute sur `127.0.0.1:0`, écrit son port dans un fichier et répond `ok` à toute requête pendant 10 minutes.
+
+| Observation | Résultat |
+|---|---|
+| Appel 1 : `out=$("$P" launch <fichier>)` | rend la main en 79 ms avec `pid=17396` : la capture de stdout atteint la fin de flux |
+| Appel 1, une seconde plus tard : `curl http://127.0.0.1:<port>/` | `ok` |
+| Appel 2 (appel d'outil suivant) : `tasklist /FI "PID eq 17396"` | le processus `probe_a6.exe` existe |
+| Appel 2 : `curl http://127.0.0.1:<port>/` | `ok`, code de sortie 0 |
+| Seconde exécution de la sonde, appel 1 : lancement, puis `curl` | `pid=41052`, `ok` |
+| Seconde exécution, appel 2 : `tasklist` puis `curl` | le processus existe, `ok` |
+| Seconde exécution, appel 3 (lancé après la fin de l'appel 2) : `tasklist` puis `curl` | le processus existe, `ok`, code de sortie 0 ; la sonde est ensuite arrêtée par son pid |
+
+Conséquence : le lanceur peut rendre la main aussitôt et le serveur reste joignable après l'appel. Le test de bout en bout du lot (`binary::the_launcher_starts_one_detached_server_and_stop_ends_it`) vérifie la fin de flux sur de vrais tubes ; sans la mise en non-héritage des poignées standard il dépasse son délai (mesuré : `the command and its pipes ended: Timeout`).

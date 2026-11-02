@@ -5,14 +5,14 @@
 use std::path::PathBuf;
 
 use crate::caller::{self, Env, ProcInfo};
-use crate::config::{self, Applies, Mode, TrashPolicy};
+use crate::config;
 use crate::confirm::{Action, Confirmer};
 use crate::error::{escape, Code, MoiraError};
 use crate::folders::FolderSource;
 use crate::paths::Dirs;
 use crate::registry::Registry;
 use crate::render::{self, PathFormat};
-use crate::{grant, ls, mktemp, purge, rm, startup, trash};
+use crate::{grant, ls, mktemp, purge, rm, startup, trash, ui};
 
 pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|wsl]\n\
        moira rm [--] <path>...\n\
@@ -22,7 +22,7 @@ pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|ws
        moira purge\n\
        moira grant <dir> [--session <uuid>]\n\
        moira ls [--all] [--json]\n\
-       moira config check | config accept\n\
+       moira config check | config accept | config ui [--stop]\n\
        moira db init | clock reset\n\
        moira paths";
 
@@ -102,8 +102,17 @@ pub enum Command {
     Purge,
     ConfigCheck,
     ConfigAccept,
+    ConfigUi { action: UiAction },
     DbInit,
     ClockReset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAction {
+    Launch,
+    Stop,
+    /// Internal: the detached server process the launcher starts.
+    Serve,
 }
 
 impl Command {
@@ -249,7 +258,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "config" => match rest {
             [a] if a == "check" => Ok(Command::ConfigCheck),
             [a] if a == "accept" => Ok(Command::ConfigAccept),
-            _ => Err("config takes check or accept".into()),
+            [a] if a == "ui" => Ok(Command::ConfigUi { action: UiAction::Launch }),
+            [a, b] if a == "ui" && b == "--stop" => Ok(Command::ConfigUi { action: UiAction::Stop }),
+            [a, b] if a == "ui" && b == "--serve" => Ok(Command::ConfigUi { action: UiAction::Serve }),
+            _ => Err("config takes check, accept or ui [--stop]".into()),
         },
         "db" => match rest {
             [a] if a == "init" => Ok(Command::DbInit),
@@ -295,6 +307,11 @@ pub fn run(args: &[String], ctx: &Context) -> Result<String, Failure> {
         Command::Purge => purge::run(ctx),
         Command::ConfigCheck => config_check(ctx),
         Command::ConfigAccept => config_accept(ctx),
+        Command::ConfigUi { action } => match action {
+            UiAction::Launch => ui::launch(ctx),
+            UiAction::Stop => ui::stop(ctx),
+            UiAction::Serve => ui::serve_process(ctx),
+        },
         Command::DbInit => db_init(ctx),
         Command::ClockReset => clock_reset(ctx),
     }
@@ -329,61 +346,13 @@ fn config_check(ctx: &Context) -> Result<String, Failure> {
     let dirs = ctx.dirs().map_err(refuse)?;
     let registry = open_for_reading(&dirs).map_err(refuse)?;
     let report = config::check(ctx.folders, &dirs, &registry).map_err(refuse)?;
-
-    let source = match report.source {
-        config::Source::BuiltIn => "built-in",
-        config::Source::File => "file",
-    };
-    let mut out = format!(
-        "source: {source}\ndefault: mode={} trash={}\ntemp: {}\n",
-        mode_name(report.default.mode),
-        trash_name(Some(report.default.trash)),
-        if report.temp_mismatch { "mismatch" } else { "ok" }
-    );
-    for l in &report.locations {
-        out.push_str(&format!(
-            "{}\tresolved={}\tmode={}\tapplies={}\ttrash={}\tfingerprint={}\n",
-            escape(&l.configured),
-            l.resolved.as_deref().map_or("-".to_string(), escape),
-            l.mode.map_or("-", mode_name),
-            match l.applies {
-                Some(Applies::SelfOnly) => "self",
-                Some(Applies::Tree) => "tree",
-                None => "-",
-            },
-            trash_name(l.trash),
-            l.fingerprint.as_str()
-        ));
-    }
+    let out = config::check_text(&report);
     if report.any_changed() {
-        let mut f = Failure::refused(
-            "config check",
-            &MoiraError::new(
-                Code::Config,
-                "locations changed since last accepted; the operator must confirm (`moira config accept`)",
-            ),
-        );
+        let mut f = Failure::refused("config check", &config::changed_error());
         f.stdout = out;
         return Err(f);
     }
     Ok(out)
-}
-
-fn mode_name(m: Mode) -> &'static str {
-    match m {
-        Mode::Protected => "protected",
-        Mode::Touched => "touched",
-        Mode::Created => "created",
-    }
-}
-
-fn trash_name(t: Option<TrashPolicy>) -> String {
-    match t {
-        None => "-".into(),
-        Some(TrashPolicy::None) => "none".into(),
-        Some(TrashPolicy::Keep(s)) if s % 86_400 == 0 => format!("{}d", s / 86_400),
-        Some(TrashPolicy::Keep(s)) => format!("{}h", s / 3_600),
-    }
 }
 
 fn config_accept(ctx: &Context) -> Result<String, Failure> {
@@ -600,11 +569,4 @@ mod tests {
         assert_eq!((out.as_slice(), err.as_slice()), (b"o".as_slice(), b"e".as_slice()));
     }
 
-    #[test]
-    fn trash_policies_print_back_in_the_configuration_form() {
-        assert_eq!(trash_name(Some(TrashPolicy::Keep(72 * 3_600))), "3d");
-        assert_eq!(trash_name(Some(TrashPolicy::Keep(5 * 3_600))), "5h");
-        assert_eq!(trash_name(Some(TrashPolicy::None)), "none");
-        assert_eq!(trash_name(None), "-");
-    }
 }
