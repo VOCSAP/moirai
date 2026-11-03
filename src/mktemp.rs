@@ -13,7 +13,7 @@ use crate::identity::{self, Identity, Kind, Resolved};
 use crate::input_chain;
 use crate::path::{self, WinPath};
 use crate::protect::ProtectSet;
-use crate::registry::{Origin, Right};
+use crate::registry::{Journal, Origin, Right};
 use crate::render::{self, PathFormat};
 use crate::scope;
 
@@ -104,7 +104,9 @@ pub fn run(ctx: &Context, in_dir: Option<&str>, format: PathFormat) -> Result<St
     let recorded = if crate::fault_is!(ctx.fault.as_deref(), "mktemp_record") {
         Err(MoiraError::new(Code::Db, "injected failure while recording the right"))
     } else {
-        st.registry.put_right(&right)
+        let session = ctx.env.get("CLAUDE_CODE_SESSION_ID").and_then(scope::parse_uuid);
+        let journal = Journal { session: session.as_deref(), origin: Origin::Mktemp, file: &right.path, now: ctx.now };
+        st.registry.put_right_journaled(&right, Some(&journal))
     };
     if let Err(e) = recorded {
         return Err(match std::fs::remove_dir(child.to_extended()) {

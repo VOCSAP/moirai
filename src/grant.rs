@@ -9,7 +9,7 @@ use crate::identity::{self, Identity, Kind};
 use crate::input_chain;
 use crate::path;
 use crate::protect::{ProtectSet, Refusal};
-use crate::registry::{Origin, Revocation, Right};
+use crate::registry::{Journal, Origin, Revocation, Right};
 use crate::render;
 use crate::scope::{self, Scope};
 
@@ -112,7 +112,8 @@ pub fn run(ctx: &Context, dir: &str, session: Option<&str>) -> Result<String, Fa
         expires_at: ctx.now + secs,
         moved_in_floor: None,
     };
-    let lifted = st.registry.put_right_lifting(&right).map_err(refuse)?;
+    let journal = Journal { session: None, origin: Origin::Grant, file: target_path, now: ctx.now };
+    let lifted = st.registry.put_right_lifting(&right, &journal).map_err(refuse)?;
 
     let mut out = format!(
         "granted {} to {} until {}\n",

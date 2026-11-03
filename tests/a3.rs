@@ -1727,7 +1727,8 @@ fn lifting_a_revocation_leaves_those_of_other_scopes_on_the_same_object() {
     let mut reg = w.registry();
     reg.put_revocation(&revocation(id, &path, "session:a")).unwrap();
     reg.put_revocation(&revocation(id, &path, "session:b")).unwrap();
-    let lifted = reg.put_right_lifting(&right(id, &d, "session:a", Origin::Grant, NOW, NOW + 10)).unwrap();
+    let journal = moira::registry::Journal { session: None, origin: Origin::Grant, file: &path, now: NOW };
+    let lifted = reg.put_right_lifting(&right(id, &d, "session:a", Origin::Grant, NOW, NOW + 10), &journal).unwrap();
     assert_eq!(lifted.len(), 1);
     assert_eq!(lifted[0].scope, "session:a");
     let left: Vec<String> = reg.revocations().unwrap().into_iter().map(|v| v.scope).collect();

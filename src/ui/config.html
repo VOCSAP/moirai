@@ -500,6 +500,17 @@ legend.lbl { float: none; }
 .out .ln.is-head { color: var(--ink-1); }
 .stale { margin: 0; color: var(--ochre); font-size: 13px; }
 
+/* ---------- rights journal ---------- */
+
+.jr { display: grid; gap: var(--s4); margin-top: var(--s3); }
+.jr-scope, .jr-session, .jr-folder { display: grid; gap: var(--s2); min-width: 0; }
+.jr-session { padding-left: var(--s4); border-left: 2px solid var(--line-soft); }
+.jr-folder { padding-left: var(--s4); }
+.jr-head { display: flex; gap: var(--s2); align-items: baseline; flex-wrap: wrap; margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.jr-files { margin: 0; padding-left: var(--s5); display: grid; gap: var(--s1); font-size: 13px; color: var(--ink-2); }
+.jr-files li { overflow-wrap: anywhere; }
+.jr .mono { unicode-bidi: isolate; }
+
 /* ---------- read-only view ---------- */
 
 .raw {
@@ -739,6 +750,43 @@ legend.lbl { float: none; }
           </div>
         </div>
       </div>
+    </section>
+
+    <section class="section" id="journal" aria-labelledby="h-journal" hidden>
+      <div class="section-head">
+        <h2 class="section-title" id="h-journal">Journal des droits</h2>
+        <p class="section-sub">Par scope puis par session déclarée : les dossiers qui portent un droit et les écritures observées qui l'ont accordé ou renouvelé. Lecture seule ; <code>moira rm</code> ne le consulte pas. Les sessions sont déclarées par l'appelant et masquées.</p>
+      </div>
+      <div class="notice" data-tone="info" role="note">
+        <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
+        <div>
+          <p class="notice-title">Les écritures faites par Bash ou PowerShell ne sont pas encore observées</p>
+          <p class="notice-body">Elles n'apparaissent pas dans ce journal et ne renouvellent aucun droit.</p>
+        </div>
+      </div>
+      <div class="notice" data-tone="info" role="note">
+        <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
+        <div>
+          <p class="notice-title">Dans un dossier donné par grant avec renew_grant = false, une écriture observée ne renouvelle rien</p>
+          <p class="notice-body">Elle n'ajoute donc aucune ligne au journal après celle du grant lui-même.</p>
+        </div>
+      </div>
+      <div class="notice" id="journal-error" data-tone="err" role="alert" hidden>
+        <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
+        <div>
+          <p class="notice-title">Le journal des droits est illisible</p>
+          <p class="notice-body mono" id="journal-error-text"></p>
+        </div>
+      </div>
+      <div class="notice" id="journal-truncated" data-tone="warn" role="note" hidden>
+        <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
+        <div>
+          <p class="notice-title">Le journal est tronqué</p>
+          <p class="notice-body" id="journal-truncated-text"></p>
+        </div>
+      </div>
+      <p class="hint" id="journal-empty" hidden>Aucun droit ni aucune écriture observée n'est enregistré.</p>
+      <div class="jr" id="journal-body"></div>
     </section>
 
     <p class="foot" id="foot">Page temporaire servie par moira sur 127.0.0.1 uniquement. Elle s'arrête seule après 30 minutes d'inactivité.</p>
@@ -1446,6 +1494,94 @@ legend.lbl { float: none; }
         return;
       }
       applyDocument(r.json);
+    }).then(function () {
+      if (!S.stopped) return loadJournal();
+    });
+  }
+
+  /* ---------- rights journal (read only) ---------- */
+
+  function when(n) {
+    return new Date(n * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+  }
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  var STATE_TEXT = { valid: 'valide', expired: 'expiré', deleted: 'supprimé' };
+  var STATE_TONE = { valid: 'ok', expired: 'warn', deleted: 'err' };
+  var ORIGIN_TEXT = { hook: 'écriture observée', mktemp: 'mktemp', grant: 'grant' };
+
+  function sessionLabel(s) {
+    if (s.kind === 'declared') return 'Session déclarée ' + str(s.session);
+    if (s.kind === 'operator') return 'Opérateur';
+    if (s.kind === 'none') return 'Aucune session déclarée';
+    return 'Session inconnue';
+  }
+
+  function renderJournal(j) {
+    var body = $('journal-body');
+    body.replaceChildren();
+    var scopes = j && Array.isArray(j.scopes) ? j.scopes : [];
+    $('journal-empty').hidden = scopes.length !== 0;
+    $('journal-truncated').hidden = j.truncated !== true;
+    setText($('journal-truncated-text'), 'Seules les ' + str(j.limit) + ' écritures les plus récentes sont affichées, et aucune de plus de 30 jours.');
+    scopes.forEach(function (sc) {
+      var scopeEl = el('div', 'jr-scope');
+      scopeEl.appendChild(el('h3', 'jr-head mono', str(sc.scope)));
+      (sc.sessions || []).forEach(function (s) {
+        var sessEl = el('div', 'jr-session');
+        sessEl.appendChild(el('p', 'jr-head', sessionLabel(s)));
+        (s.folders || []).forEach(function (f) {
+          var folderEl = el('div', 'jr-folder');
+          var head = el('p', 'jr-head');
+          head.appendChild(el('span', 'mono', str(f.path)));
+          var chip = el('span', 'chip', STATE_TEXT[f.state] || str(f.state));
+          chip.setAttribute('data-tone', STATE_TONE[f.state] || '');
+          head.appendChild(chip);
+          if (f.expires_at !== null && f.expires_at !== undefined) {
+            head.appendChild(el('span', 'hint', 'échéance ' + when(f.expires_at)));
+          }
+          folderEl.appendChild(head);
+          var files = f.files || [];
+          if (files.length) {
+            var list = el('ul', 'jr-files');
+            files.forEach(function (x) {
+              var li = el('li');
+              li.appendChild(el('span', 'mono', str(x.file)));
+              li.appendChild(document.createTextNode(
+                ' : ' + (ORIGIN_TEXT[x.origin] || str(x.origin)) + ', ' + x.count + ' fois, du ' +
+                when(x.first_at) + ' au ' + when(x.last_at)));
+              list.appendChild(li);
+            });
+            folderEl.appendChild(list);
+          }
+          sessEl.appendChild(folderEl);
+        });
+        scopeEl.appendChild(sessEl);
+      });
+      body.appendChild(scopeEl);
+    });
+  }
+
+  function loadJournal() {
+    return call('GET', '/api/journal').then(function (r) {
+      if (unreachable(r)) return;
+      $('journal').hidden = false;
+      var ok = r.status === 200 && r.json.status === 'ok';
+      $('journal-error').hidden = ok;
+      $('journal-empty').hidden = true;
+      $('journal-truncated').hidden = true;
+      $('journal-body').replaceChildren();
+      if (!ok) {
+        setText($('journal-error-text'), str(r.json.error) || 'Réponse inattendue du serveur (code ' + r.status + ').');
+        return;
+      }
+      renderJournal(r.json);
     });
   }
 

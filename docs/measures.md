@@ -4,24 +4,24 @@ Produit par `tests/measures.rs` (test ignoré), sur le binaire de release compil
 
 Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution du scope, moins de 25 ms avec la table `sessions`.
 
-**La cible est tenue.** Pour `rm` de 10 fichiers, le p95 mesuré est de 39.3 ms en mode suppression, à côté du parent (p50 22.7 ms), de 28.7 ms en mode corbeille (p50 23.4 ms) et de 29.8 ms en mode suppression vers la corbeille (p50 24.2 ms), sous les 60 ms visés. Le lancement à vide (p95 10.2 ms) et `ls` (p95 11.0 ms) restent sous la cible de 25 ms ; la cible de 25 ms avec la table `sessions` n'est mesurée par aucune ligne. Voir « Limites connues » dans [`plan.md`](plan.md).
+**La cible est tenue.** Pour `rm` de 10 fichiers, le p95 mesuré est de 27.1 ms en mode suppression, à côté du parent (p50 24.8 ms), de 27.0 ms en mode corbeille (p50 21.4 ms) et de 25.6 ms en mode suppression vers la corbeille (p50 20.8 ms), sous les 60 ms visés. Le lancement à vide (p95 10.2 ms) et `ls` (p95 15.0 ms) restent sous la cible de 25 ms ; la cible de 25 ms avec la table `sessions` n'est mesurée par aucune ligne. Voir « Limites connues » dans [`plan.md`](plan.md).
 
 | Cas | p50 (ms) | p95 (ms) |
 |---|---|---|
-| idle launch (`paths`) | 8.1 | 10.2 |
-| `ls` | 9.6 | 11.0 |
-| `mktemp` | 18.4 | 25.0 |
-| `rm`, deletion mode, 10 files, beside the parent | 22.7 | 39.3 |
-| `rm`, deletion mode, 1000 files, beside the parent | 97.0 | 110.5 |
-| `rm`, deletion mode, 10000 files, beside the parent | 777.2 | 878.6 |
-| `rm`, trash mode, 10 files | 23.4 | 28.7 |
-| `rm`, trash mode, 1000 files | 28.3 | 30.8 |
-| `rm`, trash mode, 10000 files | 61.9 | 69.4 |
-| `rm`, deletion mode, 10 files, into the trash | 24.2 | 29.8 |
-| `rm`, deletion mode, 1000 files, into the trash | 98.9 | 108.3 |
-| `rm`, deletion mode, 10000 files, into the trash | 665.6 | 786.7 |
-| `purge` of one entry of 1 000 files | 74.3 | 80.2 |
-| `hook PreToolUse`, Write payload | 10.8 | 13.1 |
-| `hook PostToolUse`, Write payload | 10.3 | 11.5 |
-| `hook PostToolUse`, Write that created a folder (right granted) | 22.3 | 23.5 |
-| `hook PostToolUse`, Write of a new file in a folder with a valid right (right renewed) | 18.1 | 21.1 |
+| idle launch (`paths`) | 8.8 | 10.2 |
+| `ls` | 10.4 | 15.0 |
+| `mktemp` | 24.6 | 27.9 |
+| `rm`, deletion mode, 10 files, beside the parent | 24.8 | 27.1 |
+| `rm`, deletion mode, 1000 files, beside the parent | 102.3 | 115.5 |
+| `rm`, deletion mode, 10000 files, beside the parent | 976.7 | 1090.3 |
+| `rm`, trash mode, 10 files | 21.4 | 27.0 |
+| `rm`, trash mode, 1000 files | 28.6 | 33.8 |
+| `rm`, trash mode, 10000 files | 72.6 | 80.1 |
+| `rm`, deletion mode, 10 files, into the trash | 20.8 | 25.6 |
+| `rm`, deletion mode, 1000 files, into the trash | 93.2 | 131.6 |
+| `rm`, deletion mode, 10000 files, into the trash | 731.7 | 1076.2 |
+| `purge` of one entry of 1 000 files | 83.8 | 103.9 |
+| `hook PreToolUse`, Write payload | 11.4 | 13.3 |
+| `hook PostToolUse`, Write payload | 11.4 | 12.4 |
+| `hook PostToolUse`, Write that created a folder (right granted) | 22.1 | 23.5 |
+| `hook PostToolUse`, Write of a new file in a folder with a valid right (right renewed) | 19.8 | 26.2 |

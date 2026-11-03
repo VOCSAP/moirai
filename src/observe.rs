@@ -17,7 +17,7 @@ use crate::config;
 use crate::error::{escape, Code, MoiraError};
 use crate::protect::ProtectSet;
 use crate::guards;
-use crate::registry::{Origin, Registry, Renewal, Right};
+use crate::registry::{Journal, Origin, Registry, Renewal, Right};
 use crate::scope::{self, GitProgram};
 use crate::windows::{self, NewWindow, Post, State, Window, WindowStore};
 
@@ -316,6 +316,12 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
             now: ctx.now,
             duration: policy.duration_secs,
             renew_grant: policy.renew_grant,
+        }),
+        Some(&Journal {
+            session: Some(session),
+            origin: Origin::Hook,
+            file: &snap.target,
+            now: ctx.now,
         }),
     )
 }

@@ -4,6 +4,7 @@
 //! idle, or when asked to by `--stop`. Nothing here is reached by `rm`,
 //! `mktemp` or the hooks.
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
@@ -23,7 +24,8 @@ use crate::error::{escape, Code, MoiraError};
 use crate::folders::{FolderSource, SystemFolders};
 use crate::hooks;
 use crate::paths::Dirs;
-use crate::render::json_str;
+use crate::registry::{JournalRow, Origin, Registry, Right, JOURNAL_VIEW_ROWS};
+use crate::render::{json_str, mask_session_scope};
 use crate::startup;
 
 const PAGE: &str = include_str!("ui/config.html");
@@ -700,6 +702,96 @@ fn document_json(d: &Document) -> String {
     )
 }
 
+/// Scope > session > folder > files. A session is shown masked and always
+/// as declared: the page serves the operator, who owns none of them. A
+/// right no journal row accounts for sits under the group `unknown`.
+fn journal_json(registry: &Registry, now: i64) -> Result<String, MoiraError> {
+    type Folders<'a> = BTreeMap<(String, [u8; 24]), Vec<&'a JournalRow>>;
+    let view = registry.journal_view(now)?;
+    let current: HashMap<([u8; 24], &str), &Right> =
+        view.rights.iter().map(|r| ((r.identity.to_bytes(), r.scope.as_str()), r)).collect();
+    let mut tree: BTreeMap<&str, BTreeMap<(u8, &str), Folders>> = BTreeMap::new();
+    for row in &view.rows {
+        let group = match (&row.session, row.origin) {
+            (Some(s), _) => (0, s.as_str()),
+            (None, Origin::Grant) => (1, ""),
+            (None, _) => (2, ""),
+        };
+        tree.entry(&row.scope)
+            .or_default()
+            .entry(group)
+            .or_default()
+            .entry((row.folder.clone(), row.identity.to_bytes()))
+            .or_default()
+            .push(row);
+    }
+    for r in &view.unjournaled {
+        tree.entry(&r.scope)
+            .or_default()
+            .entry((3, ""))
+            .or_default()
+            .entry((r.path.clone(), r.identity.to_bytes()))
+            .or_default();
+    }
+
+    let scopes: Vec<String> = tree
+        .iter()
+        .map(|(scope, groups)| {
+            let sessions: Vec<String> = groups
+                .iter()
+                .map(|((rank, session), folders)| {
+                    let (kind, shown) = match rank {
+                        0 => ("declared", json_str(&mask_session_scope(&format!("session:{session}"), None))),
+                        1 => ("operator", "null".to_string()),
+                        2 => ("none", "null".to_string()),
+                        _ => ("unknown", "null".to_string()),
+                    };
+                    let folders: Vec<String> = folders
+                        .iter()
+                        .map(|((path, identity), files)| {
+                            let (state, expires) = match current.get(&(*identity, *scope)) {
+                                Some(r) if r.expires_at > now => ("valid", r.expires_at.to_string()),
+                                Some(r) => ("expired", r.expires_at.to_string()),
+                                None => ("deleted", "null".to_string()),
+                            };
+                            let mut files = files.clone();
+                            files.sort_by(|a, b| b.last_at.cmp(&a.last_at).then_with(|| a.file.cmp(&b.file)));
+                            let files: Vec<String> = files
+                                .iter()
+                                .map(|f| {
+                                    format!(
+                                        "{{\"file\":{},\"origin\":{},\"first_at\":{},\"last_at\":{},\"count\":{}}}",
+                                        json_str(&f.file),
+                                        json_str(f.origin.as_str()),
+                                        f.first_at,
+                                        f.last_at,
+                                        f.count
+                                    )
+                                })
+                                .collect();
+                            format!(
+                                "{{\"path\":{},\"state\":{},\"expires_at\":{expires},\"files\":[{}]}}",
+                                json_str(path),
+                                json_str(state),
+                                files.join(",")
+                            )
+                        })
+                        .collect();
+                    format!("{{\"kind\":{},\"session\":{shown},\"folders\":[{}]}}", json_str(kind), folders.join(","))
+                })
+                .collect();
+            format!("{{\"scope\":{},\"sessions\":[{}]}}", json_str(&mask_session_scope(scope, None)), sessions.join(","))
+        })
+        .collect();
+    Ok(format!(
+        "{{{}\"status\":\"ok\",\"now\":{now},\"truncated\":{},\"limit\":{},\"scopes\":[{}]}}",
+        hooks::json_banner(),
+        view.truncated,
+        JOURNAL_VIEW_ROWS,
+        scopes.join(",")
+    ))
+}
+
 struct View {
     source: &'static str,
     fingerprint: String,
@@ -1026,6 +1118,14 @@ fn read_and_route(conn: &mut Conn, sh: &Shared) -> Result<Reply, Gone> {
             let check = check_info(sh.folders, &sh.dirs);
             Ok(Reply::json(200, view_json(&view, &sh.dirs.config_file(), &check)))
         }
+        ("/api/journal", Method::Get) => {
+            sh.touch();
+            let journal = cli::open_for_reading(&sh.dirs).and_then(|r| journal_json(&r, hooks::now()));
+            Ok(match journal {
+                Ok(body) => Reply::json(200, body),
+                Err(e) => Reply::status_error(503, &e, "unavailable"),
+            })
+        }
         ("/api/save", Method::Post) | ("/api/stop", Method::Post) => {
             sh.touch();
             let len = match content_length(&head) {
@@ -1048,7 +1148,7 @@ fn read_and_route(conn: &mut Conn, sh: &Shared) -> Result<Reply, Gone> {
             }
             Ok(save(sh, &body))
         }
-        ("/", _) | ("/api/document", _) | ("/api/save", _) | ("/api/stop", _) => Ok(refuse(405, "method not allowed here").into()),
+        ("/", _) | ("/api/document", _) | ("/api/journal", _) | ("/api/save", _) | ("/api/stop", _) => Ok(refuse(405, "method not allowed here").into()),
         _ => Ok(refuse(404, "no such page").into()),
     }
 }

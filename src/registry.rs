@@ -110,7 +110,32 @@ DROP TABLE rights;
 ALTER TABLE rights_next RENAME TO rights;
 "#, r#"
 ALTER TABLE rights ADD COLUMN moved_in_floor INTEGER;
+"#, r#"
+CREATE TABLE rights_journal (
+  id         INTEGER PRIMARY KEY,
+  session_id TEXT    NOT NULL,
+  identity   BLOB    NOT NULL CHECK (length(identity) = 24),
+  scope      TEXT    NOT NULL,
+  folder     TEXT    NOT NULL,
+  file       TEXT    NOT NULL,
+  origin     TEXT    NOT NULL CHECK (origin IN ('mktemp', 'grant', 'hook')),
+  first_at   INTEGER NOT NULL,
+  last_at    INTEGER NOT NULL,
+  count      INTEGER NOT NULL,
+  UNIQUE (session_id, identity, scope, file, origin)
+);
+CREATE INDEX rights_journal_last_at ON rights_journal (last_at);
 "#];
+
+/// A journal row older than this, by its last write, is deleted on the next
+/// journal write.
+pub const JOURNAL_RETENTION: i64 = 30 * 86_400;
+
+/// UTF-16 units: the longest path Windows accepts.
+const MAX_JOURNAL_PATH: usize = 32_767;
+
+/// The page shows at most this many journal rows, the newest first.
+pub const JOURNAL_VIEW_ROWS: usize = 5_000;
 
 const TRASH_KEY_PREFIX: &str = "trash_dir:";
 
@@ -221,6 +246,37 @@ pub struct Renewal<'a> {
     pub duration: i64,
     /// Whether a right of origin `grant` is extended too.
     pub renew_grant: bool,
+}
+
+/// What the journal records of a right granted or renewed: who declared
+/// the session, and the file whose observed write is the cause.
+pub struct Journal<'a> {
+    /// `None` for the operator, or for a caller that declared no session.
+    pub session: Option<&'a str>,
+    pub origin: Origin,
+    pub file: &'a str,
+    pub now: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalRow {
+    pub session: Option<String>,
+    pub identity: Identity,
+    pub scope: String,
+    pub folder: String,
+    pub file: String,
+    pub origin: Origin,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub count: i64,
+}
+
+pub struct JournalView {
+    pub rows: Vec<JournalRow>,
+    pub rights: Vec<Right>,
+    pub unjournaled: Vec<Right>,
+    /// More rows matched than [`JOURNAL_VIEW_ROWS`]; the oldest are left out.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,26 +540,18 @@ impl Registry {
     }
 
     pub fn put_right(&mut self, r: &Right) -> Result<(), MoiraError> {
+        self.put_right_journaled(r, None)
+    }
+
+    /// Writes the right and, in the same transaction, the journal row of the
+    /// write that caused it.
+    pub fn put_right_journaled(&mut self, r: &Right, journal: Option<&Journal>) -> Result<(), MoiraError> {
         self.write(|tx| {
-            tx.execute(
-                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT (identity, scope) DO UPDATE SET
-                   path = excluded.path, origin = excluded.origin, created_at = excluded.created_at,
-                   last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at,
-                   moved_in_floor = excluded.moved_in_floor",
-                params![
-                    r.identity.to_bytes().as_slice(),
-                    r.path,
-                    r.scope,
-                    r.origin.as_str(),
-                    r.created_at,
-                    r.last_seen_at,
-                    r.expires_at,
-                    r.moved_in_floor
-                ],
-            )
-            .map(|_| ())
+            upsert_right(tx, r)?;
+            if let Some(j) = journal {
+                journal_write(tx, j, &r.identity, &r.scope, &r.path)?;
+            }
+            Ok(())
         })
     }
 
@@ -533,26 +581,10 @@ impl Registry {
     /// Writes the right and lifts, in the same short transaction, the
     /// revocations of the right's scope on its identity or on its path (case
     /// ignored). Returns the lifted ones.
-    pub fn put_right_lifting(&mut self, r: &Right) -> Result<Vec<Revocation>, MoiraError> {
+    pub fn put_right_lifting(&mut self, r: &Right, journal: &Journal) -> Result<Vec<Revocation>, MoiraError> {
         self.write(|tx| {
-            tx.execute(
-                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT (identity, scope) DO UPDATE SET
-                   path = excluded.path, origin = excluded.origin, created_at = excluded.created_at,
-                   last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at,
-                   moved_in_floor = excluded.moved_in_floor",
-                params![
-                    r.identity.to_bytes().as_slice(),
-                    r.path,
-                    r.scope,
-                    r.origin.as_str(),
-                    r.created_at,
-                    r.last_seen_at,
-                    r.expires_at,
-                    r.moved_in_floor
-                ],
-            )?;
+            upsert_right(tx, r)?;
+            journal_write(tx, journal, &r.identity, &r.scope, &r.path)?;
             let mut lifted = Vec::new();
             {
                 let mut st = tx.prepare(
@@ -667,6 +699,7 @@ impl Registry {
         &mut self,
         grant: Option<(&Right, &[Identity])>,
         renewal: Option<&Renewal>,
+        journal: Option<&Journal>,
     ) -> Result<(), MoiraError> {
         self.write(|tx| {
             let revocations = revocations_in(tx)?;
@@ -680,11 +713,18 @@ impl Registry {
                 if r.now >= max_now && guards::covering_revocation(&revocations, r.identities, r.path, &|_| false).is_none()
                 {
                     for id in r.identities {
-                        tx.execute(
-                            "UPDATE rights SET last_seen_at = max(last_seen_at, ?3), expires_at = max(expires_at, ?4)
-                             WHERE scope = ?1 AND identity = ?2 AND expires_at > ?3 AND (?5 OR origin <> 'grant')",
-                            params![r.scope, id.to_bytes().as_slice(), r.now, r.now + r.duration, r.renew_grant],
-                        )?;
+                        let renewed: Option<String> = tx
+                            .query_row(
+                                "UPDATE rights SET last_seen_at = max(last_seen_at, ?3), expires_at = max(expires_at, ?4)
+                                 WHERE scope = ?1 AND identity = ?2 AND expires_at > ?3 AND (?5 OR origin <> 'grant')
+                                 RETURNING path",
+                                params![r.scope, id.to_bytes().as_slice(), r.now, r.now + r.duration, r.renew_grant],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if let (Some(folder), Some(j)) = (renewed, journal) {
+                            journal_write(tx, j, id, r.scope, &folder)?;
+                        }
                     }
                 }
             }
@@ -692,7 +732,7 @@ impl Registry {
                 .filter(|(g, chain)| guards::covering_revocation(&revocations, chain, &g.path, &|_| false).is_none())
                 .map(|(g, _)| g);
             if let Some(g) = grant {
-                tx.execute(
+                let inserted = tx.execute(
                     "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT (identity, scope) DO NOTHING",
@@ -707,9 +747,66 @@ impl Registry {
                         g.moved_in_floor
                     ],
                 )?;
+                if let (1, Some(j)) = (inserted, journal) {
+                    journal_write(tx, j, &g.identity, &g.scope, &g.path)?;
+                }
             }
             Ok(())
         })
+    }
+
+    /// What the page shows, read in one snapshot: the newest journal rows (at
+    /// most [`JOURNAL_VIEW_ROWS`], none untouched since before the retention as
+    /// of `now`, though they stay stored until the next journal write), every
+    /// right, and the rights no row accounts for at all.
+    pub fn journal_view(&self, now: i64) -> Result<JournalView, MoiraError> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        let mut st = tx
+            .prepare(
+                "SELECT session_id, identity, scope, folder, file, origin, first_at, last_at, count
+                 FROM rights_journal WHERE last_at >= ?1 ORDER BY last_at DESC, id DESC LIMIT ?2",
+            )
+            .map_err(db)?;
+        let mut rows = st
+            .query_map(params![now - JOURNAL_RETENTION, JOURNAL_VIEW_ROWS as i64 + 1], |r| {
+                let session: String = r.get(0)?;
+                let origin: String = r.get(5)?;
+                Ok(JournalRow {
+                    session: (!session.is_empty()).then_some(session),
+                    identity: ident(r, 1)?,
+                    scope: r.get(2)?,
+                    folder: r.get(3)?,
+                    file: r.get(4)?,
+                    origin: Origin::parse(&origin).ok_or_else(|| {
+                        rusqlite::Error::FromSqlConversionFailure(5, Type::Text, "unknown origin".into())
+                    })?,
+                    first_at: r.get(6)?,
+                    last_at: r.get(7)?,
+                    count: r.get(8)?,
+                })
+            })
+            .map_err(db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db)?;
+        let mut st = tx
+            .prepare(
+                "SELECT identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor
+                 FROM rights ORDER BY id",
+            )
+            .map_err(db)?;
+        let rights = st.query_map([], right_of_row).map_err(db)?.collect::<Result<Vec<_>, _>>().map_err(db)?;
+        let mut st = tx
+            .prepare(
+                "SELECT identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor
+                 FROM rights r WHERE NOT EXISTS
+                   (SELECT 1 FROM rights_journal j WHERE j.identity = r.identity AND j.scope = r.scope)
+                 ORDER BY id",
+            )
+            .map_err(db)?;
+        let unjournaled = st.query_map([], right_of_row).map_err(db)?.collect::<Result<Vec<_>, _>>().map_err(db)?;
+        let truncated = rows.len() > JOURNAL_VIEW_ROWS;
+        rows.truncate(JOURNAL_VIEW_ROWS);
+        Ok(JournalView { rows, rights, unjournaled, truncated })
     }
 
     pub fn put_scope(&mut self, s: &ScopeRow) -> Result<(), MoiraError> {
@@ -1126,6 +1223,46 @@ fn right_of_row(r: &Row) -> rusqlite::Result<Right> {
     })
 }
 
+fn upsert_right(tx: &Transaction, r: &Right) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (identity, scope) DO UPDATE SET
+           path = excluded.path, origin = excluded.origin, created_at = excluded.created_at,
+           last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at,
+           moved_in_floor = excluded.moved_in_floor",
+        params![
+            r.identity.to_bytes().as_slice(),
+            r.path,
+            r.scope,
+            r.origin.as_str(),
+            r.created_at,
+            r.last_seen_at,
+            r.expires_at,
+            r.moved_in_floor
+        ],
+    )
+    .map(|_| ())
+}
+
+/// Counts one more write of `j.file` for the right, and drops the rows past
+/// the retention. No session is stored as the empty string, which a UNIQUE
+/// key treats as a value where NULL would never conflict.
+fn journal_write(tx: &Transaction, j: &Journal, identity: &Identity, scope: &str, folder: &str) -> rusqlite::Result<()> {
+    if [folder, j.file].iter().any(|p| p.encode_utf16().count() > MAX_JOURNAL_PATH) {
+        return Err(rusqlite::Error::ToSqlConversionFailure("a journal path is longer than any Windows path".into()));
+    }
+    tx.execute(
+        "INSERT INTO rights_journal (session_id, identity, scope, folder, file, origin, first_at, last_at, count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1)
+         ON CONFLICT (session_id, identity, scope, file, origin) DO UPDATE SET
+           folder = excluded.folder, last_at = max(last_at, excluded.last_at), count = count + 1",
+        params![j.session.unwrap_or(""), identity.to_bytes().as_slice(), scope, folder, j.file, j.origin.as_str(), j.now],
+    )?;
+    tx.execute("DELETE FROM rights_journal WHERE last_at < ?1", [j.now - JOURNAL_RETENTION])?;
+    Ok(())
+}
+
 fn revocations_in(conn: &Connection) -> rusqlite::Result<Vec<Revocation>> {
     let mut st = conn.prepare("SELECT identity, path, scope, reason, created_at FROM revocations ORDER BY id")?;
     let rows = st.query_map([], |r| {
@@ -1228,7 +1365,12 @@ mod tests {
 
     /// Frozen fingerprints of the published migration bodies. Editing a body
     /// changes its hash; the fix is a new migration, never a new constant here.
-    const FROZEN: &[u64] = &[0x718b_b685_a01e_d8e9, 0xea15_73e2_1395_367d, 0x44c0_f83a_8818_281d];
+    const FROZEN: &[u64] = &[0x718b_b685_a01e_d8e9, 0xea15_73e2_1395_367d, 0x44c0_f83a_8818_281d,
+        0x0762_0039_1322_899e,
+        0xc8be_0298_bc56_ae45,
+        0x31e4_1e4d_27d7_b306,
+        0xe2ab_63fe_a0d7_4124,
+    ];
 
     #[test]
     fn published_migration_bodies_are_unchanged() {
@@ -1961,7 +2103,7 @@ mod tests {
 
     fn renew_with(r: &mut Registry, identities: &[Identity], now: i64, renew_grant: bool) {
         let renewal = Renewal { scope: "s", identities, path: r"C:\r1\x", now, duration: RIGHT_SECS, renew_grant };
-        r.put_and_renew(None, Some(&renewal)).unwrap();
+        r.put_and_renew(None, Some(&renewal), None).unwrap();
     }
 
     fn expiry(r: &Registry, n: u8, scope: &str) -> (i64, i64, i64) {
@@ -2032,7 +2174,7 @@ mod tests {
         let ids = [Identity::new(1, [1; 16]), Identity::new(1, [4; 16])];
         let new = held(4, "s", 100 + RIGHT_SECS);
         let renewal = Renewal { scope: "s", identities: &ids, path: r"C:\r1\r4", now: 100, duration: RIGHT_SECS, renew_grant: true };
-        r.put_and_renew(Some((&new, &ids[1..])), Some(&renewal)).unwrap();
+        r.put_and_renew(Some((&new, &ids[1..])), Some(&renewal), None).unwrap();
         assert_eq!(expiry(&r, 1, "s").2, 100 + RIGHT_SECS);
         assert_eq!(expiry(&r, 4, "s"), (10, 10, 100 + RIGHT_SECS));
     }
@@ -2061,16 +2203,16 @@ mod tests {
         let ids = [Identity::new(1, [4; 16]), Identity::new(1, [1; 16])];
         let new = held(4, "s", 100 + RIGHT_SECS);
         r.put_revocation(&revocation(ids[1], r"C:\elsewhere")).unwrap();
-        r.put_and_renew(Some((&new, &ids)), None).unwrap();
+        r.put_and_renew(Some((&new, &ids)), None, None).unwrap();
         assert!(r.rights().unwrap().is_empty(), "revoked ancestor");
         let d2 = dir();
         let mut r = Registry::create(d2.path()).unwrap();
         r.put_revocation(&revocation(Identity::new(1, [9; 16]), r"C:\r4")).unwrap();
-        r.put_and_renew(Some((&new, &ids)), None).unwrap();
+        r.put_and_renew(Some((&new, &ids)), None, None).unwrap();
         assert!(r.rights().unwrap().is_empty(), "revoked path above");
         let d3 = dir();
         let mut r = Registry::create(d3.path()).unwrap();
-        r.put_and_renew(Some((&new, &ids)), None).unwrap();
+        r.put_and_renew(Some((&new, &ids)), None, None).unwrap();
         assert_eq!(r.rights().unwrap().len(), 1, "control");
     }
 
@@ -2086,5 +2228,153 @@ mod tests {
         assert_eq!(expiry(&r, 2, "s").2, 1_000 + RIGHT_SECS);
         assert_eq!(expiry(&r, 3, "s").2, 700);
         assert_eq!(r.max_now().unwrap(), 1_000);
+    }
+
+    fn written<'a>(session: Option<&'a str>, file: &'a str, now: i64) -> Journal<'a> {
+        Journal { session, origin: Origin::Hook, file, now }
+    }
+
+    fn journal_rows(r: &Registry) -> Vec<JournalRow> {
+        r.journal_view(0).unwrap().rows
+    }
+
+    #[test]
+    fn a_database_at_the_previous_version_upgrades_in_place_with_its_rights_and_an_empty_journal() {
+        let d = dir();
+        let previous = MIGRATIONS.len() - 1;
+        {
+            let c = Connection::open(d.path().join(DB_FILE)).unwrap();
+            c.pragma_update(None, "journal_mode", "wal").unwrap();
+            for body in &MIGRATIONS[..previous] {
+                c.execute_batch(body).unwrap();
+            }
+            c.pragma_update(None, "user_version", previous as i64).unwrap();
+            c.execute(
+                "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at)
+                 VALUES (?1, 'C:\\x', 'session:s', 'grant', 10, 20, 30)",
+                params![Identity::new(1, [7; 16]).to_bytes().as_slice()],
+            )
+            .unwrap();
+        }
+        assert!(Registry::open_read_only(d.path()).is_err(), "a read-only open never migrates");
+        let r = Registry::open(d.path()).unwrap();
+        assert_eq!(r.user_version().unwrap(), MIGRATIONS.len() as i64);
+        let view = r.journal_view(0).unwrap();
+        assert!(view.rows.is_empty());
+        assert_eq!(view.rights.len(), 1);
+        assert_eq!(view.rights[0].path, r"C:\x");
+        assert_eq!(view.unjournaled, view.rights);
+    }
+
+    #[test]
+    fn the_view_is_newest_first_capped_flagged_and_leaves_out_rows_past_the_retention() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let right = held(1, "s", 500);
+        let day = RIGHT_SECS;
+        r.put_right(&right).unwrap();
+        let total = JOURNAL_VIEW_ROWS + 2;
+        r.conn
+            .execute(
+                "INSERT INTO rights_journal (session_id, identity, scope, folder, file, origin, first_at, last_at, count)
+                 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                 SELECT 'a', ?1, 's', 'C:\\r1', 'f' || i, 'hook', ?3 + i, ?3 + i, 1 FROM n",
+                params![right.identity.to_bytes().as_slice(), total as i64 - 1, 40 * day],
+            )
+            .unwrap();
+        let view = r.journal_view(40 * day + 10_000).unwrap();
+        assert!(view.truncated);
+        assert_eq!(view.rows.len(), JOURNAL_VIEW_ROWS);
+        assert_eq!(view.rows[0].file, format!("f{}", total - 1), "newest first");
+        assert!(view.unjournaled.is_empty());
+
+        let aged = r.journal_view(71 * day).unwrap();
+        assert!(aged.rows.is_empty(), "rows older than the retention are not shown even though stored");
+        assert!(!aged.truncated);
+        assert!(aged.unjournaled.is_empty(), "a right with stored rows is not unknown");
+    }
+
+    #[test]
+    fn a_journal_path_longer_than_any_windows_path_fails_the_transaction() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let right = held(1, "s", 500);
+        let long = "x".repeat(32_768);
+        let fits = "x".repeat(32_767);
+        assert!(r.put_right_journaled(&right, Some(&written(Some("a"), &long, 100))).is_err());
+        assert!(r.rights().unwrap().is_empty(), "no right without its journal row");
+        let long_folder = Right { path: long.clone(), ..right.clone() };
+        assert!(r.put_right_journaled(&long_folder, Some(&written(Some("a"), "f", 100))).is_err());
+        assert!(r.put_right_journaled(&right, Some(&written(Some("a"), &fits, 100))).is_ok());
+        let wide = "\u{1F600}".repeat(16_384);
+        assert!(r.put_right_journaled(&right, Some(&written(Some("a"), &wide, 100))).is_err(), "counted in UTF-16 units");
+    }
+
+    #[test]
+    fn the_same_file_written_again_by_the_same_session_counts_instead_of_inserting() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let right = held(1, "s", 500);
+        r.put_right_journaled(&right, Some(&written(Some("a"), "f.txt", 100))).unwrap();
+        r.put_right_journaled(&right, Some(&written(Some("a"), "f.txt", 160))).unwrap();
+        r.put_right_journaled(&right, Some(&written(Some("b"), "f.txt", 170))).unwrap();
+        r.put_right_journaled(&right, Some(&written(Some("a"), "g.txt", 180))).unwrap();
+        let got: Vec<_> = journal_rows(&r)
+            .into_iter()
+            .map(|j| (j.session, j.file, j.first_at, j.last_at, j.count))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("a".into()), "g.txt".into(), 180, 180, 1),
+                (Some("b".into()), "f.txt".into(), 170, 170, 1),
+                (Some("a".into()), "f.txt".into(), 100, 160, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_journal_write_drops_the_rows_untouched_for_thirty_days_and_keeps_the_younger_ones() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let right = held(1, "s", 500);
+        let day = RIGHT_SECS;
+        r.put_right_journaled(&right, Some(&written(Some("a"), "old.txt", 0))).unwrap();
+        r.put_right_journaled(&right, Some(&written(Some("a"), "edge.txt", day))).unwrap();
+        r.put_right_journaled(&right, Some(&written(Some("a"), "young.txt", 2 * day))).unwrap();
+        assert_eq!(journal_rows(&r).len(), 3, "nothing is old enough yet");
+        r.put_right_journaled(&right, Some(&written(Some("a"), "new.txt", 31 * day))).unwrap();
+        let files: Vec<String> = journal_rows(&r).into_iter().map(|j| j.file).collect();
+        assert_eq!(files, ["new.txt", "young.txt", "edge.txt"], "a row exactly 30 days old stays, an older one goes");
+    }
+
+    #[test]
+    fn a_renewal_journals_exactly_the_rights_it_extended() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let hooked = Right { origin: Origin::Hook, ..held(1, "s", 500) };
+        for right in [hooked, held(2, "s", 500), held(3, "s", 100), held(4, "other", 500)] {
+            r.put_right(&right).unwrap();
+        }
+        let ids: Vec<Identity> = (1..=4).map(|n| Identity::new(1, [n; 16])).collect();
+        let renewal = Renewal { scope: "s", identities: &ids, path: r"C:\r1\x", now: 100, duration: RIGHT_SECS, renew_grant: false };
+        r.put_and_renew(None, Some(&renewal), Some(&written(Some("a"), "f.txt", 100))).unwrap();
+        let got: Vec<_> = journal_rows(&r).into_iter().map(|j| (j.identity, j.scope, j.folder)).collect();
+        assert_eq!(got, [(ids[0], "s".to_string(), r"C:\r1".to_string())], "a grant with renew_grant = false, an expired right and another scope leave no row");
+    }
+
+    #[test]
+    fn a_journal_row_that_cannot_be_written_fails_the_whole_transaction() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.conn
+            .execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON rights_journal BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
+            .unwrap();
+        let ids = [Identity::new(1, [1; 16])];
+        let new = held(1, "s", 500);
+        let j = written(Some("a"), "f.txt", 100);
+        assert!(r.put_and_renew(Some((&new, &ids)), None, Some(&j)).is_err());
+        assert!(r.put_right_journaled(&new, Some(&j)).is_err());
+        assert!(r.rights().unwrap().is_empty(), "no right without its journal row");
     }
 }
