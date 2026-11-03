@@ -295,3 +295,83 @@ L'inventaire est celui du dossier synthétique de 10 000 ou de 100 000 fichiers,
 - **Variance.** Les deux exécutions concordent à quelques dizaines de pour cent près sur les p95 et les maxima (un maximum isolé à 80 ms pour B 64K sur 100 000 entrées, exécution 1, contre 30 à 35 ms ailleurs) ; ordres de grandeur et classement des méthodes sont identiques. Le dossier `%TEMP%`, vivant, a varié de deux entrées pendant la mesure : la sonde les compte comme observées, sans plantage.
 
 Non mesuré : cache froid, antivirus actif pendant l'énumération (les fichiers synthétiques venaient d'être créés par le même processus), volume amovible ou réseau, ReFS (le `FileId` de 128 bits y est réellement plus large que l'indice de 64 bits de A), dossier modifié pendant l'énumération en charge, zones de plus de 100 000 entrées, taille de 28 181 entrées pour le stockage.
+
+## 10. Couverture des créations Bash et PowerShell (corpus)
+
+Le § 6.5 du plan supposait qu'au moins 20 % des créations de dossier par Bash échapperaient aux règles de candidats du § 6.2. Cette section mesure ce taux sur des commandes réelles. Les données brutes (commandes, étiquettes, tirages) restent hors du dépôt, sur le poste : elles contiennent des chemins personnels. Seuls la méthode et les taux sont publiés, avec des exemples réécrits de façon générique.
+
+### Méthode
+
+- **Extraction** (`MESURÉ`, 2026-11-03) : tous les appels `Bash` et `PowerShell` des transcriptions locales de Claude Code, sous-agents compris, dédoublonnés sur (commande, outil). La commande est gardée entière (chaînes `&&`, `;`, `||`, tubes, documents ici, commandes sur plusieurs lignes) avec son cwd quand l'enregistrement en porte un et son indicateur d'arrière-plan.
+- **Échantillon** (graine 20261103) : 300 commandes distinctes, dont 170 tirées au hasard parmi les commandes « probablement créatrices » (au moins un mot parmi `mkdir`, `md`, `mktemp`, `New-Item`, `cp`, `copy`, `robocopy`, `xcopy`, `tar`, `unzip`, `git clone|init|worktree add`, `npm|pnpm|yarn|bun install|init|create`, `cargo new|init|build|install`, `pip install`, `python -m venv`, `uv venv|sync|init`, `cmake`, `make`, `dotnet`, ou une redirection vers autre chose que `/dev/null` ou un descripteur), 126 tirées au hasard parmi les autres, et les 4 commandes PowerShell du corpus (recensement). Les commandes de plus de 6 000 caractères sont écartées du tirage (illisibles à la main). Ce choix de strates est le seul biais de sélection : l'estimation sur la population repose sur les poids de strate.
+- **Étiquetage** : lecture statique par un seul étiqueteur (un modèle, pas l'opérateur), jamais d'exécution. Pour chaque commande : dossiers que le succès créerait, classe (`named` : la commande nomme le dossier créé ; `generator` : `mktemp -d` et semblables ; `indirect` : outil de build, gestionnaire de paquets, archive, script ; `none` ; `unknown` : indécidable), et si les règles du § 6.2 du plan telles qu'écrites sélectionneraient le dossier créé (« candidat sélectionné »), avec un code de raison.
+- **Lecture des règles utilisée** (`SUPPOSÉ`, le § 6.2 ne tranche pas tous ces points) :
+  - un jeton est candidat s'il contient un séparateur de chemin, commence par `.`, `~` ou une lettre de lecteur, est la cible d'une redirection ou la destination d'une copie, ou est l'opérande nu de `mkdir`, `md`, `New-Item`, `cp`, `mv`, `touch` ;
+  - la valeur d'une affectation `VAR=/chemin/statique` est un jeton statique, donc candidat ; un chemin écrit ensuite `$VAR/sous` est abandonné (variable inconnue), mais le dossier créé est couvert si `VAR` lui-même est créé par la commande ;
+  - le mot nu d'un outil de build (`cargo new nom`, `npm create x nom`) n'est pas un candidat ;
+  - un dossier qui apparaît comme enfant d'un candidat qui existe déjà (la destination d'un `cp -r`, le dossier visé par `uv sync` ou `bun install`) n'est pas sélectionné : le candidat est relevé, pas ses enfants ;
+  - une zone (`/tmp`, dossier temporaire) n'est inventoriée que si un générateur connu (`mktemp -d`) y crée un dossier ; la sélection suppose alors qu'un seul nouveau dossier y apparaît, ce que le texte ne permet pas de vérifier ;
+  - un lien (`mklink /J`, `ln -s`), un fichier (`mktemp` sans `-d`, redirection), `.git` seul (`git init` dans un dossier existant) et un dossier distant (`ssh`) ne sont pas des créations ;
+  - un script ou un `npm run build` sans indice sur le dossier produit est `none` ou `unknown` selon que le nom du script suggère ou non une génération ; les dossiers de build (`target`, `node_modules`, `.venv`) ne comptent que pour un verbe de build ou d'installation ;
+  - `mkdir -p` et `cp -r` vers un dossier qui peut déjà exister comptent comme créations (« créerait si absent ») : 23 des 26 créations de l'échantillon sont dans ce cas, et le texte ne dit jamais si le dossier existait.
+- **Complément** (graine 20261104) : l'échantillon de 300 ne contient aucun générateur et peu d'archives ou d'installations. Un second tirage de 100 commandes, par famille de commande (`mktemp` 20, `git clone` 8, `git worktree add` 8, `mkdir` 12, `cp -r` 14, `unzip`/`tar -x` 10, installations et builds 20, `mv` 4, `New-Item`/`xcopy`/`robocopy` 4), a été étiqueté avec les mêmes règles. Il sert à documenter les raisons de manque par famille ; ses taux ne sont pas des taux de population et ne se mélangent pas à ceux de l'échantillon. Les 4 commandes de ce tirage qui créent un dossier et mentionnent moira sont écartées des taux (l'une est `moira mktemp` lui-même, qui s'enregistre seul).
+- **Contrôle ponctuel** : 30 des 300 commandes (graine 20261105, dont 12 de classes créatrices) ont été réétiquetées à l'aveugle par un second étiqueteur indépendant (autre modèle, sans accès aux premières étiquettes). Accord : 29 sur 30 sur « crée un dossier », 29 sur 30 sur la classe. Les deux désaccords ne touchent pas la classe `named` : un `cargo build` dont le dossier `target` existait peut-être déjà (`indirect` créateur ou non), et un script opaque (`none` ou `unknown`). Les taux ci-dessous gardent les premières étiquettes. Sur les 12 commandes créatrices du contrôle, le second étiqueteur, qui appliquait les règles complétées après ce corpus (arguments nus, `dest\<source>` d'une copie récursive, variables littérales), sélectionne une création de plus : celle d'une copie récursive vers un dossier existant.
+
+### Extraction
+
+| Mesure | Valeur |
+|---|---|
+| Fichiers de transcription lus | 5 966 (dont 1 737 de sous-agents) |
+| Lignes lues | 3 167 178 |
+| Lignes à `tool_use` illisibles en JSON | 0 (les lignes sans `tool_use` ne sont pas décodées ni comptées) |
+| Appels `Bash` ou `PowerShell` | 215 661 |
+| Commandes distinctes (commande, outil) | 155 041 (155 037 `Bash`, 4 `PowerShell`) |
+| Appels sans cwd enregistré | 35 646 ; commandes distinctes sans cwd : 1 668 |
+| Commandes écartées du tirage (plus de 6 000 caractères) | 73 |
+| Commandes « probablement créatrices » / autres | 37 458 / 117 506 |
+
+`PowerShell` est quasi absent du corpus (4 commandes distinctes, aucune ne crée de dossier) : aucun taux ne peut être donné pour PowerShell. Le seul `New-Item -ItemType Directory` rencontré dans le complément passe par `powershell.exe -Command` depuis Bash. Dans l'échantillon, 2 commandes n'ont pas de cwd (sans effet sur le résultat : aucune n'est créatrice), 6 sont lancées en arrière-plan, 2 mentionnent moira (aucune ne crée de dossier).
+
+### Taux sur les 300 commandes
+
+`MESURÉ` (étiquetage statique, contrôlé sur 30 commandes par un second étiqueteur : 29 sur 30 d'accord). Répartition par classe : 273 `none`, 22 `named`, 4 `indirect`, 1 `unknown`, 0 `generator`. 26 commandes créent au moins un dossier (8,7 %, intervalle de Wilson à 95 % de 6,0 à 12,4 %) ; l'estimation pondérée sur la population est de 3,7 % des commandes distinctes (environ 5 700), puisque les 126 commandes de la strate « autres » n'en contiennent aucune.
+
+| Classe | Créations | Sélectionnées | Manquées | Taux manqué (IC 95 %) | Lecture stricte, manquées |
+|---|---|---|---|---|---|
+| `named` | 22 | 19 | 3 | 13,6 % (4,7 à 33,3) | 8 (36,4 %) |
+| `generator` | 0 | | | non mesurable | |
+| `indirect` | 4 | 0 | 4 | 100 % (51,0 à 100) | 4 |
+| `unknown` | 1 | | | non comptée (`npm run build` : le dossier dépend du script) | |
+| **Total** | **26** | **19** | **7** | **26,9 % (13,7 à 46,1)** | **12 (46,2 % ; 28,8 à 64,5)** |
+
+« Lecture stricte » : on retire des sélections celles qui ne tiennent qu'à la valeur d'une affectation (`VAR=/chemin/statique` puis `mkdir -p $VAR/sous`), 5 des 19 sélectionnées. Le § 6.2 ne dit pas si cette valeur est un jeton candidat : c'est le levier le plus fort de l'ensemble, de 27 % à 46 % de manque.
+
+### Complément par famille
+
+`MESURÉ` sur 96 commandes étiquetées (non représentatif ; 63 créent un dossier, dont 13 générateurs) :
+
+| Classe | Créations | Manquées | Taux manqué (IC 95 %) | Lecture stricte, manquées |
+|---|---|---|---|---|
+| `named` | 45 | 6 | 13,3 % (6,3 à 26,2) | 13 |
+| `generator` | 13 | 0 | 0 % (0 à 22,8) | 0 |
+| `indirect` | 5 | 5 | 100 % (56,6 à 100) | 5 |
+| **Total** | **63** | **11** | **17,5 % (10,0 à 28,6)** | **18 (28,6 %)** |
+
+Par famille de commande : `cp -r` 4 manquées sur 13 créations, installations et builds 5 sur 9, `unzip`/`tar -x` 1 sur 9, `New-Item`/`xcopy` 1 sur 1, `mkdir` 0 sur 5, `git clone` 0 sur 7, `git worktree add` 0 sur 8, `mktemp` 0 sur 11.
+
+### Raisons principales des manques
+
+- **`named` (9 manquées sur 67 créations, les deux tirages réunis, à titre indicatif)** :
+  - `cp -r src /tmp/mirror/` vers un dossier de destination qui existe déjà (6 cas) : le nouveau dossier est `/tmp/mirror/src`, enfant de la destination nommée, et n'est pas lui-même un candidat. Piste de réglage (`DÉDUIT`) : ajouter `destination/<dernier segment de la source>` aux candidats d'une copie récursive ;
+  - chemin construit avec une variable dynamique (3 cas) : boucle `for i in 0 1 2; do mkdir -p /path/to/dir$i; done`, variable composée à partir d'une autre (`A=$S/x`, `mkdir -p $A` avec `S` existant), nom daté dans un `powershell.exe -Command` (`...\backup-$DATE`). Aucun jeton statique ne désigne ces dossiers ; seule une résolution des affectations de la même commande en rattraperait une partie ;
+  - hors manque, 12 sélections sur 58 ne tiennent qu'à la valeur d'une affectation (voir la lecture stricte).
+- **`generator` (0 manquée sur 13)** : `T=$(mktemp -d)` puis `mkdir -p "$T/sous"`, ou `mktemp -d /tmp/prefixe-XXXXXX`, sont tous sélectionnés par la règle de zone. Ce résultat est un plafond : la sélection suppose qu'un seul nouveau dossier apparaît dans la zone pendant l'appel et qu'aucune fenêtre d'un autre scope ne la chevauche (§ 6.2 et 6.4), deux conditions que le texte de la commande ne permet pas de vérifier. La part de ces droits qui tomberait faute d'unicité, avec plusieurs sessions en parallèle, n'est pas mesurée ici.
+- **`indirect` (toutes manquées, 9 sur 9 les deux tirages réunis)** : `uv sync`, `bun install`, `cargo build` créent `.venv`, `node_modules`, `target` sous un dossier non nommé ou nommé seulement comme parent ; `tar -x` d'un membre `tests/x.ts` crée un sous-dossier que rien ne nomme. C'est le comportement voulu du § 6.5 du plan (« les créations indirectes ne sont pas attribuées »), mais ces dossiers existent souvent déjà : pour les 9, l'étiqueteur n'a pas pu dire s'ils préexistaient, donc le nombre de créations réelles est plus bas que celui compté ici.
+
+### Ce qui rend l'étiquetage peu fiable
+
+- Un seul étiqueteur sur l'échantillon complet ; le second avis ne porte que sur 30 commandes.
+- Peu de créations dans l'échantillon (26) : les intervalles sont larges (14 à 46 %) et une seule commande déplace le taux de près de 4 points.
+- La lecture statique ne sait pas si un dossier existait déjà (`mkdir -p`, `cp -r`, `uv sync`) ni si un script crée un dossier.
+- Les réglages de lecture ci-dessus (valeur d'affectation, destination de copie existante) changent le résultat de près de 20 points : ils doivent être tranchés en C1, le taux définitif étant recalculé là.
+- Le corpus vient d'un seul poste et d'un seul usage : beaucoup de dossiers miroirs sous `/tmp` et de worktrees ; PowerShell est quasi absent.
