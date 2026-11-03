@@ -237,3 +237,61 @@ Conséquences pour la tranche B :
 - un droit hors dépôt git, lié à la session (défaut du § 12.2 du plan), **survit à `--resume` et à `--continue` en `-p`** : l'identifiant ne change pas, donc la clé du droit reste valable tant que le droit n'est pas expiré ;
 - il **ne survit pas à `--fork-session`** : la session dupliquée porte un identifiant neuf, sans lien lisible avec l'ancien dans le payload. Un droit de session accordé avant le fork ne couvre pas la session forkée : c'est un refus fermé, pas une extension de droit ;
 - pour les reprises interactives la question reste ouverte (non mesurée) : supposer qu'elles gardent l'identifiant serait une déduction, pas une mesure.
+
+## 9. Inventaire plat des zones (tranche C)
+
+Le § 6.2 du plan demande, au Pre comme au Post de chaque appel Bash ou PowerShell, l'inventaire plat des enfants directs de chaque zone. Cette sonde mesure ce que cet inventaire coûte, pour fixer en C1 la méthode, les plafonds et le stockage. Code : [`probes/src/bin/inventory.rs`](../probes/src/bin/inventory.rs).
+
+`MESURÉ` le 2026-11-03, même poste que le début du document (Windows 11 Pro 10.0.26300, `rustc 1.94.0`), binaire `--release`, deux exécutions complètes l'une après l'autre sans autre charge lancée en parallèle. Commande : `probes/target/release/inventory.exe "%TEMP%" "%USERPROFILE%"` (20 exécutions par mesure, option `--runs N`). Les deux dossiers donnés en argument sont décrits par rôle : `%TEMP%` (28 181 entrées, dossier vivant, 28 179 à 28 181 selon l'exécution) et la racine du profil utilisateur (111 entrées). Les tableaux donnent « exécution 1 / exécution 2 ». Une énumération non chronométrée précède chaque série : les mesures sont à cache chaud, pas à froid.
+
+Méthodes comparées, chacune rendant par enfant nom, identité, attributs et date de création :
+- **A0** : `std::fs::read_dir`, attributs et date de création pris dans l'entrée de répertoire (aucun appel de plus). Aucune identité : plancher de coût, pas une méthode utilisable ;
+- **A** : A0 plus, par enfant, `CreateFileW` (`FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, accès 0) et `GetFileInformationByHandle` pour l'identité ;
+- **B** : une poignée sur le dossier, `GetFileInformationByHandleEx` avec `FileIdExtdDirectoryInfo` en boucle, tampon de 64 Kio (« B 64K ») ou de 1 Mio (« B 1M »). L'identité est le `FileId` de 128 bits.
+
+Dossiers synthétiques : sous un dossier neuf de `%TEMP%` propre à la sonde, 1 000, 10 000 et 100 000 fichiers vides (dont 20 noms non ASCII et 5 noms de 200 caractères par ensemble) et 1 000 sous-dossiers vides. Le nettoyage retire ce seul arbre, enfant par enfant (`remove_file`, `remove_dir`, jamais récursif, jamais à travers un reparse point), et la sonde sort en code 1 en affichant les restes s'il en reste. Les deux exécutions ont rendu le code 0 et aucun dossier `moira-inventory-*` ne restait dans `%TEMP%` (`MESURÉ` : `ls "$TEMP" | grep -c moira-inventory` donne `0`).
+
+### Énumération (ms ; p50 / p95 / max)
+
+| Dossier | Entrées | A0 `read_dir` | A `read_dir` + ouverture | B 64K | B 1M |
+|---|---|---|---|---|---|
+| profil, racine | 111 | 0,07 / 0,07 / 0,10 ; 0,07 / 0,09 / 0,10 | 1,81 / 2,95 / 2,95 ; 2,62 / 3,42 / 3,76 | 0,06 / 0,09 / 0,10 ; 0,09 / 0,13 / 0,16 | 0,06 / 0,07 / 0,09 ; 0,10 / 0,12 / 0,17 |
+| `%TEMP%` | 28 181 | 14,35 / 17,77 / 17,86 ; 14,47 / 15,53 / 19,50 | 958 / 1 155 / 1 303 ; 955 / 1 006 / 1 024 | 11,76 / 13,04 / 13,67 ; 11,92 / 14,34 / 14,98 | 11,95 / 12,37 / 12,65 ; 12,53 / 17,16 / 17,52 |
+| synthétique | 1 000 fichiers | 0,49 / 0,62 / 0,67 ; 0,59 / 0,67 / 0,72 | 17,25 / 20,44 / 34,15 ; 17,02 / 21,99 / 30,64 | 0,25 / 0,29 / 0,30 ; 0,24 / 0,33 / 0,36 | 0,24 / 0,27 / 0,33 ; 0,25 / 0,32 / 0,37 |
+| synthétique | 10 000 fichiers | 4,75 / 15,11 / 22,16 ; 3,79 / 3,98 / 4,00 | 208,7 / 240,9 / 447,8 ; 190,1 / 225,2 / 328,3 | 2,60 / 3,44 / 3,49 ; 2,51 / 2,89 / 2,92 | 3,62 / 3,75 / 3,78 ; 2,59 / 2,69 / 2,72 |
+| synthétique | 100 000 fichiers | 38,46 / 45,32 / 47,12 ; 35,87 / 44,78 / 44,96 | 3 660 / 4 245 / 4 282 ; 3 488 / 3 629 / 4 252 | 29,25 / 35,40 / 79,96 ; 24,28 / 34,68 / 34,89 | 25,49 / 28,22 / 29,72 ; 24,90 / 34,48 / 34,67 |
+| synthétique | 1 000 sous-dossiers | 0,37 / 0,42 / 0,44 ; 0,32 / 0,41 / 0,48 | 22,98 / 51,27 / 56,91 ; 21,01 / 24,42 / 30,04 | 0,19 / 0,23 / 0,28 ; 0,18 / 0,25 / 0,30 | 0,20 / 0,26 / 0,27 ; 0,22 / 0,30 / 0,31 |
+
+Coût par entrée au p50 (exécution 2) : A0 de 0,32 à 0,61 µs, **A de 17 à 35 µs**, B de 0,18 à 0,90 µs (0,25 µs sur 100 000 fichiers ; les valeurs hautes sont celles de la racine du profil, 111 entrées, où le coût fixe de l'ouverture domine).
+
+Contrôle de concordance : sur les cinq dossiers synthétiques et la racine du profil, A et B rendent les mêmes noms avec la même identité, les mêmes attributs et la même date de création (`MESURÉ`, `field_mismatch=0`, aucun nom présent d'un côté seulement). Sur `%TEMP%`, mêmes noms des deux côtés, un seul champ différent, au moment où A a signalé une erreur d'ouverture sur un enfant (`errs=1` dans les deux exécutions) : A y rend l'identité 0 là où B rend le `FileId` (`DÉDUIT` : l'erreur et l'écart sont uniques et coïncident ; le code d'erreur n'est pas relevé).
+
+### Stockage et différence (SQLite `journal_mode=WAL`, `synchronous=OFF`)
+
+L'inventaire est celui du dossier synthétique de 10 000 ou de 100 000 fichiers, énuméré par B. Les temps d'écriture et de lecture incluent l'ouverture de la base et les deux `PRAGMA`, puisqu'un processus `moira hook` repart de zéro à chaque événement. Deux dispositions : `rows` (une ligne par entrée : identité en BLOB de 16 octets, nom, attributs, date de création, sans index) et `blob` (une ligne par inventaire : suite binaire compacte de `FileId` 16 o + attributs 4 o + création 8 o + longueur du nom 2 o + nom UTF-8). Taille en Kio : à l'écriture, base plus WAL avant fermeture ; à la lecture, base seule après fermeture du dernier écrivain (le WAL est alors vidé). La différence compare l'inventaire à lui-même augmenté de 1 % d'entrées ajoutées, par table de hachage sur l'identité (elle a retrouvé 100 puis 1 000 ajouts, aucun retrait, aucune modification). Valeurs « exécution 1 / exécution 2 ».
+
+| Entrées | Disposition | Opération | p50 (ms) | p95 (ms) | Taille (Kio) |
+|---|---|---|---|---|---|
+| 10 000 | rows | écriture | 6,21 / 7,42 | 7,62 / 8,14 | 478 |
+| 10 000 | rows | lecture | 2,88 / 3,07 | 3,59 / 3,81 | 464 |
+| 10 000 | blob | écriture | 3,97 / 4,52 | 5,10 / 4,98 | 430 |
+| 10 000 | blob | lecture | 1,18 / 1,49 | 1,66 / 1,88 | 412 |
+| 10 000 | hachage | différence | 0,32 / 0,43 | 0,41 / 0,50 | |
+| 100 000 | rows | écriture | 44,28 / 46,07 | 60,28 / 54,04 | 9 347 |
+| 100 000 | rows | lecture | 20,16 / 17,38 | 25,92 / 19,09 | 4 656 |
+| 100 000 | blob | écriture | 18,38 / 18,88 | 20,63 / 23,83 | 8 075 |
+| 100 000 | blob | lecture | 6,06 / 6,34 | 7,27 / 16,38 | 4 020 |
+| 100 000 | hachage | différence | 8,41 / 6,70 | 9,02 / 11,83 | |
+
+### Conséquences pour C1
+
+- **Méthode : B.** À 100 000 entrées, A coûte de 3,5 à 3,7 s (p50) contre 25 ms pour B, soit un facteur d'environ 140 ; sur `%TEMP%`, A coûte 0,96 s par énumération, soit deux secondes par appel Bash avec le Pre et le Post, contre 12 ms. A0, seul comparable à B en coût (1,2 à 1,5 fois), ne donne pas l'identité : il ne sert à rien pour l'inventaire. L'identité de B est le `FileId` de 128 bits, qui concorde avec celui de A sur ce volume NTFS ;
+- **Tampon : 64 Kio suffit.** Les p50 de B 64K et B 1M sont indiscernables à chaque taille (dans le bruit entre les deux exécutions). La boucle s'arrête sur `ERROR_NO_MORE_FILES` ;
+- **Linéarité.** B coûte environ 0,25 µs par entrée de 1 000 à 100 000 entrées (`MESURÉ`), le temps d'énumération est donc borné par un plafond d'entrées (`DÉDUIT`). Une erreur d'énumération sur un dossier (accès refusé, volume sans `FileIdExtdDirectoryInfo`) doit rendre la zone incertaine, jamais un inventaire partiel présenté comme complet ;
+- **Plafonds proposés (`DÉDUIT` de la linéarité, valeurs à confirmer par l'opérateur car le budget de latence n'est pas mesuré ici).** 100 000 entrées par zone (25 ms d'énumération) et 200 000 entrées par appel, zones cumulées (50 ms). Au-delà, la boucle s'arrête au plafond (le coût reste borné) et la zone passe à l'état incertain, pour ne jamais accorder de droit sur la foi d'un inventaire tronqué. Le plus gros dossier réel relevé, `%TEMP%`, a 28 181 entrées, soit environ le quart du plafond par zone ;
+- **Stockage : une ligne par inventaire et par zone (disposition `blob`)**, dans `windows.db` à côté de la fenêtre qu'il accompagne : le Pre écrit, le Post lit puis supprime. À 100 000 entrées, `blob` écrit 2,4 fois plus vite (18,4 contre 44,3 ms, p50 de l'exécution 1), lit 3,3 fois plus vite (6,1 contre 20,2 ms) et pèse 14 % de moins une fois le WAL vidé (4 020 contre 4 656 Kio) que `rows`. Environ 40 octets par entrée. Non mesuré : une requête SQL de différence sur `rows` (ce serait son seul avantage, avec la lecture partielle) ;
+- **Différence : table de hachage en mémoire sur l'identité**, de 0,3 à 0,4 ms à 10 000 entrées et de 6,7 à 8,4 ms à 100 000 (p50) ;
+- **Latence ajoutée sur `%TEMP%` (28 181 entrées), `DÉDUIT`** par interpolation linéaire entre les mesures de 10 000 et de 100 000 entrées, la taille de 28 181 n'ayant pas été mesurée : Pre d'environ 12 ms (énumération B, mesurée) plus 6 à 7 ms (écriture `blob`), soit près de 18 à 19 ms ; Post d'environ 12 ms plus 2 à 3 ms (lecture) plus 1 à 2 ms (différence), soit près de 16 ms. La racine du profil (111 entrées) ajoute moins de 1 ms à chaque événement (énumération de 0,1 ms). Ces coûts s'ajoutent aux 11 à 13 ms (p50) du processus `moira hook` lui-même (voir [`measures.md`](measures.md)) et au parcours récursif des candidats, non mesuré ici ;
+- **Variance.** Les deux exécutions concordent à quelques dizaines de pour cent près sur les p95 et les maxima (un maximum isolé à 80 ms pour B 64K sur 100 000 entrées, exécution 1, contre 30 à 35 ms ailleurs) ; ordres de grandeur et classement des méthodes sont identiques. Le dossier `%TEMP%`, vivant, a varié de deux entrées pendant la mesure : la sonde les compte comme observées, sans plantage.
+
+Non mesuré : cache froid, antivirus actif pendant l'énumération (les fichiers synthétiques venaient d'être créés par le même processus), volume amovible ou réseau, ReFS (le `FileId` de 128 bits y est réellement plus large que l'indice de 64 bits de A), dossier modifié pendant l'énumération en charge, zones de plus de 100 000 entrées, taille de 28 181 entrées pour le stockage.

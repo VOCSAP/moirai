@@ -5,3 +5,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+] }
