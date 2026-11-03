@@ -260,12 +260,15 @@ pub fn open(p: &WinPath) -> Result<Resolved, MoiraError> {
     open_inner(p, false)
 }
 
-/// Opens a drive root and returns `None` when its volume is not a fixed local
-/// disk, by the same reading of the handle that [`open`] refuses on. A fixed
+/// Opens a drive root and returns `None` when its volume is not NTFS on a fixed
+/// local disk, by the same reading of the handle that [`open`] refuses on:
+/// nothing on such a volume can be resolved, so its root needs no protection.
+/// Virtual drives such as a cloud-sync mount report a fixed FAT32 volume. A
 /// volume that fails any other check is an error.
 pub fn open_if_fixed(root: &WinPath) -> Result<Option<Resolved>, MoiraError> {
     let h = open_handle(root, FILE_READ_ATTRIBUTES)?;
-    if drive_type_of_handle(&h, root)? != DRIVE_FIXED {
+    let drive_type = drive_type_of_handle(&h, root)?;
+    if drive_type != DRIVE_FIXED || FsKind::classify(&fs_name_of(&h, root)?, drive_type).is_none() {
         return Ok(None);
     }
     resolve_open(&h, root).map(Some)
