@@ -80,7 +80,36 @@ fn hook(rig: &Rig, event: &str, tool_use_id: &str) -> Duration {
 /// One `moira hook` launch by `CreateProcess`, payload on stdin; the time
 /// includes writing it.
 fn hook_on(rig: &Rig, event: &str, tool_use_id: &str, file: &Path) -> Duration {
-    let payload = write_payload(rig, event, tool_use_id, file);
+    launch_hook(rig, event, &write_payload(rig, event, tool_use_id, file))
+}
+
+/// A hook payload of a `Bash` call, as Claude Code sends it.
+fn bash_payload(rig: &Rig, event: &str, tool_use_id: &str, command: &str) -> String {
+    let mut p = serde_json::json!({
+        "session_id": SESSION,
+        "transcript_path": rig.root.join("transcript.jsonl").to_str(),
+        "cwd": rig.work.to_str(),
+        "permission_mode": "acceptEdits",
+        "hook_event_name": event,
+        "tool_name": "Bash",
+        "tool_use_id": tool_use_id,
+        "tool_input": {"command": command, "description": "Run the command"},
+    });
+    if event == "PostToolUse" {
+        p["tool_response"] = serde_json::json!({"stdout": "", "stderr": "", "interrupted": false, "isImage": false});
+    }
+    p.to_string()
+}
+
+/// The Pre and the Post of one `Bash` call, `effect` running between them;
+/// the time is the two launches together.
+fn bash_call(rig: &Rig, tool_use_id: &str, command: &str, effect: impl FnOnce()) -> Duration {
+    let pre = launch_hook(rig, "PreToolUse", &bash_payload(rig, "PreToolUse", tool_use_id, command));
+    effect();
+    pre + launch_hook(rig, "PostToolUse", &bash_payload(rig, "PostToolUse", tool_use_id, command))
+}
+
+fn launch_hook(rig: &Rig, event: &str, payload: &str) -> Duration {
     let mut c = command(rig);
     c.args(["hook", event]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let t = Instant::now();
@@ -141,6 +170,27 @@ const HOOK_PRE: &str = "`hook PreToolUse`, Write payload";
 const HOOK_POST: &str = "`hook PostToolUse`, Write payload";
 const HOOK_POST_GRANT: &str = "`hook PostToolUse`, Write that created a folder (right granted)";
 const HOOK_POST_RENEW: &str = "`hook PostToolUse`, Write of a new file in a folder with a valid right (right renewed)";
+const PAIR_WRITE: &str = "`hook` Pre + Post, Write payload, nothing changed";
+const PAIR_BASH_NONE: &str = "`hook` Pre + Post, Bash payload naming no candidate (`ls`)";
+const PAIR_BASH_ONE: &str = "`hook` Pre + Post, Bash payload naming 1 candidate, not created";
+const PAIR_BASH_TEN: &str = "`hook` Pre + Post, Bash payload naming 10 candidates, none created";
+const PAIR_BASH_GRANT: &str = "`hook` Pre + Post, Bash `mkdir` that created a folder (right granted)";
+const TARGET_BASH_MS: f64 = 40.0;
+
+/// What the Pre + Post rows say about the 40 ms target of a Bash call that names no candidate.
+fn bash_paragraph(rows: &[Row]) -> String {
+    let (none, write) = (row(rows, PAIR_BASH_NONE), row(rows, PAIR_WRITE));
+    let verdict = if over(none.p50, TARGET_BASH_MS) { "**La cible n'est pas tenue.**" } else { "**La cible est tenue.**" };
+    format!(
+        "{verdict} Pour un appel Bash qui ne nomme aucun candidat, le Pre et le Post réunis coûtent {} ms (p50) et {} ms (p95), \
+         contre {TARGET_BASH_MS} ms visés au p50 ; un Write dont rien ne change coûte {} ms (p50) et {} ms (p95) dans la même \
+         génération de mesures.",
+        ms(none.p50),
+        ms(none.p95),
+        ms(write.p50),
+        ms(write.p95)
+    )
+}
 /// The `rm` rows of 10 files, with how the paragraph names each.
 const RM_10: [(&str, &str); 3] = [
     ("`rm`, deletion mode, 10 files, beside the parent", "en mode suppression, à côté du parent"),
@@ -310,6 +360,31 @@ fn launch_times() {
     assert!(seen > 0, "the sampled Posts renewed the right of their folder");
     drop(db);
 
+    let mut pair_n = 0u32;
+    let mut next_id = |tag: &str| {
+        pair_n += 1;
+        format!("toolu_{tag}_{pair_n}")
+    };
+    rows.push(sample(PAIR_WRITE, || {
+        let id = next_id("pw");
+        hook(&rig, "PreToolUse", &id) + hook(&rig, "PostToolUse", &id)
+    }));
+    rows.push(sample(PAIR_BASH_NONE, || bash_call(&rig, &next_id("pn"), "ls", || {})));
+    rows.push(sample(PAIR_BASH_ONE, || bash_call(&rig, &next_id("p1"), "mkdir out", || {})));
+    let ten = "mkdir c0 c1 c2 c3 c4 c5 c6 c7 c8 c9";
+    rows.push(sample(PAIR_BASH_TEN, || bash_call(&rig, &next_id("p10"), ten, || {})));
+    let hooked = |rig: &Rig| run(rig, &[os("ls")]).1.lines().filter(|l| l.contains("\thook\t")).count();
+    let before = hooked(&rig);
+    let mut made = 0u32;
+    rows.push(sample(PAIR_BASH_GRANT, || {
+        made += 1;
+        let dir = rig.plain.join(format!("bash-made-{made}"));
+        bash_call(&rig, &next_id("pg"), &format!("mkdir '{}'", dir.to_str().unwrap().replace('\\', "/")), || {
+            std::fs::create_dir(&dir).unwrap();
+        })
+    }));
+    assert_eq!(hooked(&rig) - before, LAUNCHES, "every sampled Bash Post granted its folder");
+
     let mut doc = String::from(
         "# Mesures de lancement\n\n\
          Produit par `tests/measures.rs` (test ignoré), sur le binaire de release compilé avec `test-hooks`. \
@@ -321,11 +396,17 @@ fn launch_times() {
          fenêtre qu'un `PreToolUse` non mesuré vient d'ouvrir. La ligne « right granted » mesure un `PostToolUse` \
          qui constate la création d'un dossier et inscrit le droit dans `moira.db` ; la ligne « right renewed » \
          mesure un `PostToolUse` qui constate un nouveau fichier dans un dossier déjà couvert par un droit valide \
-         et en prolonge l'échéance dans `moira.db`.\n\n\
+         et en prolonge l'échéance dans `moira.db`. Les lignes « Pre + Post » additionnent deux lancements : un `Write` \
+         dont rien ne change, puis un appel `Bash` (charge utile de moins de 1 Ko, `cwd` dans une zone en mode \
+         `created`) qui ne nomme aucun candidat (`ls`), en nomme un (`mkdir out`) ou dix, sans que le harnais crée \
+         quoi que ce soit entre le Pre et le Post, et un `mkdir` dont le dossier est créé entre les deux, ce qui \
+         inscrit un droit.\n\n\
          Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution \
          du scope, moins de 25 ms avec la table `sessions`.\n\n",
     );
     doc.push_str(&target_paragraph(&rows));
+    doc.push_str("\n\n");
+    doc.push_str(&bash_paragraph(&rows));
     doc.push_str("\n\n| Cas | p50 (ms) | p95 (ms) |\n|---|---|---|\n");
     for r in &rows {
         doc.push_str(&format!("| {} | {} | {} |\n", r.name, ms(r.p50), ms(r.p95)));

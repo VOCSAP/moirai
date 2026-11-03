@@ -1,5 +1,6 @@
 //! `moira hook <event>`: the observer. It reads the hook payload on stdin and
-//! keeps the windows of the file-writing tools in the windows database. It
+//! keeps the windows of the file-writing tools and of the shell tools in the
+//! windows database. It
 //! never refuses a call and writes nothing on stdout: Claude Code reads a
 //! non-zero exit code or output as a decision, so a failure is one line on
 //! stderr and the exit code stays 0. The main database is written only by a
@@ -8,16 +9,22 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::acquire::{self, Decision, Snapshot};
+use crate::caller::Env;
+use crate::candidates::{self, Expansions, Role, ShellKind};
 use crate::cli::{Context, Failure};
 use crate::config;
 use crate::error::{escape, Code, MoiraError};
+use crate::identity::Identity;
+use crate::path::{self, WinPath};
+use crate::paths::Dirs;
 use crate::protect::ProtectSet;
 use crate::guards;
-use crate::registry::{Journal, Origin, Registry, Renewal, Right};
+use crate::registry::{Journal, Observation, Origin, Registry, Renewal, Right};
 use crate::scope::{self, GitProgram};
 use crate::windows::{self, NewWindow, Post, State, Window, WindowStore};
 
@@ -33,6 +40,63 @@ const EVENTS: [&str; 8] = [
 ];
 
 const WRITE_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// What the Pre and the Post of one shell call may spend together on candidates.
+const CALL_BUDGET: Duration = Duration::from_millis(500);
+
+/// What a shell window stores: the candidates the Pre could read, and the time it used.
+#[derive(Serialize, Deserialize)]
+struct ShellWindow {
+    spent_ms: u64,
+    candidates: Vec<Marked>,
+}
+
+/// A candidate as the Pre noted it, with the role its command gives it.
+#[derive(Serialize, Deserialize)]
+struct Marked {
+    role: Role,
+    snap: Snapshot,
+}
+
+/// Test builds only: `hook_remote_drive:<letter>` reads that drive as a network drive.
+fn remote(fault: Option<&str>, path: &str) -> bool {
+    let injected = crate::fault_arg!(fault, "hook_remote_drive:")
+        .is_some_and(|l| path.get(..1).is_some_and(|d| d.eq_ignore_ascii_case(l)));
+    injected || acquire::on_remote_drive(path)
+}
+
+/// Test builds only: `hook_slow_candidate:<ms>` makes each candidate take that long.
+fn slow(fault: Option<&str>) {
+    if let Some(ms) = crate::fault_arg!(fault, "hook_slow_candidate:").and_then(|n| n.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// The time left for the candidates of one call. The fault `hook_budget_spent:<n>`
+/// (test builds) reads as spent once `n` candidates are done.
+struct Budget {
+    started: Instant,
+    allowed: Duration,
+    after: Option<usize>,
+}
+
+impl Budget {
+    fn new(fault: Option<&str>, started: Instant, already_spent_ms: u64) -> Budget {
+        Budget {
+            started,
+            allowed: CALL_BUDGET.saturating_sub(Duration::from_millis(already_spent_ms)),
+            after: crate::fault_arg!(fault, "hook_budget_spent:").and_then(|n| n.parse().ok()),
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.started + self.allowed
+    }
+
+    fn spent(&self, done: usize) -> bool {
+        self.after.is_some_and(|n| done >= n) || self.started.elapsed() >= self.allowed
+    }
+}
 
 const STDIN_CAP: u64 = 16 * 1024 * 1024;
 
@@ -90,6 +154,7 @@ fn read_stdin() -> Result<Vec<u8>, MoiraError> {
 
 /// Applies one event. Anything the payload gets wrong is an error and records nothing.
 pub fn handle(ctx: &Context, event: &str, input: &[u8]) -> Result<(), MoiraError> {
+    let started = Instant::now();
     if !EVENTS.contains(&event) {
         return Err(rejected(format!("unknown event {}", escape(event))));
     }
@@ -101,17 +166,19 @@ pub fn handle(ctx: &Context, event: &str, input: &[u8]) -> Result<(), MoiraError
     let session = scope::payload_session(bounded("session_id", p.session_id.as_deref().unwrap_or_default())?)?;
     let now = ctx.now;
     match event {
-        "PreToolUse" => open(ctx, &p, &session),
+        "PreToolUse" => open(ctx, &p, &session, started),
         "PostToolUse" | "PostToolUseFailure" => {
-            let (true, Some(id)) = (writes(&p), p.tool_use_id.as_deref()) else { return Ok(()) };
+            let (true, Some(id)) = (writes(&p) || shell_of(&p).is_some(), p.tool_use_id.as_deref()) else { return Ok(()) };
             let id = bounded("tool_use_id", id)?;
             let agent = agent_of(&p)?;
+            let shell = shell_of(&p);
             let failed = event == "PostToolUseFailure"
                 || p.tool_response
                     .as_ref()
                     .and_then(|r| r.get("error"))
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|e| !e.is_empty());
+                    .is_some_and(|e| !e.is_empty())
+                || (shell.is_some() && (background(&p) || interrupted(&p)));
             let Some(mut store) = existing_store(ctx)? else { return Ok(()) };
             let closed = store.close_window(
                 &Post {
@@ -127,6 +194,7 @@ pub fn handle(ctx: &Context, event: &str, input: &[u8]) -> Result<(), MoiraError
                 return Ok(());
             }
             match store.window(&session, id, now)? {
+                Some(w) if w.state == State::Closed && shell.is_some() => grant_shell(ctx, &p, &session, &w, started),
                 Some(w) if w.state == State::Closed => grant(ctx, &p, &session, &w),
                 _ => Ok(()),
             }
@@ -182,8 +250,44 @@ fn writes(p: &Payload) -> bool {
     p.tool_name.as_deref().is_some_and(|t| WRITE_TOOLS.contains(&t))
 }
 
-fn open(ctx: &Context, p: &Payload, session: &str) -> Result<(), MoiraError> {
-    if !writes(p) {
+fn shell_of(p: &Payload) -> Option<ShellKind> {
+    match p.tool_name.as_deref() {
+        Some("Bash") => Some(ShellKind::Bash),
+        Some("PowerShell") => Some(ShellKind::PowerShell),
+        _ => None,
+    }
+}
+
+/// The call runs detached from its Post: nothing it does can be tied to the call.
+fn background(p: &Payload) -> bool {
+    let input = p.tool_input.as_ref();
+    let flagged = input.and_then(|i| i.get("run_in_background")).and_then(serde_json::Value::as_bool) == Some(true);
+    flagged
+        || [input, p.tool_response.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|v| v.get("backgroundTaskId").is_some_and(|id| !id.is_null()))
+}
+
+fn interrupted(p: &Payload) -> bool {
+    p.tool_response.as_ref().and_then(|r| r.get("interrupted")).and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+/// The only environment values a command may expand to.
+fn expansions(env: &Env) -> Expansions {
+    let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(str::to_string);
+    Expansions {
+        home: get("HOME").or_else(|| get("USERPROFILE")),
+        temp: get("TEMP"),
+        tmp: get("TMP"),
+        tmpdir: get("TMPDIR"),
+        userprofile: get("USERPROFILE"),
+    }
+}
+
+fn open(ctx: &Context, p: &Payload, session: &str, started: Instant) -> Result<(), MoiraError> {
+    let shell = shell_of(p);
+    if !writes(p) && shell.is_none() {
         return Ok(());
     }
     let id = p.tool_use_id.as_deref().filter(|i| !i.is_empty()).ok_or_else(|| rejected("the payload has no tool_use_id"))?;
@@ -195,8 +299,13 @@ fn open(ctx: &Context, p: &Payload, session: &str) -> Result<(), MoiraError> {
     if !dirs.db_dir.is_dir() {
         return Err(MoiraError::new(Code::Db, "no moira data folder yet: nothing is recorded"));
     }
-    let snapshot = serde_json::to_string(&acquire::snapshot(declared_path(p)?, acquire::now_filetime())?)
-        .map_err(|e| rejected(format!("cannot record the snapshot: {e}")))?;
+    let snapshot = match shell {
+        Some(kind) => shell_snapshot(ctx, p, kind, cwd, started)?,
+        None => Some(
+            serde_json::to_string(&acquire::snapshot(declared_path(p)?, acquire::now_filetime())?)
+                .map_err(|e| rejected(format!("cannot record the snapshot: {e}")))?,
+        ),
+    };
     WindowStore::open(&dirs.db_dir)?.open_window(
         &NewWindow {
             session_id: session,
@@ -204,10 +313,56 @@ fn open(ctx: &Context, p: &Payload, session: &str) -> Result<(), MoiraError> {
             tool_name: p.tool_name.as_deref().unwrap_or_default(),
             agent_id: agent,
             cwd,
-            snapshot: Some(&snapshot),
+            snapshot: snapshot.as_deref(),
         },
         ctx.now,
     )
+}
+
+/// The Pre reading of a shell call: the candidates its command names, each
+/// noted as a write tool's target is. `None` when there is nothing to look at:
+/// a background call, a command that names nothing, or no candidate readable.
+/// Candidates past the time budget are not read, so they grant nothing.
+fn shell_snapshot(
+    ctx: &Context,
+    p: &Payload,
+    kind: ShellKind,
+    cwd: &str,
+    started: Instant,
+) -> Result<Option<String>, MoiraError> {
+    if background(p) {
+        return Ok(None);
+    }
+    let Some(command) = p.tool_input.as_ref().and_then(|i| i.get("command")).and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let Ok(base) = path::normalize(cwd, Path::new(r"C:\")) else { return Ok(None) };
+    let budget = Budget::new(ctx.fault.as_deref(), started, 0);
+    let named = candidates::candidates_within(command, kind, base.as_str(), &expansions(&ctx.env), Some(budget.deadline()));
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let opened = acquire::now_filetime();
+    let mut read = Vec::new();
+    for (n, c) in named.iter().enumerate() {
+        if budget.spent(n) {
+            break;
+        }
+        if remote(ctx.fault.as_deref(), &c.path) {
+            continue;
+        }
+        if let Ok(snap) = acquire::snapshot(&c.path, opened) {
+            read.push(Marked { role: c.role, snap });
+        }
+        slow(ctx.fault.as_deref());
+    }
+    if read.is_empty() {
+        return Ok(None);
+    }
+    let spent_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    serde_json::to_string(&ShellWindow { spent_ms, candidates: read })
+        .map(Some)
+        .map_err(|e| rejected(format!("cannot record the snapshot: {e}")))
 }
 
 /// The path the tool declares: `notebook_path` for a notebook, `file_path` otherwise.
@@ -233,7 +388,61 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
     if decision == Decision::Nothing {
         return Ok(());
     }
+    let (cwd, dirs) = post_scope(ctx, p, w)?;
+    let (holder, ids) = acquire::holder_chain(&snap)?;
+    apply(ctx, session, &cwd, &dirs, &[Observed { snap, decision, holder, ids }])
+}
 
+/// The shell counterpart of [`grant`]: every candidate the Pre noted is
+/// measured, within the budget, and those that changed are applied together.
+/// A candidate that cannot be read again is dropped without an error.
+fn grant_shell(ctx: &Context, p: &Payload, session: &str, w: &Window, started: Instant) -> Result<(), MoiraError> {
+    let Some(text) = w.snapshot.as_deref() else { return Ok(()) };
+    let window: ShellWindow = serde_json::from_str(text).map_err(|_| rejected("the snapshot of the window is unreadable"))?;
+    let budget = Budget::new(ctx.fault.as_deref(), started, window.spent_ms);
+    let mut changed = Vec::new();
+    for (n, Marked { role, snap }) in window.candidates.into_iter().enumerate() {
+        if budget.spent(n) {
+            break;
+        }
+        let measured = acquire::measure_candidate(&snap);
+        slow(ctx.fault.as_deref());
+        let Ok(after) = measured else { continue };
+        let decision = acquire::decide_candidate(&snap, &after, role);
+        if decision != Decision::Nothing {
+            changed.push((snap, decision, after.folder));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let (cwd, dirs) = post_scope(ctx, p, w)?;
+    let observed: Vec<Observed> = changed
+        .into_iter()
+        .filter_map(|(snap, decision, folder)| {
+            let (holder, ids) = acquire::candidate_chain(&snap, folder).ok()?;
+            Some(Observed { snap, decision, holder, ids })
+        })
+        .collect();
+    if observed.is_empty() {
+        return Ok(());
+    }
+    apply(ctx, session, &cwd, &dirs, &observed)
+}
+
+/// A change the disk showed between a Pre and its Post: the file or candidate
+/// it concerns, what it gives, and the identities of the folder it sits in
+/// (the candidate itself when it is a folder) and of that folder's ancestors.
+struct Observed {
+    snap: Snapshot,
+    decision: Decision,
+    holder: WinPath,
+    ids: Vec<Identity>,
+}
+
+/// What a Post must check before it may write: it names the folder of its Pre,
+/// and the main database exists.
+fn post_scope(ctx: &Context, p: &Payload, w: &Window) -> Result<(PathBuf, Dirs), MoiraError> {
     let cwd = p.cwd.as_deref().ok_or_else(|| rejected("the Post has no cwd; no right is granted"))?;
     if !crate::input_chain::same_components(cwd, &w.cwd) {
         return Err(rejected("the Post names another folder than its Pre; no right is granted"));
@@ -244,86 +453,111 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
     if !dirs.db_file().is_file() {
         return Err(MoiraError::new(Code::Db, "no moira database yet: no right is granted"));
     }
-    let (holder, ids) = acquire::holder_chain(&snap)?;
-    let holder = holder.as_str();
+    Ok((cwd, dirs))
+}
+
+/// Turns the changes of one Post into the rights they earn and into the
+/// renewal of the rights covering them. Nothing is written to the main
+/// database before one of the two is known; the session is committed first,
+/// and everything goes under the scope the commit returns, in one transaction.
+fn apply(ctx: &Context, session: &str, cwd: &Path, dirs: &Dirs, observed: &[Observed]) -> Result<(), MoiraError> {
     let seen = Registry::open_read_only(&dirs.db_dir)?;
     seen.check_clock(ctx.now)?;
-    let loaded = config::load_read_only(ctx.folders, &dirs, &seen)?;
+    let loaded = config::load_read_only(ctx.folders, dirs, &seen)?;
     let policy = loaded.rights;
-    let protect = ProtectSet::build(&loaded, &seen, &dirs)?;
+    let protect = ProtectSet::build(&loaded, &seen, dirs)?;
     let revocations = seen.revocations()?;
     let rights = seen.rights()?;
-    let renewable = guards::covering_revocation(&revocations, &ids, holder, &|_| false).is_none()
-        && ctx.now >= seen.max_now()?;
-    let covered = |scope: Option<&str>| {
-        renewable
-            && rights
-                .iter()
-                .any(|r| {
-                    r.expires_at > ctx.now
-                        && ids.contains(&r.identity)
-                        && scope.is_none_or(|s| r.scope == s)
-                        && (policy.renew_grant || r.origin != Origin::Grant)
-                })
+    let clock_ok = ctx.now >= seen.max_now()?;
+    let covered = |o: &Observed, scope: Option<&str>| {
+        clock_ok
+            && guards::covering_revocation(&revocations, &o.ids, o.holder.as_str(), &|_| false).is_none()
+            && rights.iter().any(|r| {
+                r.expires_at > ctx.now
+                    && o.ids.contains(&r.identity)
+                    && scope.is_none_or(|s| r.scope == s)
+                    && (policy.renew_grant || r.origin != Origin::Grant)
+            })
     };
-    if acquire::resolve_unit(&decision, &loaded, &protect, &revocations)?.is_none() && !covered(None) {
+    let mut any = false;
+    for o in observed {
+        if acquire::resolve_unit(&o.decision, &loaded, &protect, &revocations)?.is_some() || covered(o, None) {
+            any = true;
+            break;
+        }
+    }
+    if !any {
         return Ok(());
     }
     // Everything the write below would refuse is refused here, on a read-only
     // connection: the scope is resolved but not recorded, and its repository
     // is protected as it will be once recorded.
-    let resolved = scope::resolve_payload(&seen, session, &cwd, &ctx.env, &GitProgram::system)?;
-    let protect = ProtectSet::build_with(&loaded, &seen, &dirs, resolved.unrecorded())?;
-    let earns = match acquire::resolve_unit(&decision, &loaded, &protect, &revocations)? {
-        Some(unit) => !seen.rights_of(&unit.identity)?.iter().any(|r| r.scope == resolved.key),
-        None => false,
-    };
-    if !earns && !covered(Some(&resolved.key)) {
+    let resolved = scope::resolve_payload(&seen, session, cwd, &ctx.env, &GitProgram::system)?;
+    let protect = ProtectSet::build_with(&loaded, &seen, dirs, resolved.unrecorded())?;
+    let mut earns = Vec::with_capacity(observed.len());
+    for o in observed {
+        earns.push(match acquire::resolve_unit(&o.decision, &loaded, &protect, &revocations)? {
+            Some(unit) => !seen.rights_of(&unit.identity)?.iter().any(|r| r.scope == resolved.key),
+            None => false,
+        });
+    }
+    if !earns.iter().any(|e| *e) && !observed.iter().any(|o| covered(o, Some(&resolved.key))) {
         return Ok(());
     }
     drop(seen);
 
     let mut registry = Registry::open(&dirs.db_dir)?;
-    let mut scope = scope::resolve_payload(&registry, session, &cwd, &ctx.env, &GitProgram::system)?;
+    let mut scope = scope::resolve_payload(&registry, session, cwd, &ctx.env, &GitProgram::system)?;
     scope::commit(&mut registry, &mut scope, ctx.now)?;
     registry.advance_clock(ctx.now)?;
     // Rebuilt after the commit: a repository seen for the first time now protects its root.
-    let protect = ProtectSet::build(&loaded, &registry, &dirs)?;
+    let protect = ProtectSet::build(&loaded, &registry, dirs)?;
     let revocations = registry.revocations()?;
-    let unit = if earns { acquire::resolve_unit(&decision, &loaded, &protect, &revocations)? } else { None };
     // The unit is the holder folder or one of its ancestors: its chain is the
     // tail of the holder's. A unit outside it is not granted.
-    let new_right = unit.and_then(|unit| {
-        let from = ids.iter().position(|i| *i == unit.identity)?;
-        let right = Right {
-            identity: unit.identity,
-            path: unit.final_path.as_str().to_string(),
-            scope: scope.key.clone(),
-            origin: Origin::Hook,
-            created_at: ctx.now,
-            last_seen_at: ctx.now,
-            expires_at: ctx.now + policy.duration_secs,
-            moved_in_floor: matches!(decision, Decision::Creation(_)).then_some(snap.opened as i64),
-        };
-        Some((right, &ids[from..]))
-    });
-    registry.put_and_renew(
-        new_right.as_ref().map(|(r, chain)| (r, *chain)),
-        Some(&Renewal {
+    let mut new_rights: Vec<Option<(Right, usize)>> = Vec::with_capacity(observed.len());
+    for (o, earn) in observed.iter().zip(&earns) {
+        let unit = if *earn { acquire::resolve_unit(&o.decision, &loaded, &protect, &revocations)? } else { None };
+        new_rights.push(unit.and_then(|unit| {
+            let from = o.ids.iter().position(|i| *i == unit.identity)?;
+            let right = Right {
+                identity: unit.identity,
+                path: unit.final_path.as_str().to_string(),
+                scope: scope.key.clone(),
+                origin: Origin::Hook,
+                created_at: ctx.now,
+                last_seen_at: ctx.now,
+                expires_at: ctx.now + policy.duration_secs,
+                moved_in_floor: matches!(o.decision, Decision::Creation(_)).then_some(o.snap.opened as i64),
+            };
+            Some((right, from))
+        }));
+    }
+    let renewals: Vec<Renewal> = observed
+        .iter()
+        .map(|o| Renewal {
             scope: &scope.key,
-            identities: &ids,
-            path: holder,
+            identities: &o.ids,
+            path: o.holder.as_str(),
             now: ctx.now,
             duration: policy.duration_secs,
             renew_grant: policy.renew_grant,
-        }),
-        Some(&Journal {
-            session: Some(session),
-            origin: Origin::Hook,
-            file: &snap.target,
-            now: ctx.now,
-        }),
-    )
+        })
+        .collect();
+    let journals: Vec<Journal> = observed
+        .iter()
+        .map(|o| Journal { session: Some(session), origin: Origin::Hook, file: &o.snap.target, now: ctx.now })
+        .collect();
+    let items: Vec<Observation> = observed
+        .iter()
+        .enumerate()
+        .map(|(k, o)| Observation {
+            grant: new_rights[k].as_ref().map(|(r, from)| (r, &o.ids[*from..])),
+            renewal: Some(&renewals[k]),
+            journal: Some(&journals[k]),
+        })
+        .collect();
+    registry.put_and_renew_many(&items)
 }
 
 /// `None` when no window was ever opened: there is then nothing to close.

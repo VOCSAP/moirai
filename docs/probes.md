@@ -368,6 +368,29 @@ Par famille de commande : `cp -r` 4 manquées sur 13 créations, installations e
 - **`generator` (0 manquée sur 13)** : `T=$(mktemp -d)` puis `mkdir -p "$T/sous"`, ou `mktemp -d /tmp/prefixe-XXXXXX`, sont tous sélectionnés par la règle de zone. Ce résultat est un plafond : la sélection suppose qu'un seul nouveau dossier apparaît dans la zone pendant l'appel et qu'aucune fenêtre d'un autre scope ne la chevauche (§ 6.2 et 6.4), deux conditions que le texte de la commande ne permet pas de vérifier. La part de ces droits qui tomberait faute d'unicité, avec plusieurs sessions en parallèle, n'est pas mesurée ici.
 - **`indirect` (toutes manquées, 9 sur 9 les deux tirages réunis)** : `uv sync`, `bun install`, `cargo build` créent `.venv`, `node_modules`, `target` sous un dossier non nommé ou nommé seulement comme parent ; `tar -x` d'un membre `tests/x.ts` crée un sous-dossier que rien ne nomme. C'est le comportement voulu du § 6.5 du plan (« les créations indirectes ne sont pas attribuées »), mais ces dossiers existent souvent déjà : pour les 9, l'étiqueteur n'a pas pu dire s'ils préexistaient, donc le nombre de créations réelles est plus bas que celui compté ici.
 
+### Taux recalculé avec le tokenizer de C1a
+
+`MESURÉ` le 2026-11-03 : le module `candidates` livré en C1a (les règles du § 6.2 du plan avec les compléments de l'opérateur : arguments nus, `dest\<source>` d'une copie récursive, variables littérales) a été exécuté, en `--release`, sur les 400 commandes tirées (300 de l'échantillon, 100 du complément), avec leur `cwd` et les valeurs `HOME`, `TEMP` et `USERPROFILE` du poste. Les créations étiquetées sont les mêmes que plus haut. Une création est « sélectionnée » quand tous ses dossiers étiquetés sont un candidat ou sont au-dessus d'un candidat (le premier ancêtre absent d'un candidat plus profond est ce dossier). Les données restent hors du dépôt.
+
+Limites de cette mesure : (1) certains dossiers étiquetés sont anonymisés sur une racine inconnue (`<repo>`, `<cwd>`, `<dir>`, `<workspace>`) ou sur une racine connue (`<temp>`, `<scratch>`) : ils sont comparés par leur fin de chemin, et une fin d'un seul segment sur une racine inconnue n'est jamais comptée comme sélectionnée ; 3 créations du complément (`git worktree add`, `git clone`, `uv venv`) ainsi écartées par prudence ont été vérifiées à la main sur la liste des candidats et comptées comme sélectionnées ; (2) la classe `indirect` est comptée manquée par construction (§ 6.5 du plan), sans regarder les candidats ; (3) C1a n'inventorie aucune zone : les créations de la classe `generator` (`mktemp -d`) sont manquées jusqu'à C1b.
+
+| Tirage | Classe | Créations | Manquées (tokenizer C1a) | Manquées (étiquetage statique) |
+|---|---|---|---|---|
+| 300 commandes | `named` | 22 | 1 (4,5 % ; 0,8 à 21,8) | 3 (13,6 %) |
+| 300 commandes | `indirect` | 4 | 4 | 4 |
+| 300 commandes | **Total** | **26** | **5 (19,2 % ; 8,5 à 37,9)** | **7 (26,9 % ; 13,7 à 46,1)** |
+| complément (96 étiquetées) | `named` | 45 | 3 (6,7 % ; 2,3 à 17,9) | 6 (13,3 %) |
+| complément | `generator` | 13 | 12 (92,3 %) | 0 |
+| complément | `indirect` | 5 | 5 | 5 |
+| complément | **Total** | **63** | **20 (31,7 % ; 21,6 à 44,0)** | **11 (17,5 % ; 10,0 à 28,6)** |
+
+Hors générateurs, le complément manque 8 créations sur 50 (16,0 % ; 8,3 à 28,5). Pondéré sur la population par les poids de strate de l'échantillon de 300 : 19,2 % des créations de dossier par Bash manquées (environ 1 100 sur 5 700), contre 27 % avec l'étiquetage statique. Le complément n'est pas représentatif et ne se mélange pas à l'échantillon.
+
+Les chiffres tiennent compte de la règle des verbes qui ne font que lire (§ 6.2 du plan) : un dossier que ne couvre qu'un candidat nommé par `ls`, `cat`, `git status` et semblables ne compte pas comme sélectionné. Elle ne déplace pas l'échantillon de 300 (5 sur 26 avant et après) et ajoute un manque au complément (`npm install --prefix X` puis `ls X/node_modules/…` : `node_modules` n'était sélectionné que par l'argument de `ls`).
+Manques restants de la classe `named` (4 sur 67) : deux boucles `for` dont la variable compose le chemin (`mkdir -p …/sh$i`, `npm ci --prefix $X/desktop`), un script PowerShell passé à `powershell.exe -Command` (opaque, avec une date dans le nom), et le `node_modules` d'un `npm install --prefix` que seul un `ls` nomme. Aucun ne tient à une règle de lecture du § 6.2 sur les éléments dynamiques ; le dernier tient à la règle des verbes de lecture.
+
+Coût du tokenizer seul : sur les 400 commandes, p50 24 µs, p99 141 µs, maximum 189 µs (`MESURÉ`, release, processus unique, hors lancement).
+
 ### Ce qui rend l'étiquetage peu fiable
 
 - Un seul étiqueteur sur l'échantillon complet ; le second avis ne porte que sur 30 commandes.

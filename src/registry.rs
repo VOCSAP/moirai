@@ -248,6 +248,14 @@ pub struct Renewal<'a> {
     pub renew_grant: bool,
 }
 
+/// One observation of a Post: the right it earns, the renewal it causes and
+/// the journal line both carry.
+pub struct Observation<'a> {
+    pub grant: Option<(&'a Right, &'a [Identity])>,
+    pub renewal: Option<&'a Renewal<'a>>,
+    pub journal: Option<&'a Journal<'a>>,
+}
+
 /// What the journal records of a right granted or renewed: who declared
 /// the session, and the file whose observed write is the cause.
 pub struct Journal<'a> {
@@ -701,9 +709,17 @@ impl Registry {
         renewal: Option<&Renewal>,
         journal: Option<&Journal>,
     ) -> Result<(), MoiraError> {
+        self.put_and_renew_many(&[Observation { grant, renewal, journal }])
+    }
+
+    /// [`Registry::put_and_renew`] for several observations of one Post, in one
+    /// transaction. Every renewal runs before any insertion, so a right born in
+    /// this transaction is not renewed (and journaled) by a later observation.
+    pub fn put_and_renew_many(&mut self, items: &[Observation]) -> Result<(), MoiraError> {
         self.write(|tx| {
             let revocations = revocations_in(tx)?;
-            if let Some(r) = renewal {
+            for item in items {
+                let (Some(r), journal) = (item.renewal, item.journal) else { continue };
                 let max_now: i64 = match get_meta(tx, "max_now")? {
                     None => 0,
                     Some(v) => v.parse().map_err(|_| {
@@ -728,27 +744,30 @@ impl Registry {
                     }
                 }
             }
-            let grant = grant
-                .filter(|(g, chain)| guards::covering_revocation(&revocations, chain, &g.path, &|_| false).is_none())
-                .map(|(g, _)| g);
-            if let Some(g) = grant {
-                let inserted = tx.execute(
-                    "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT (identity, scope) DO NOTHING",
-                    params![
-                        g.identity.to_bytes().as_slice(),
-                        g.path,
-                        g.scope,
-                        g.origin.as_str(),
-                        g.created_at,
-                        g.last_seen_at,
-                        g.expires_at,
-                        g.moved_in_floor
-                    ],
-                )?;
-                if let (1, Some(j)) = (inserted, journal) {
-                    journal_write(tx, j, &g.identity, &g.scope, &g.path)?;
+            for item in items {
+                let grant = item
+                    .grant
+                    .filter(|(g, chain)| guards::covering_revocation(&revocations, chain, &g.path, &|_| false).is_none())
+                    .map(|(g, _)| g);
+                if let Some(g) = grant {
+                    let inserted = tx.execute(
+                        "INSERT INTO rights (identity, path, scope, origin, created_at, last_seen_at, expires_at, moved_in_floor)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                         ON CONFLICT (identity, scope) DO NOTHING",
+                        params![
+                            g.identity.to_bytes().as_slice(),
+                            g.path,
+                            g.scope,
+                            g.origin.as_str(),
+                            g.created_at,
+                            g.last_seen_at,
+                            g.expires_at,
+                            g.moved_in_floor
+                        ],
+                    )?;
+                    if let (1, Some(j)) = (inserted, item.journal) {
+                        journal_write(tx, j, &g.identity, &g.scope, &g.path)?;
+                    }
                 }
             }
             Ok(())

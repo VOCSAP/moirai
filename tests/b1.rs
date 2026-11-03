@@ -224,17 +224,17 @@ fn the_hook_is_accepted_from_a_claude_code_tool_call() {
 // ----------------------------------------------------------------------- windows
 
 #[test]
-fn a_pre_of_each_write_tool_opens_a_window_and_other_tools_open_none() {
+fn a_pre_of_each_write_or_shell_tool_opens_a_window_and_other_tools_open_none() {
     let rig = Rig::new();
-    for (n, tool) in ["Write", "Edit", "MultiEdit", "NotebookEdit"].iter().enumerate() {
+    for (n, tool) in ["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"].iter().enumerate() {
         silent(&rig.pre(S1, &format!("w{n}"), tool));
         assert_eq!(rig.state(S1, &format!("w{n}")), Some(State::Open), "{tool}");
     }
-    for (n, tool) in ["Bash", "PowerShell", "Read", "Task", ""].iter().enumerate() {
+    for (n, tool) in ["Read", "Task", ""].iter().enumerate() {
         silent(&rig.pre(S1, &format!("o{n}"), tool));
         assert_eq!(rig.state(S1, &format!("o{n}")), None, "{tool}");
     }
-    assert_eq!(rig.rows(), 4);
+    assert_eq!(rig.rows(), 6);
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn a_post_without_a_pre_records_nothing() {
 fn a_post_of_a_tool_that_is_not_observed_changes_nothing() {
     let rig = Rig::new();
     silent(&rig.pre(S1, "t1", "Write"));
-    silent(&rig.send("PostToolUse", &rig.tool("PostToolUse", S1, "Bash", "t1", None)));
+    silent(&rig.send("PostToolUse", &rig.tool("PostToolUse", S1, "Read", "t1", None)));
     assert_eq!(rig.state(S1, "t1"), Some(State::Open));
 }
 

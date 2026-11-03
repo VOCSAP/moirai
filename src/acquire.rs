@@ -12,6 +12,7 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
 use crate::ancestry;
+use crate::candidates::Role;
 use crate::config::{self, Config, Mode};
 use crate::error::{escape, Code, MoiraError};
 use crate::guards;
@@ -63,6 +64,15 @@ pub fn now_filetime() -> u64 {
     let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     unsafe { GetSystemTimeAsFileTime(&mut ft) };
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+/// The drive of a canonical path is a network drive: reading it can take
+/// longer than a whole call may spend, so a candidate there is not looked at.
+pub fn on_remote_drive(path: &str) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    let Some(letter) = path.chars().next().filter(char::is_ascii_alphabetic) else { return false };
+    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
 }
 
 /// The new folder as the Post found it.
@@ -264,12 +274,84 @@ pub fn holder_chain(snap: &Snapshot) -> Result<(WinPath, Vec<Identity>), MoiraEr
             escape(snap.target.as_str())
         )));
     }
+    chain_of(folder)
+}
+
+fn chain_of(folder: Resolved) -> Result<(WinPath, Vec<Identity>), MoiraError> {
     let chain = ancestry::chain(&folder.final_path)?;
     if chain.iter().any(|r| r.reparse_tag.is_some()) {
-        return Err(fail(format!("{} has an ancestor that is a reparse point", escape(holder.as_str()))));
+        return Err(fail(format!("{} has an ancestor that is a reparse point", escape(folder.final_path.as_str()))));
     }
     let ids = std::iter::once(&folder).chain(&chain).map(|r| r.identity).collect();
     Ok((folder.final_path, ids))
+}
+
+/// What the Post measured of a candidate a shell command named. Unlike a file
+/// a write tool declared, the candidate may have come out as a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateMeasure {
+    pub measure: Measure,
+    /// The candidate itself is a plain folder now.
+    pub folder: bool,
+}
+
+/// [`measure`] for a candidate that may be a folder. A candidate that was not
+/// absent at the Pre and is a folder now is no creation: it measures nothing.
+pub fn measure_candidate(snap: &Snapshot) -> Result<CandidateMeasure, MoiraError> {
+    let target = declared(&snap.target)?;
+    let is_folder = std::fs::symlink_metadata(target.to_extended()).is_ok_and(|m| m.file_type().is_dir());
+    if !is_folder {
+        return Ok(CandidateMeasure { measure: measure(snap)?, folder: false });
+    }
+    let now = plain_folder(&target)?;
+    if let Some(noted) = &snap.parent {
+        let holder = target.parent().ok_or_else(|| fail("the candidate has no parent"))?;
+        if hex(&plain_folder(&holder)?.identity) != *noted {
+            return Err(fail(format!(
+                "the folder holding {} is no longer the one seen at the Pre",
+                escape(target.as_str())
+            )));
+        }
+    }
+    let Some(a) = &snap.absent else {
+        return Ok(CandidateMeasure { measure: Measure { file: None, created: None }, folder: true });
+    };
+    let created = created_folder(a)?;
+    let file = (a.path != snap.target).then(|| FileState { identity: hex(&now.identity), size: 0, mtime: 0 });
+    Ok(CandidateMeasure { measure: Measure { file, created }, folder: true })
+}
+
+/// [`decide`] for a candidate: a folder that appeared at the candidate path
+/// itself is a creation of that folder. A candidate a move verb named decides
+/// nothing: across volumes a move leaves a fresh creation date, so a folder
+/// that appeared there cannot be told from a creation.
+pub fn decide_candidate(snap: &Snapshot, after: &CandidateMeasure, role: Role) -> Decision {
+    if role.moved || role.read {
+        return Decision::Nothing;
+    }
+    if after.folder {
+        if let Some(a) = &snap.absent {
+            if a.path == snap.target {
+                return match &after.measure.created {
+                    Some(c) if c.creation >= snap.opened => Decision::Creation(a.path.clone()),
+                    _ => Decision::Nothing,
+                };
+            }
+        }
+    }
+    match decide(snap, &after.measure) {
+        Decision::Modification(_) if !role.writer => Decision::Nothing,
+        d => d,
+    }
+}
+
+/// [`holder_chain`] for a candidate: when the candidate came out as a folder,
+/// its own identity heads the chain, so a right on it can be granted.
+pub fn candidate_chain(snap: &Snapshot, folder: bool) -> Result<(WinPath, Vec<Identity>), MoiraError> {
+    if !folder {
+        return holder_chain(snap);
+    }
+    chain_of(plain_folder(&declared(&snap.target)?)?)
 }
 
 /// The folder a decision gives a right on, once the location mode and every
@@ -490,6 +572,68 @@ mod tests {
         assert_eq!(decide(&s, &measure(&s).unwrap()), Decision::Nothing);
         std::fs::write(&target, "longer").unwrap();
         assert_eq!(decide(&s, &measure(&s).unwrap()), Decision::Modification(root.to_str().unwrap().into()));
+    }
+
+    #[test]
+    fn a_folder_that_appears_at_the_candidate_path_is_a_creation_of_that_folder_with_its_own_chain() {
+        let (_d, root) = temp();
+        let target = root.join("out");
+        let s = snapshot(target.to_str().unwrap(), now_filetime()).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let after = measure_candidate(&s).unwrap();
+        assert!(after.folder);
+        assert_eq!(decide_candidate(&s, &after, Role::default()), Decision::Creation(target.to_str().unwrap().into()));
+        let (holder, ids) = candidate_chain(&s, true).unwrap();
+        assert_eq!(holder.as_str(), target.to_str().unwrap());
+        assert_eq!(hex(&ids[0]), hex(&identity::open(&declared(target.to_str().unwrap()).unwrap()).unwrap().identity));
+    }
+
+    #[test]
+    fn a_deeper_candidate_under_a_new_folder_is_a_creation_of_the_highest_one() {
+        let (_d, root) = temp();
+        let target = root.join("a").join("b");
+        let s = snapshot(target.to_str().unwrap(), now_filetime()).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let after = measure_candidate(&s).unwrap();
+        assert_eq!(decide_candidate(&s, &after, Role::default()), Decision::Creation(root.join("a").to_str().unwrap().into()));
+        let missing = snapshot(root.join("c").join("d").to_str().unwrap(), now_filetime()).unwrap();
+        assert_eq!(decide_candidate(&missing, &measure_candidate(&missing).unwrap(), Role::default()), Decision::Nothing);
+    }
+
+    #[test]
+    fn a_folder_that_appeared_at_a_moved_candidate_decides_nothing() {
+        let (_d, root) = temp();
+        let target = root.join("out");
+        let s = snapshot(target.to_str().unwrap(), now_filetime()).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let after = measure_candidate(&s).unwrap();
+        assert_eq!(decide_candidate(&s, &after, Role { moved: true, ..Role::default() }), Decision::Nothing);
+        assert_ne!(decide_candidate(&s, &after, Role::default()), Decision::Nothing);
+    }
+
+    #[test]
+    fn a_local_drive_is_not_remote() {
+        let (_d, root) = temp();
+        assert!(!on_remote_drive(root.to_str().unwrap()));
+        assert!(!on_remote_drive(""));
+    }
+
+    #[test]
+    fn a_candidate_that_already_is_a_folder_has_no_snapshot() {
+        let (_d, root) = temp();
+        std::fs::create_dir(root.join("there")).unwrap();
+        assert!(snapshot(root.join("there").to_str().unwrap(), now_filetime()).is_err());
+    }
+
+    #[test]
+    fn a_folder_that_replaces_a_file_candidate_measures_nothing() {
+        let (_d, root) = temp();
+        let file = root.join("f");
+        std::fs::write(&file, "x").unwrap();
+        let s = snapshot(file.to_str().unwrap(), now_filetime()).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(decide_candidate(&s, &measure_candidate(&s).unwrap(), Role::default()), Decision::Nothing);
     }
 
     #[test]

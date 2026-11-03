@@ -2,6 +2,7 @@ pub mod acquire;
 pub mod ancestry;
 pub mod atomic;
 pub mod caller;
+pub mod candidates;
 pub mod cli;
 pub mod config;
 pub mod confirm;
