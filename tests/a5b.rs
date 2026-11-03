@@ -1373,6 +1373,8 @@ mod binary {
             db_dir: b.home.clone(),
         };
         std::fs::write(dirs.config_file(), config).unwrap();
+        let accepted = operator(&b, &[]).args(["config", "accept"]).output().unwrap();
+        assert_eq!(accepted.status.code(), Some(0), "{}", String::from_utf8_lossy(&accepted.stderr));
         b
     }
 

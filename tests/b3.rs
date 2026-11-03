@@ -71,6 +71,7 @@ impl Rig {
             ),
         )
         .unwrap();
+        common::accept_config(&rig.home);
         rig
     }
 

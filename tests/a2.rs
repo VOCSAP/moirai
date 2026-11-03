@@ -108,7 +108,13 @@ impl World {
     fn temp(&self) -> PathBuf {
         self.sb.root.join("temp")
     }
+    /// A configuration file nobody accepted yet is accepted first, as the
+    /// operator would; every later load is a plain one.
     fn load(&mut self) -> Result<config::Config, MoiraError> {
+        let in_state = moira::state::read(&self.dirs.config_dir).unwrap().and_then(|s| s.policy);
+        if self.dirs.config_file().is_file() && self.reg.policy_seen().unwrap().is_none() && in_state.is_none() {
+            config::accept_locations(&self.fake, &self.dirs, &mut self.reg, 100)?;
+        }
         config::load_with(&self.fake, &self.dirs, &mut self.reg, 100)
     }
     fn write_config(&self, text: &str) {
@@ -872,6 +878,10 @@ impl Fresh {
             lit(&self.sb.root.join("temp"))
         );
         std::fs::write(self.dirs.config_file(), text).unwrap();
+        if self.dirs.db_file().is_file() {
+            let mut reg = moira::registry::Registry::open(&self.dirs.db_dir).unwrap();
+            config::accept_locations(&self.fake, &self.dirs, &mut reg, 100).unwrap();
+        }
     }
     fn remove_db(&self) {
         for f in ["moira.db", "moira.db-wal", "moira.db-shm"] {
@@ -904,7 +914,7 @@ fn configuration_removed_after_it_was_accepted_is_refused() {
 }
 
 impl Fresh {
-    /// First start, then a configuration accepted by a second start.
+    /// First start, then a configuration accepted by the operator.
     fn start_with_accepted_config(&self) {
         drop(self.start().unwrap());
         self.write_config();

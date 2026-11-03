@@ -324,6 +324,12 @@ pub mod fake {
             }
         }
 
+        fn rewrite_file(file: &Path) -> PathBuf {
+            let mut name = file.as_os_str().to_os_string();
+            name.push(".rewrite");
+            PathBuf::from(name)
+        }
+
         pub fn prompt_file(file: &Path) -> PathBuf {
             let mut name = file.as_os_str().to_os_string();
             name.push(".prompt");
@@ -343,6 +349,15 @@ pub mod fake {
         }
 
         fn read_line(&self, _timeout: Duration) -> ReadOutcome {
+            // `<file>.rewrite`: first line a path, the rest its new content,
+            // applied once between the prompt and the answer.
+            let rewrite = Self::rewrite_file(&self.file);
+            if let Ok(text) = std::fs::read_to_string(&rewrite) {
+                if let Some((target, content)) = text.split_once('\n') {
+                    let _ = std::fs::write(target, content);
+                }
+                let _ = std::fs::remove_file(&rewrite);
+            }
             let Ok(text) = std::fs::read_to_string(&self.file) else {
                 return ReadOutcome::Eof;
             };

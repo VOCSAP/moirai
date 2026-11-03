@@ -268,7 +268,7 @@ fn configured() -> (World, std::path::PathBuf) {
     std::fs::write(w.config_file(), config::emit(&doc)).unwrap();
     {
         let mut reg = w.registry();
-        config::load_with(&w.fake, &w.dirs, &mut reg, w.now).unwrap();
+        config::accept_locations(&w.fake, &w.dirs, &mut reg, w.now).unwrap();
     }
     (w, plain)
 }
@@ -604,7 +604,7 @@ fn a_save_writes_exactly_the_emitted_document_and_the_same_save_again_writes_not
     let text = config::emit(&expected);
     assert_eq!(std::fs::read_to_string(srv.w.config_file()).unwrap(), text);
     assert_eq!(j["fingerprint"], config::content_fingerprint(text.as_bytes()));
-    assert_eq!(j["check"]["ok"], true);
+    assert_eq!(j["check"]["ok"], false, "the saved content waits for `moira config accept`");
     assert!(j["check"]["text"].as_str().unwrap().contains("mode=created"));
 
     let modified = std::fs::metadata(srv.w.config_file()).unwrap().modified().unwrap();
@@ -746,8 +746,8 @@ fn ui_saves_change_no_fingerprint_but_a_replaced_folder_is_reported_changed_and_
     let a = added.to_str().unwrap().to_string();
     let r = srv.post_form(&form(&base, "touched", "5h", &[Row(&p, "created", "", "7d"), Row(&a, "touched", "", "none")]));
     assert_eq!(r.status, 200, "{}", r.body);
-    let checked = srv.w.run(&["config", "check"]).unwrap();
-    assert!(!checked.contains("fingerprint=changed"), "{checked}");
+    let checked = srv.w.run(&["config", "check"]).unwrap_err().stdout;
+    assert!(!checked.contains("fingerprint=changed") && checked.contains("content: changed"), "{checked}");
 
     // The folder at the configured path is replaced by another one.
     let moved = srv.w.root().join("plain-old");
@@ -944,7 +944,7 @@ fn configured_two() -> (World, std::path::PathBuf, std::path::PathBuf) {
     std::fs::write(w.config_file(), config::emit(&doc)).unwrap();
     {
         let mut reg = w.registry();
-        config::load_with(&w.fake, &w.dirs, &mut reg, w.now).unwrap();
+        config::accept_locations(&w.fake, &w.dirs, &mut reg, w.now).unwrap();
     }
     (w, plain, second)
 }
@@ -970,11 +970,17 @@ fn reordering_removing_or_rewording_a_location_never_reports_a_changed_fingerpri
         let r = srv.post_form(&form(&base, "created", "72h", &rows));
         assert_eq!(r.status, 200, "{label}: {}", r.body);
         let j = r.json();
-        assert_eq!(j["check"]["changed"], false, "{label}: {}", j["check"]["text"]);
-        assert_eq!(j["check"]["ok"], true, "{label}");
+        let text = j["check"]["text"].as_str().unwrap();
+        assert!(!text.contains("fingerprint=changed"), "{label}: {text}");
+        assert!(text.contains("content: changed"), "{label}: {text}");
+        assert_eq!(j["check"]["changed"], true, "{label}");
+        assert_eq!(j["check"]["ok"], false, "{label}");
+        assert_eq!(j["check"]["content_changed"], true, "{label}");
+        assert!(j["check"]["error"].is_null(), "{label}: a pending content change is not an error view");
         base = j["fingerprint"].as_str().unwrap().to_string();
-        let checked = srv.w.run(&["config", "check"]).unwrap_or_else(|f| panic!("{label}: {}", f.stderr));
-        assert!(!checked.contains("fingerprint=changed"), "{label}: {checked}");
+        let f = srv.w.run(&["config", "check"]).unwrap_err();
+        assert!(!f.stdout.contains("fingerprint=changed"), "{label}: {}", f.stdout);
+        assert!(f.stderr.contains("config accept"), "{label}: {}", f.stderr);
     }
     assert_eq!(srv.w.db_bytes(), db);
     assert_eq!(srv.w.state_bytes(), state);

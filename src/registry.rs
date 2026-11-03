@@ -460,6 +460,29 @@ impl Registry {
         self.meta_set("locations_seen", entries)
     }
 
+    /// A value that is not text (a BLOB survives the column's TEXT affinity) comes
+    /// back as a marker no policy line can equal: it refuses like garbage text
+    /// with `MOIRA-E-CONFIG`, and an acceptance can still overwrite it.
+    pub fn policy_seen(&self) -> Result<Option<String>, MoiraError> {
+        let value: Option<rusqlite::types::Value> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", ["policy_seen"], |r| r.get(0))
+            .optional()
+            .map_err(db)?;
+        Ok(value.map(|v| match v {
+            rusqlite::types::Value::Text(s) => s,
+            other => format!("unreadable:{:?}", other.data_type()),
+        }))
+    }
+
+    /// A no-op when the same policy is already recorded.
+    pub fn record_policy(&mut self, policy: &str) -> Result<(), MoiraError> {
+        if self.policy_seen()?.as_deref() == Some(policy) {
+            return Ok(());
+        }
+        self.meta_set("policy_seen", policy)
+    }
+
     pub fn put_right(&mut self, r: &Right) -> Result<(), MoiraError> {
         self.write(|tx| {
             tx.execute(

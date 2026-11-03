@@ -197,6 +197,8 @@ pub struct Config {
     pub temp_mismatch: bool,
     /// `touched` and `created` locations whose path does not exist.
     pub absent: Vec<String>,
+    /// Canonical rendering of the validated content, see [`policy_of`].
+    pub policy: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,18 +277,73 @@ pub fn load_with(
     registry: &mut Registry,
     now: i64,
 ) -> Result<Config, MoiraError> {
-    load_inner(folders, dirs, registry, now, false)
+    load_inner(folders, dirs, registry, now, Intent::Load)
 }
 
 /// Operator action: loads the configuration and records the identities it
-/// resolves to as the accepted ones, after `load` refused them as changed.
+/// resolves to and its content as the accepted ones, after `load` refused them
+/// as changed.
 pub fn accept_locations(
     folders: &dyn FolderSource,
     dirs: &Dirs,
     registry: &mut Registry,
     now: i64,
 ) -> Result<Config, MoiraError> {
-    load_inner(folders, dirs, registry, now, true)
+    load_inner(folders, dirs, registry, now, Intent::Accept(None))
+}
+
+/// What the operator is shown before confirming an acceptance, and the state it
+/// was computed from.
+pub struct Preview {
+    pub effect: String,
+    policy: String,
+    entries: String,
+}
+
+/// The acceptance as the operator will confirm it, computed from one evaluation.
+pub fn preview(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Result<Preview, MoiraError> {
+    let ev = evaluate(folders, dirs, registry)?;
+    let report = build_report(&ev);
+    let changed: Vec<String> = report
+        .locations
+        .iter()
+        .filter(|l| l.fingerprint == FingerprintState::Changed)
+        .map(|l| escape(&l.configured))
+        .collect();
+    let mut effect =
+        String::from("records the configuration content and the identities the configured locations resolve to now as the accepted ones");
+    if !changed.is_empty() {
+        effect.push_str(&format!("; locations whose identity changed: {}", changed.join(", ")));
+    }
+    match report.content {
+        ContentState::Changed => effect.push_str(&format!("; content differences: {}", report.differences.join("; "))),
+        ContentState::NotRecorded => effect.push_str("; no content recorded yet: the current content will be recorded"),
+        ContentState::Accepted if changed.is_empty() => effect.push_str("; nothing changed since the last acceptance"),
+        ContentState::Accepted => {}
+    }
+    Ok(Preview {
+        effect,
+        policy: ev.config.policy,
+        entries: ev.current,
+    })
+}
+
+/// [`accept_locations`] for a configuration the operator was shown through
+/// [`preview`]: refused, with nothing recorded, when what it loads now is not
+/// what was shown.
+pub fn accept_shown(
+    folders: &dyn FolderSource,
+    dirs: &Dirs,
+    registry: &mut Registry,
+    now: i64,
+    shown: &Preview,
+) -> Result<Config, MoiraError> {
+    load_inner(folders, dirs, registry, now, Intent::Accept(Some(shown)))
+}
+
+enum Intent<'a> {
+    Load,
+    Accept(Option<&'a Preview>),
 }
 
 /// An absent file yields the built-in table only while no configuration has
@@ -302,7 +359,7 @@ fn load_inner(
     dirs: &Dirs,
     registry: &mut Registry,
     now: i64,
-    accept: bool,
+    intent: Intent,
 ) -> Result<Config, MoiraError> {
     let Evaluated {
         config,
@@ -311,9 +368,23 @@ fn load_inner(
         in_state,
         in_db,
         current,
+        policy_in_state,
+        policy_in_db,
     } = evaluate(folders, dirs, registry)?;
-    if !accept {
-        refuse_changed(in_state.as_deref(), in_db.as_deref(), &current)?;
+    let policy = config.policy.clone();
+    let accept = matches!(intent, Intent::Accept(_));
+    match intent {
+        Intent::Load => refuse_unaccepted(
+            (in_state.as_deref(), in_db.as_deref(), &current),
+            (policy_in_state.as_deref(), policy_in_db.as_deref(), &policy),
+            config.source,
+        )?,
+        Intent::Accept(Some(shown)) if shown.policy != policy || shown.entries != current => {
+            return Err(cfg_err(
+                "the configuration changed while confirming; run `moira config accept` again",
+            ));
+        }
+        Intent::Accept(_) => {}
     }
     let merged = if accept {
         current
@@ -325,12 +396,16 @@ fn load_inner(
         registry.record_config_seen(fp, now)?;
     }
     registry.record_locations(&merged)?;
+    // Past the refusal above, every recorded copy equals `policy`: writing it
+    // fills a missing copy of the built-in table's, or follows an accept.
+    registry.record_policy(&policy)?;
     let mut new_state = st.unwrap_or_default();
     new_state.db_created = true;
     if content_fp.is_some() {
         new_state.config_seen = content_fp;
     }
     new_state.locations = Some(merged);
+    new_state.policy = Some(policy);
     state::write(&dirs.config_dir, &new_state)?;
     Ok(config)
 }
@@ -339,8 +414,46 @@ fn load_inner(
 /// must not write the database unless it has something to publish.
 pub fn load_read_only(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Result<Config, MoiraError> {
     let ev = evaluate(folders, dirs, registry)?;
-    refuse_changed(ev.in_state.as_deref(), ev.in_db.as_deref(), &ev.current)?;
+    refuse_unaccepted(
+        (ev.in_state.as_deref(), ev.in_db.as_deref(), &ev.current),
+        (ev.policy_in_state.as_deref(), ev.policy_in_db.as_deref(), &ev.config.policy),
+        ev.config.source,
+    )?;
     Ok(ev.config)
+}
+
+type Recorded<'a> = (Option<&'a str>, Option<&'a str>, &'a str);
+
+/// Locations and content are both checked, and a refusal names every cause.
+/// A file with no policy recorded in either copy is unaccepted; only the
+/// built-in table is recorded without the operator.
+fn refuse_unaccepted(locations: Recorded, policy: Recorded, source: Source) -> Result<(), MoiraError> {
+    let unrecorded = policy.0.is_none() && policy.1.is_none();
+    let by_location = refuse_changed(locations.0, locations.1, locations.2);
+    let by_content = if unrecorded {
+        if source == Source::File {
+            Err(content_unrecorded_error())
+        } else {
+            Ok(())
+        }
+    } else {
+        refuse_content_changed(policy.0, policy.1, policy.2)
+    };
+    match (by_location, by_content) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        (Err(_), Err(_)) if unrecorded => Err(locations_and_unrecorded_error()),
+        (Err(_), Err(_)) => Err(both_changed_error()),
+    }
+}
+
+/// A recorded policy that is not the current one, in either copy. An unreadable
+/// recorded value differs from every current one, so it refuses too.
+fn refuse_content_changed(in_state: Option<&str>, in_db: Option<&str>, current: &str) -> Result<(), MoiraError> {
+    if [in_state, in_db].into_iter().flatten().any(|prior| prior != current) {
+        return Err(content_changed_error());
+    }
+    Ok(())
 }
 
 fn refuse_changed(in_state: Option<&str>, in_db: Option<&str>, current: &str) -> Result<(), MoiraError> {
@@ -374,6 +487,24 @@ pub fn changed_error() -> MoiraError {
     cfg_err("locations changed since last accepted; the operator must confirm (`moira config accept`)")
 }
 
+pub fn content_unrecorded_error() -> MoiraError {
+    cfg_err("no accepted configuration content is recorded yet; the operator must run `moira config accept`")
+}
+
+pub fn locations_and_unrecorded_error() -> MoiraError {
+    cfg_err(
+        "locations changed since last accepted and no accepted configuration content is recorded yet; the operator must run `moira config accept`",
+    )
+}
+
+pub fn both_changed_error() -> MoiraError {
+    cfg_err("locations and configuration content changed since last accepted; the operator must run `moira config accept`")
+}
+
+pub fn content_changed_error() -> MoiraError {
+    cfg_err("configuration changed since last accepted; the operator must run `moira config accept`")
+}
+
 struct Evaluated {
     config: Config,
     content_fp: Option<String>,
@@ -381,6 +512,8 @@ struct Evaluated {
     in_state: Option<String>,
     in_db: Option<String>,
     current: String,
+    policy_in_state: Option<String>,
+    policy_in_db: Option<String>,
 }
 
 /// Everything `load` decides from, without writing anything.
@@ -413,6 +546,8 @@ fn evaluate(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Res
     let current = entries_for(&config.locations, &config.absent);
     let in_state = st.as_ref().and_then(|s| s.locations.clone());
     let in_db = registry.locations_seen()?;
+    let policy_in_state = st.as_ref().and_then(|s| s.policy.clone());
+    let policy_in_db = registry.policy_seen()?;
     Ok(Evaluated {
         config,
         content_fp,
@@ -420,6 +555,8 @@ fn evaluate(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Res
         in_state,
         in_db,
         current,
+        policy_in_state,
+        policy_in_db,
     })
 }
 
@@ -454,6 +591,26 @@ pub struct CheckedLocation {
     pub fingerprint: FingerprintState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentState {
+    /// The recorded policy is the current one.
+    Accepted,
+    /// A recorded policy differs from the current one.
+    Changed,
+    /// No policy is recorded yet: the next load records it.
+    NotRecorded,
+}
+
+impl ContentState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContentState::Accepted => "accepted",
+            ContentState::Changed => "changed",
+            ContentState::NotRecorded => "not yet recorded",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CheckReport {
     pub source: Source,
@@ -461,11 +618,39 @@ pub struct CheckReport {
     pub rights: RightsPolicy,
     pub temp_mismatch: bool,
     pub locations: Vec<CheckedLocation>,
+    pub content: ContentState,
+    /// One line per item that differs from the recorded policy; empty unless `content` is `Changed`.
+    pub differences: Vec<String>,
 }
 
 impl CheckReport {
-    pub fn any_changed(&self) -> bool {
+    pub fn locations_changed(&self) -> bool {
         self.locations.iter().any(|l| l.fingerprint == FingerprintState::Changed)
+    }
+
+    /// The content is not the accepted one: it changed, or a file was never accepted.
+    /// The built-in table with nothing recorded is not pending: a load records it.
+    pub fn content_pending(&self) -> bool {
+        match self.content {
+            ContentState::Changed => true,
+            ContentState::NotRecorded => self.source == Source::File,
+            ContentState::Accepted => false,
+        }
+    }
+
+    pub fn any_changed(&self) -> bool {
+        self.locations_changed() || self.content_pending()
+    }
+
+    /// The refusal a load would give for what this report found.
+    pub fn refusal(&self) -> MoiraError {
+        match (self.locations_changed(), self.content) {
+            (true, ContentState::Changed) => both_changed_error(),
+            (true, ContentState::NotRecorded) if self.content_pending() => locations_and_unrecorded_error(),
+            (true, _) => changed_error(),
+            (false, ContentState::NotRecorded) => content_unrecorded_error(),
+            (false, _) => content_changed_error(),
+        }
     }
 }
 
@@ -490,13 +675,17 @@ pub fn check_text(report: &CheckReport) -> String {
         Source::File => "file",
     };
     let mut out = format!(
-        "source: {source}\ndefault: mode={} trash={}\nrights: duration={} renew_grant={}\ntemp: {}\n",
+        "source: {source}\ndefault: mode={} trash={}\nrights: duration={} renew_grant={}\ntemp: {}\ncontent: {}\n",
         mode_name(report.default.mode),
         trash_name(Some(report.default.trash)),
         trash_name(Some(TrashPolicy::Keep(report.rights.duration_secs as u64))),
         report.rights.renew_grant,
-        if report.temp_mismatch { "mismatch" } else { "ok" }
+        if report.temp_mismatch { "mismatch" } else { "ok" },
+        report.content.as_str()
     );
+    for d in &report.differences {
+        out.push_str(&format!("difference: {d}\n"));
+    }
     for l in &report.locations {
         out.push_str(&format!(
             "{}\tresolved={}\tmode={}\tapplies={}\ttrash={}\tfingerprint={}\n",
@@ -514,7 +703,10 @@ pub fn check_text(report: &CheckReport) -> String {
 /// Validates the configuration and reports each location against what was last
 /// accepted. Writes neither the database nor the state file.
 pub fn check(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Result<CheckReport, MoiraError> {
-    let ev = evaluate(folders, dirs, registry)?;
+    Ok(build_report(&evaluate(folders, dirs, registry)?))
+}
+
+fn build_report(ev: &Evaluated) -> CheckReport {
     let priors: Vec<&str> = [ev.in_state.as_deref(), ev.in_db.as_deref()].into_iter().flatten().collect();
     let state_of = |configured: &str, value: &str| {
         let key = fnv1a_hex(configured.as_bytes());
@@ -557,13 +749,21 @@ pub fn check(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> Re
         trash: None,
         fingerprint: FingerprintState::Absent,
     }));
-    Ok(CheckReport {
+    let recorded: Vec<&str> = [ev.policy_in_state.as_deref(), ev.policy_in_db.as_deref()].into_iter().flatten().collect();
+    let (content, differences) = match recorded.iter().find(|p| **p != ev.config.policy) {
+        Some(prior) => (ContentState::Changed, policy_differences(prior, &ev.config.policy)),
+        None if recorded.is_empty() => (ContentState::NotRecorded, Vec::new()),
+        None => (ContentState::Accepted, Vec::new()),
+    };
+    CheckReport {
         source: ev.config.source,
         default: ev.config.default,
         rights: ev.config.rights,
         temp_mismatch: ev.config.temp_mismatch,
         locations,
-    })
+        content,
+        differences,
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -649,6 +849,163 @@ fn merge_entries(priors: &[Option<&str>], current: &str) -> String {
         }
     }
     merged.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
+}
+
+struct PolicyLocation {
+    text: String,
+    mode: Mode,
+    applies: Applies,
+    trash: Option<TrashPolicy>,
+}
+
+fn trash_token(t: Option<TrashPolicy>) -> String {
+    match t {
+        None => "-".into(),
+        Some(TrashPolicy::None) => "none".into(),
+        Some(TrashPolicy::Keep(s)) => s.to_string(),
+    }
+}
+
+/// Everything but ASCII letters, digits and `-._~` as `%XX` per UTF-8 byte, so
+/// the result holds none of the separators of the policy line.
+fn encode_text(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+fn decode_text(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let pair = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(pair, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The validated content as one line, with no newline:
+///
+/// `v1|default=<mode>:<trash>|rights=<secs>:<0|1>|loc=<text>:<mode>:<applies>:<trash>|...`
+///
+/// `trash` is `none`, a number of seconds, or `-` for a protected location;
+/// `applies` is `tree` for `touched` and `created`; `<text>` is the location as
+/// the file states it, percent-encoded by [`encode_text`]. Locations follow
+/// the file order and include those whose path does not exist. Spelling
+/// (`72h` or `3d`), comments, whitespace and key order do not reach it.
+fn policy_of(default: &DefaultRule, rights: &RightsPolicy, locations: &[PolicyLocation]) -> String {
+    let mut out = format!(
+        "v1|default={}:{}|rights={}:{}",
+        default.mode.as_str(),
+        trash_token(Some(default.trash)),
+        rights.duration_secs,
+        u8::from(rights.renew_grant)
+    );
+    for l in locations {
+        out.push_str(&format!(
+            "|loc={}:{}:{}:{}",
+            encode_text(&l.text),
+            l.mode.as_str(),
+            l.applies.as_str(),
+            trash_token(l.trash)
+        ));
+    }
+    out
+}
+
+struct ParsedPolicy {
+    default: [String; 2],
+    rights: [String; 2],
+    locations: Vec<[String; 4]>,
+}
+
+fn parse_policy(s: &str) -> Option<ParsedPolicy> {
+    let mut parts = s.split('|');
+    if parts.next()? != "v1" {
+        return None;
+    }
+    let pair = |part: &str, key: &str| -> Option<[String; 2]> {
+        let (a, b) = part.strip_prefix(key)?.split_once(':')?;
+        Some([a.to_string(), b.to_string()])
+    };
+    let default = pair(parts.next()?, "default=")?;
+    let rights = pair(parts.next()?, "rights=")?;
+    let mut locations = Vec::new();
+    for part in parts {
+        let mut f = part.strip_prefix("loc=")?.split(':');
+        let loc = [decode_text(f.next()?)?, f.next()?.to_string(), f.next()?.to_string(), f.next()?.to_string()];
+        if f.next().is_some() {
+            return None;
+        }
+        locations.push(loc);
+    }
+    Some(ParsedPolicy { default, rights, locations })
+}
+
+fn token_name(token: &str) -> String {
+    match token.parse::<u64>() {
+        Ok(secs) => trash_name(Some(TrashPolicy::Keep(secs))),
+        Err(_) => token.to_string(),
+    }
+}
+
+/// What differs between a recorded policy and the current one, one human
+/// readable item each; never empty when the two strings differ.
+fn policy_differences(recorded: &str, current: &str) -> Vec<String> {
+    let (Some(old), Some(new)) = (parse_policy(recorded), parse_policy(current)) else {
+        return vec!["the recorded policy is unreadable".to_string()];
+    };
+    let mut out = Vec::new();
+    let compare = |out: &mut Vec<String>, what: String, show: fn(&str) -> String, before: &str, after: &str| {
+        if before != after {
+            out.push(format!("{what} {} -> {}", show(before), show(after)));
+        }
+    };
+    let plain: fn(&str) -> String = str::to_string;
+    let flag: fn(&str) -> String = |t| (t == "1").to_string();
+    compare(&mut out, "default.mode".into(), plain, &old.default[0], &new.default[0]);
+    compare(&mut out, "default.trash".into(), token_name, &old.default[1], &new.default[1]);
+    compare(&mut out, "rights.duration".into(), token_name, &old.rights[0], &new.rights[0]);
+    compare(&mut out, "rights.renew_grant".into(), flag, &old.rights[1], &new.rights[1]);
+    for loc in &new.locations {
+        let name = escape(&loc[0]);
+        match old.locations.iter().find(|o| o[0] == loc[0]) {
+            None => out.push(format!("location {name}: added")),
+            Some(o) => {
+                compare(&mut out, format!("location {name}: mode"), plain, &o[1], &loc[1]);
+                compare(&mut out, format!("location {name}: applies"), plain, &o[2], &loc[2]);
+                compare(&mut out, format!("location {name}: trash"), token_name, &o[3], &loc[3]);
+            }
+        }
+    }
+    for o in &old.locations {
+        if !new.locations.iter().any(|l| l[0] == o[0]) {
+            out.push(format!("location {}: removed", escape(&o[0])));
+        }
+    }
+    let shared = |from: &[[String; 4]], other: &[[String; 4]]| -> Vec<String> {
+        from.iter().filter(|l| other.iter().any(|o| o[0] == l[0])).map(|l| l[0].clone()).collect()
+    };
+    if shared(&old.locations, &new.locations) != shared(&new.locations, &old.locations) {
+        out.push("locations reordered".to_string());
+    }
+    if out.is_empty() {
+        out.push("configuration content changed".to_string());
+    }
+    out
 }
 
 /// TOML and schema shape: no resolution, no check of the values.
@@ -786,8 +1143,15 @@ fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Confi
     let profile = folders.profile()?;
     let mut locations: Vec<Location> = Vec::new();
     let mut absent: Vec<String> = Vec::new();
+    let mut shapes: Vec<PolicyLocation> = Vec::new();
     for rl in &raw_locations {
         let (applies, trash) = check_shape(rl)?;
+        shapes.push(PolicyLocation {
+            text: rl.path.clone(),
+            mode: rl.mode,
+            applies,
+            trash,
+        });
         let Some((link, target, redirected)) = resolve_pair(&rl.path, folders)? else {
             if rl.mode != Mode::Protected {
                 absent.push(rl.path.clone());
@@ -816,6 +1180,7 @@ fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Confi
     }
 
     Ok(Config {
+        policy: policy_of(&default, &rights, &shapes),
         locations,
         default,
         rights,
@@ -1183,5 +1548,80 @@ mod tests {
         assert_eq!(doc.rights, Some(DocRights { duration: "3d".into(), renew_grant: true }));
         assert_eq!(parse_document(&emit(&doc)).unwrap(), doc);
         assert!(!emit(&builtin_document()).contains("[rights]"));
+    }
+
+    fn shape(text: &str, mode: Mode, trash: Option<TrashPolicy>) -> PolicyLocation {
+        PolicyLocation {
+            text: text.into(),
+            mode,
+            applies: Applies::Tree,
+            trash,
+        }
+    }
+
+    fn rendered(locations: &[PolicyLocation], trash: TrashPolicy, rights: RightsPolicy) -> String {
+        policy_of(&DefaultRule { mode: Mode::Created, trash }, &rights, locations)
+    }
+
+    #[test]
+    fn location_text_survives_the_policy_encoding_and_leaves_no_separator() {
+        for text in ["", "C:\\a b\\caf\u{e9}", "x|y:z=w,v%41", "tab\there\nnewline", "\u{1f600}"] {
+            let encoded = encode_text(text);
+            assert!(!encoded.contains(['|', ':', '=', ',', '\n', ' ']), "{encoded}");
+            assert_eq!(decode_text(&encoded).as_deref(), Some(text));
+        }
+        assert_eq!(decode_text("%4"), None);
+        assert_eq!(decode_text("%zz"), None);
+    }
+
+    #[test]
+    fn the_policy_is_one_line_that_parses_back() {
+        let locs = [
+            shape("C:\\a", Mode::Touched, Some(TrashPolicy::None)),
+            shape("C:\\b|c", Mode::Created, Some(TrashPolicy::Keep(3_600))),
+        ];
+        let p = rendered(&locs, TrashPolicy::Keep(86_400), RightsPolicy::default());
+        assert!(!p.contains('\n'));
+        let parsed = parse_policy(&p).expect("the policy parses");
+        assert_eq!(parsed.locations[1][0], "C:\\b|c");
+        assert!(parse_policy("v2|default=a:b|rights=1:0").is_none());
+        assert!(parse_policy("garbage").is_none());
+    }
+
+    #[test]
+    fn differences_name_each_item_and_a_garbage_record_is_reported_unreadable() {
+        let old = rendered(
+            &[shape("A", Mode::Touched, Some(TrashPolicy::None)), shape("B", Mode::Created, Some(TrashPolicy::Keep(259_200)))],
+            TrashPolicy::Keep(259_200),
+            RightsPolicy::default(),
+        );
+        let new = rendered(
+            &[shape("B", Mode::Created, Some(TrashPolicy::None)), shape("C", Mode::Touched, Some(TrashPolicy::None))],
+            TrashPolicy::None,
+            RightsPolicy { duration_secs: 30 * 86_400, renew_grant: true },
+        );
+        assert_eq!(
+            policy_differences(&old, &new),
+            vec![
+                "default.trash 3d -> none",
+                "rights.duration 1d -> 30d",
+                "rights.renew_grant false -> true",
+                "location B: trash 3d -> none",
+                "location C: added",
+                "location A: removed",
+            ]
+        );
+        assert_eq!(policy_differences("garbage", &new), vec!["the recorded policy is unreadable"]);
+        let swapped = rendered(
+            &[shape("B", Mode::Created, Some(TrashPolicy::None)), shape("A", Mode::Touched, Some(TrashPolicy::None))],
+            TrashPolicy::None,
+            RightsPolicy::default(),
+        );
+        let straight = rendered(
+            &[shape("A", Mode::Touched, Some(TrashPolicy::None)), shape("B", Mode::Created, Some(TrashPolicy::None))],
+            TrashPolicy::None,
+            RightsPolicy::default(),
+        );
+        assert_eq!(policy_differences(&straight, &swapped), vec!["locations reordered"]);
     }
 }

@@ -160,6 +160,10 @@ impl World {
     fn registry(&self) -> Registry {
         Registry::open(&self.dirs.db_dir).unwrap()
     }
+    /// The operator accepts the configuration as it stands.
+    fn accept(&self) {
+        moira::config::accept_locations(&self.fake, &self.dirs, &mut self.registry(), self.now).unwrap();
+    }
     fn dir(&self, rel: &str) -> PathBuf {
         let p = self.root().join(rel);
         std::fs::create_dir_all(&p).unwrap();
@@ -381,6 +385,7 @@ fn a_target_under_a_protected_self_location_is_detached_beside_it() {
         ),
     )
     .unwrap();
+    w.accept();
     let d = w.dir("profile/granted");
     filled(&d);
     w.grant(&d);

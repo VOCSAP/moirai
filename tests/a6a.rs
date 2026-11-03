@@ -103,6 +103,7 @@ fn save_world() -> (World, Document, String) {
     ]);
     let text = config::emit(&d);
     std::fs::write(w.config_file(), &text).unwrap();
+    config::accept_locations(&w.fake, &w.dirs, &mut w.registry(), w.now).unwrap();
     let fp = config::content_fingerprint(text.as_bytes());
     (w, d, fp)
 }

@@ -233,6 +233,10 @@ impl World {
     fn registry(&self) -> Registry {
         Registry::open(&self.dirs.db_dir).unwrap()
     }
+    /// The operator accepts the configuration as it stands.
+    fn accept(&self) {
+        moira::config::accept_locations(&self.fake, &self.dirs, &mut self.registry(), self.now).unwrap();
+    }
     fn dir(&self, rel: &str) -> PathBuf {
         let p = self.root().join(rel);
         std::fs::create_dir_all(&p).unwrap();
@@ -715,6 +719,7 @@ fn a_folder_made_by_mktemp_under_a_trash_location_is_trashed_listed_and_its_righ
         "schema = 1\n[[location]]\npath = \"%TEMP%\"\nmode = \"created\"\ntrash = \"72h\"\n[default]\nmode = \"created\"\ntrash = \"72h\"\n",
     )
     .unwrap();
+    w.accept();
     let m = w.mktemp();
     filled(&m);
     let before = r(&m);
@@ -995,6 +1000,7 @@ fn restore_refuses_a_destination_under_a_protected_tree() {
         ),
     )
     .unwrap();
+    w.accept();
     expect_code(w.restore(&id), Code::Protected, 1);
     assert!(w.trash().join(&id).join("a.txt").exists());
     assert_eq!(w.row(&id).state, TrashState::Moved);
@@ -1607,6 +1613,8 @@ mod binary {
             db_dir: b.home.clone(),
         };
         std::fs::write(dirs.config_file(), config).unwrap();
+        let accepted = operator(&b, &[]).args(["config", "accept"]).output().unwrap();
+        assert_eq!(accepted.status.code(), Some(0), "{}", String::from_utf8_lossy(&accepted.stderr));
         b
     }
 

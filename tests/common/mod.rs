@@ -19,6 +19,22 @@ pub fn real_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
+/// The operator accepts, in `home` (configuration and database together), the
+/// configuration file as it stands.
+pub fn accept_config(home: &Path) {
+    try_accept_config(home).unwrap();
+}
+
+/// Like [`accept_config`]; an invalid configuration cannot be accepted.
+pub fn try_accept_config(home: &Path) -> Result<(), MoiraError> {
+    let dirs = Dirs {
+        config_dir: home.to_path_buf(),
+        db_dir: home.to_path_buf(),
+    };
+    let mut registry = moira::registry::Registry::open(home)?;
+    moira::config::accept_locations(&moira::folders::SystemFolders, &dirs, &mut registry, real_now()).map(|_| ())
+}
+
 pub fn listing(p: &Path) -> Option<Vec<String>> {
     std::fs::read_dir(p).ok().map(|d| {
         let mut names: Vec<String> = d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();

@@ -38,7 +38,7 @@ probes/target/release/trash_root.exe C D    # corbeille à la racine des volumes
 
 ## Invariants
 
-- **Contenu de la configuration non verrouillé** : `moira config accept` ne fixe que l'identité des emplacements. Un changement de mode, de `trash`, des emplacements ou de `[rights]` prend effet sans confirmation (voir « Limites connues » du plan).
+- **Contenu de la configuration verrouillé** : `moira config accept` fixe l'identité des emplacements et le contenu effectif (ligne `policy=` du fichier `state`, clé `policy_seen` de la base). Un changement de mode, de `trash`, d'`applies`, des emplacements, de `[default]` ou de `[rights]` est refusé (`MOIRA-E-CONFIG`) jusqu'à acceptation, là où l'est un emplacement retargeté. Un `config.toml` dont aucune copie ne porte la ligne est refusé de même ; seule la table intégrée est enregistrée sans l'opérateur. Reste : supprimer `config.toml`, `state`, `config_seen` et `policy_seen` ramène à la table intégrée (voir « Limites connues » du plan).
 - **Échec fermé** : configuration illisible, chemin non résolu, reparse point, droit absent ou expiré, tout doute donne un refus. Jamais de repli sur une comparaison textuelle de chemins.
 - **Identité physique** : un chemin se ramène à une forme Windows, puis l'identité vient du handle (numéro de série du volume + FileId). Depuis WSL, l'inode de `/mnt/<lettre>` n'est pas le FileId (mesuré : FileId + 2) ; on traduit le chemin et on résout côté Windows.
 - **Jamais de suppression d'une racine de zone, d'un ancêtre d'objet protégé, ni de la racine d'un dépôt principal.**

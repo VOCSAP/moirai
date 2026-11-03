@@ -91,6 +91,7 @@ impl Rig {
             ),
         )
         .unwrap();
+        let _ = common::try_accept_config(&self.home);
     }
 
     fn at(&self, rel: &str) -> PathBuf {

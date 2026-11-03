@@ -16,6 +16,8 @@ pub struct State {
     pub config_seen: Option<String>,
     /// `<key>=<identities>,...`, see `config`.
     pub locations: Option<String>,
+    /// The accepted configuration content, one line, see `config`.
+    pub policy: Option<String>,
 }
 
 fn err(msg: impl Into<String>) -> MoiraError {
@@ -34,6 +36,9 @@ impl State {
         if let Some(l) = &self.locations {
             s.push_str(&format!("locations={l}\n"));
         }
+        if let Some(p) = &self.policy {
+            s.push_str(&format!("policy={p}\n"));
+        }
         s
     }
 
@@ -44,6 +49,7 @@ impl State {
                 Some(("db_created", "1")) => st.db_created = true,
                 Some(("config_seen", v)) if !v.is_empty() => st.config_seen = Some(v.to_string()),
                 Some(("locations", v)) => st.locations = Some(v.to_string()),
+                Some(("policy", v)) if !v.is_empty() => st.policy = Some(v.to_string()),
                 _ => return Err(err(format!("the state file has an unreadable line: {}", escape(line)))),
             }
         }
@@ -98,6 +104,7 @@ mod tests {
             db_created: true,
             config_seen: Some("ab".into()),
             locations: Some("k=v,k2=v2".into()),
+            policy: Some("v1|default=created:259200".into()),
         };
         write(d.path(), &s).unwrap();
         assert_eq!(read(d.path()).unwrap(), Some(s));
@@ -111,7 +118,7 @@ mod tests {
     #[test]
     fn unparsable_state_is_a_config_error() {
         let d = dir();
-        for bad in ["junk\n", "db_created=2\n", "config_seen=\n", "other=1\n"] {
+        for bad in ["junk\n", "db_created=2\n", "config_seen=\n", "policy=\n", "other=1\n"] {
             std::fs::write(d.path().join(STATE_FILE), bad).unwrap();
             assert_eq!(read(d.path()).unwrap_err().code(), Code::Config, "{bad:?}");
         }
@@ -167,6 +174,7 @@ mod tests {
                             db_created: true,
                             config_seen: Some(format!("w{t}-{}", i % 3)),
                             locations: None,
+                            policy: None,
                         };
                         if let Err(e) = write(&p, &s) {
                             failures.push(e.to_string());

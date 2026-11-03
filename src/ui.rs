@@ -630,6 +630,7 @@ fn write_reply(stream: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
 struct CheckInfo {
     ok: bool,
     changed: bool,
+    content_changed: bool,
     text: String,
     error: Option<String>,
 }
@@ -642,13 +643,15 @@ fn check_info(folders: &dyn FolderSource, dirs: &Dirs) -> CheckInfo {
             CheckInfo {
                 ok: !changed,
                 changed,
+                content_changed: report.content_pending(),
                 text: config::check_text(&report),
-                error: changed.then(|| config::changed_error().to_string()),
+                error: report.locations_changed().then(|| report.refusal().to_string()),
             }
         }
         Err(e) => CheckInfo {
             ok: false,
             changed: false,
+            content_changed: false,
             text: String::new(),
             error: Some(e.to_string()),
         },
@@ -661,9 +664,10 @@ fn json_opt(s: &Option<String>) -> String {
 
 fn check_json(c: &CheckInfo) -> String {
     format!(
-        "{{\"ok\":{},\"changed\":{},\"text\":{},\"error\":{}}}",
+        "{{\"ok\":{},\"changed\":{},\"content_changed\":{},\"text\":{},\"error\":{}}}",
         c.ok,
         c.changed,
+        c.content_changed,
         json_str(&c.text),
         json_opt(&c.error)
     )

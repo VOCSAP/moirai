@@ -125,12 +125,6 @@ impl Command {
     /// resolved target and scope itself, once its own refusals are behind it.
     fn action(&self) -> Option<Action> {
         let (command, target, scope, effect) = match self {
-            Command::ConfigAccept => (
-                "config accept",
-                None,
-                None,
-                "records the identities the configured locations resolve to now as the accepted ones",
-            ),
             Command::DbInit => (
                 "db init",
                 None,
@@ -311,6 +305,9 @@ fn dispatch(args: &[String], ctx: &Context, carry: &mut Option<Carry>) -> Result
                 ),
             ));
         }
+        if matches!(cmd, Command::ConfigAccept) {
+            return config_accept(ctx);
+        }
         if let Some(action) = cmd.action() {
             ctx.confirmer.confirm(&action).map_err(|e| Failure::refused(label, &e))?;
         }
@@ -372,7 +369,7 @@ fn config_check(ctx: &Context) -> Result<String, Failure> {
     let report = config::check(ctx.folders, &dirs, &registry).map_err(refuse)?;
     let out = config::check_text(&report);
     if report.any_changed() {
-        let mut f = Failure::refused("config check", &config::changed_error());
+        let mut f = Failure::refused("config check", &report.refusal());
         f.stdout = out;
         return Err(f);
     }
@@ -383,8 +380,19 @@ fn config_accept(ctx: &Context) -> Result<String, Failure> {
     let refuse = |e: MoiraError| Failure::refused("config accept", &e);
     let dirs = ctx.dirs().map_err(refuse)?;
     let mut registry = Registry::open(&dirs.db_dir).map_err(refuse)?;
-    let cfg = config::accept_locations(ctx.folders, &dirs, &mut registry, ctx.now).map_err(refuse)?;
-    Ok(format!("accepted the identities of {} configured locations\n", cfg.locations.len()))
+    let shown = config::preview(ctx.folders, &dirs, &registry).map_err(refuse)?;
+    let action = Action {
+        command: "config accept".into(),
+        target: None,
+        scope: None,
+        effect: shown.effect.clone(),
+    };
+    ctx.confirmer.confirm(&action).map_err(refuse)?;
+    let cfg = config::accept_shown(ctx.folders, &dirs, &mut registry, ctx.now, &shown).map_err(refuse)?;
+    Ok(format!(
+        "accepted the identities of {} configured locations and the configuration content\n",
+        cfg.locations.len()
+    ))
 }
 
 fn db_init(ctx: &Context) -> Result<String, Failure> {

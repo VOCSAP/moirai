@@ -1192,10 +1192,11 @@ fn config_check_of_a_good_file_writes_nothing() {
         "schema = 1\n[[location]]\npath = \"%TEMP%\"\nmode = \"touched\"\ntrash = \"none\"\n[default]\nmode = \"created\"\ntrash = \"72h\"\n",
     )
     .unwrap();
+    moira::config::accept_locations(&w.fake, &w.dirs, &mut w.registry(), NOW).unwrap();
     let before = dump(&w.dirs.db_dir);
     let state = std::fs::read(w.dirs.config_dir.join("state")).unwrap();
     let out = w.run(&plain_env(), w.root(), &["config", "check"]).unwrap();
-    assert!(out.contains("source: file"), "{out}");
+    assert!(out.contains("source: file") && out.contains("content: accepted"), "{out}");
     assert_eq!(dump(&w.dirs.db_dir), before);
     assert_eq!(std::fs::read(w.dirs.config_dir.join("state")).unwrap(), state);
 }
@@ -1371,10 +1372,15 @@ fn a_refused_confirmation_changes_nothing_and_exits_1_with_its_code() {
         seen: Default::default(),
         refuse: true,
     };
-    for cmd in [&["config", "accept"][..], &["db", "init"], &["clock", "reset"]] {
+    for cmd in [&["db", "init"][..], &["clock", "reset"]] {
         expect_code(with_confirmer(&w, &refuse, &plain_env(), cmd), Code::NotConfirmed, 1);
     }
     assert!(!w.dirs.config_dir.exists() && !w.dirs.db_dir.exists(), "a refused confirmation created state");
+    // `config accept` shows the configuration it would record, so it needs the database first.
+    w.start();
+    let before = dump(&w.dirs.db_dir);
+    expect_code(with_confirmer(&w, &refuse, &plain_env(), &["config", "accept"]), Code::NotConfirmed, 1);
+    assert_eq!(dump(&w.dirs.db_dir), before);
     // A grant checks everything that can refuse before it asks, so the
     // database exists by then; what the refusal must leave out is the right.
     let f = expect_code(
@@ -1961,8 +1967,17 @@ mod binary {
         let (home, dir) = (sb.root.join("home"), sb.root.join("work"));
         std::fs::create_dir_all(&dir).unwrap();
         let grant = ["grant", dir.to_str().unwrap(), "--session", SESSION_A];
-        for args in [&["config", "accept"][..], &["db", "init"], &["clock", "reset"], &grant[..]] {
-            let mut child = bin_without_console(&home, &[])
+        // `config accept` reads the configuration to show it, so it needs a database before the console check.
+        let accept_home = sb.root.join("home-accept");
+        moira::registry::Registry::create(&accept_home).unwrap();
+        let bytes_before = std::fs::read(accept_home.join("moira.db")).unwrap();
+        for (args, home) in [
+            (&["config", "accept"][..], &accept_home),
+            (&["db", "init"][..], &home),
+            (&["clock", "reset"][..], &home),
+            (&grant[..], &home),
+        ] {
+            let mut child = bin_without_console(home, &[])
                 .args(args)
                 .creation_flags(DETACHED_PROCESS)
                 .stdin(std::process::Stdio::piped())
@@ -1978,7 +1993,9 @@ mod binary {
             assert!(err.contains("MOIRA-E-TOOL-CALL") && err.contains("interactive terminal"), "{args:?}: {err}");
             assert!(err.contains("winpty") && err.contains("Windows Terminal"), "{args:?}: {err}");
             if args[0] == "grant" {
-                assert!(no_right_in(&home), "{args:?}: a grant without a console left a right");
+                assert!(no_right_in(home), "{args:?}: a grant without a console left a right");
+            } else if args[0] == "config" {
+                assert_eq!(std::fs::read(accept_home.join("moira.db")).unwrap(), bytes_before, "{args:?}");
             } else {
                 assert!(!home.exists(), "{args:?}: a command without a console changed something");
             }

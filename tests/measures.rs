@@ -5,6 +5,8 @@
 
 #![cfg(feature = "test-hooks")]
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -233,6 +235,7 @@ fn launch_times() {
         ),
     )
     .unwrap();
+    common::accept_config(&rig.home);
 
     let mut rows = vec![
         sample("idle launch (`paths`)", || run(&rig, &[os("paths")]).0),

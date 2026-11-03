@@ -40,6 +40,7 @@ pub fn start(folders: &dyn FolderSource, dirs: &Dirs, now: i64) -> Result<Starte
                 db_created: true,
                 config_seen: registry.config_seen()?,
                 locations: registry.locations_seen()?,
+                policy: registry.policy_seen()?,
             },
         )?;
     }
