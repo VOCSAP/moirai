@@ -354,6 +354,29 @@ pub fn candidate_chain(snap: &Snapshot, folder: bool) -> Result<(WinPath, Vec<Id
     chain_of(plain_folder(&declared(&snap.target)?)?)
 }
 
+/// The Pre side of a folder that a flat reading found new in `holder`: it was
+/// absent from there at `opened`. Its creation date is checked by the reader.
+pub fn appeared_snapshot(path: &str, holder: &Identity, opened: u64) -> Snapshot {
+    Snapshot {
+        target: path.to_string(),
+        file: None,
+        absent: Some(Absent { path: path.to_string(), parent: hex(holder) }),
+        parent: None,
+        opened,
+    }
+}
+
+/// A snapshot that only names `path`, for what a decision reports it by.
+pub fn named_snapshot(path: &str, opened: u64) -> Snapshot {
+    Snapshot { target: path.to_string(), file: None, absent: None, parent: None, opened }
+}
+
+/// The folder at `path` and its physical ancestors, nearest first: the
+/// identities a right covering the folder is looked for on.
+pub fn folder_chain(path: &str) -> Result<(WinPath, Vec<Identity>), MoiraError> {
+    chain_of(plain_folder(&declared(path)?)?)
+}
+
 /// The folder a decision gives a right on, once the location mode and every
 /// protection have been applied; `None` grants nothing. Read only.
 pub fn resolve_unit(

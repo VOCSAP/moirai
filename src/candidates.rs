@@ -4,6 +4,7 @@
 //! decides whether anything was created, so a wrong guess costs one reading
 //! and never grants a right.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::Instant;
@@ -68,6 +69,68 @@ pub struct Candidate {
     pub role: Role,
 }
 
+/// A temporary or named folder where the command may make a folder it does not
+/// name, canonical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Zone {
+    pub path: String,
+    /// Named by a generator (`mktemp -d`), which gives the folder a name of a
+    /// known shape.
+    pub generator: bool,
+    /// The shape of that name; `Some` exactly when `generator` is.
+    pub pattern: Option<NamePattern>,
+}
+
+/// The name a generator gives its folder: `prefix` then `random` letters and digits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamePattern {
+    pub prefix: String,
+    pub random: usize,
+}
+
+impl NamePattern {
+    pub fn matches(&self, name: &str) -> bool {
+        name.strip_prefix(self.prefix.as_str())
+            .is_some_and(|rest| rest.chars().count() == self.random && rest.chars().all(|c| c.is_ascii_alphanumeric()))
+    }
+}
+
+/// What a command selects to look at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub candidates: Vec<Candidate>,
+    /// Folders a verb that can make one names, never those only a move verb or
+    /// a reading verb names.
+    pub zones: Vec<Zone>,
+    /// Every verb of the command only reads (and nothing is redirected to a
+    /// file): what appears in the working folder is no sign of work there.
+    pub read_only: bool,
+    /// A move verb (`mv`, `move`, `ren`, `rename`, `Move-Item`, `mi`,
+    /// `Rename-Item`, `git mv`, `robocopy /MOV`) appears anywhere in the
+    /// command, whatever its arguments: what arrives in a folder may then have
+    /// been renamed or copied there, with a fresh identity and creation date.
+    pub moves: bool,
+}
+
+/// A zone as the parser saw it, with whether only inert verbs name it so far.
+struct ZoneNote {
+    path: String,
+    pattern: Option<NamePattern>,
+    inert: bool,
+}
+
+/// Zones kept per command.
+const MAX_ZONES: usize = 8;
+/// Nesting of `$(...)` and backticks that is looked into.
+const MAX_SUB_LEVEL: usize = 4;
+/// Text of command substitutions looked into, all told, with a fixed cost each.
+const MAX_SUB_BYTES: usize = 256 * 1024;
+const SUB_COST: usize = 256;
+/// A command substitution longer than this is not looked into.
+const MAX_SUB_TEXT: usize = 64 * 1024;
+/// Command substitutions kept per text.
+const MAX_SUBS: usize = 16;
+
 /// Verbs that only read what they name: a deny-list for grants, so a verb that
 /// is not here keeps the general rule. A reader can be pointed at a file while
 /// something else writes it (`tail app.log`), and its argument is never evidence
@@ -118,37 +181,43 @@ pub fn candidates_within(
     exp: &Expansions,
     deadline: Option<Instant>,
 ) -> Vec<Candidate> {
+    select_within(command, shell, cwd, exp, deadline).candidates
+}
+
+/// [`candidates_within`] with the zones the command names and whether it only reads.
+pub fn select_within(
+    command: &str,
+    shell: ShellKind,
+    cwd: &str,
+    exp: &Expansions,
+    deadline: Option<Instant>,
+) -> Selection {
     let text = match command.char_indices().nth(MAX_COMMAND) {
         Some((end, _)) => &command[..end],
         None => command,
     };
-    let mut parser = Parser {
-        shell,
-        exp,
-        lexer: Lexer {
-            c: text.chars().collect(),
-            i: 0,
-            shell,
-            exp,
-            heredocs: Vec::new(),
-            queue: VecDeque::new(),
-            steps: 0,
-            next_clock: 0,
-            deadline,
-        },
-        cwd: resolve(cwd, None, shell, exp),
-        vars: Vars::default(),
-        poisoned: false,
-        saved: Vec::new(),
-        deep: 0,
-        pending_or: None,
-        role: Role::default(),
-        out: Vec::new(),
-        seen: HashMap::new(),
-        tried: 0,
-    };
+    let roots = [&exp.temp, &exp.tmp, &exp.tmpdir]
+        .into_iter()
+        .flatten()
+        .filter_map(|r| resolve(r, None, shell, exp))
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    let subs_left = Cell::new(MAX_SUB_BYTES);
+    let mut parser = Parser::new(text, shell, exp, resolve(cwd, None, shell, exp), Vars::default(), deadline, roots, 0, &subs_left);
     parser.run();
-    parser.out
+    // A library call that moves shows in no word; a text cut at the bound is unread.
+    parser.moves |= mentions_library_move(text) || text.len() < command.len();
+    Selection {
+        candidates: parser.out,
+        zones: parser
+            .zones
+            .into_iter()
+            .filter(|z| !z.inert)
+            .map(|z| Zone { path: z.path, generator: z.pattern.is_some(), pattern: z.pattern })
+            .collect(),
+        read_only: !parser.non_read,
+        moves: parser.moves,
+    }
 }
 
 /// Variables a command assigned, bounded: a value that does not fit, or a
@@ -196,6 +265,17 @@ struct Word {
     assign: Option<(String, usize)>,
     /// PowerShell `$name =`: the lower-case name.
     ps_assign: Option<String>,
+    /// What the word held before its first unknown part.
+    prefix: Option<String>,
+    /// PowerShell `( ... )` the word holds: the text between the parentheses.
+    sub: Option<String>,
+}
+
+/// Notes the static prefix of a word once an unknown part has made it dynamic.
+fn note_prefix(raw: &str, w: &mut Word) {
+    if w.dynamic && w.prefix.is_none() {
+        w.prefix = Some(raw.replace(OPEN, "{").replace(CLOSE, "}").replace(COMMA, ","));
+    }
 }
 
 impl Word {
@@ -239,6 +319,14 @@ struct Lexer<'a> {
     steps: usize,
     next_clock: usize,
     deadline: Option<Instant>,
+    /// Text of the command substitutions read so far, not yet looked into.
+    subs: Vec<String>,
+    /// Some text was read without being looked into: a substitution too long
+    /// or too many, a process substitution, a PowerShell script block, or the
+    /// end of the text cut by a bound.
+    unexamined: bool,
+    /// A here-document was opened.
+    heredoc_seen: bool,
 }
 
 fn is_name(s: &str) -> bool {
@@ -266,6 +354,9 @@ impl Lexer<'_> {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 self.steps = MAX_STEPS + 1;
             }
+        }
+        if self.steps > MAX_STEPS {
+            self.unexamined = true;
         }
         self.steps > MAX_STEPS
     }
@@ -369,6 +460,7 @@ impl Lexer<'_> {
         if self.at(1) == Some('(') && self.bash() {
             self.i += 1;
             self.skip_balanced('(', ')');
+            self.unexamined = true;
             self.queue.push_back(Tok::Word(Word { dynamic: true, ..Word::default() }));
             return None;
         }
@@ -401,6 +493,7 @@ impl Lexer<'_> {
                     self.i += 1;
                 }
                 let delim = self.heredoc_delimiter();
+                self.heredoc_seen = true;
                 self.heredocs.push((delim, strip));
                 None
             }
@@ -507,6 +600,25 @@ impl Lexer<'_> {
         }
     }
 
+    /// Keeps the text between the delimiter at `from` and the one just passed,
+    /// for a look at the commands it runs.
+    fn note_sub(&mut self, from: usize) {
+        let end = self.i;
+        if end <= from + 1 {
+            return;
+        }
+        if self.subs.len() >= MAX_SUBS || end - from > MAX_SUB_TEXT {
+            self.unexamined = true;
+            return;
+        }
+        let inner = &self.c[from + 1..end];
+        let inner = match inner.last() {
+            Some(')' | '`') => &inner[..inner.len() - 1],
+            _ => inner,
+        };
+        self.subs.push(inner.iter().collect());
+    }
+
     fn put(raw: &mut String, w: &mut Word, ch: char) {
         if raw.len() >= MAX_WORD {
             w.glob = true;
@@ -541,6 +653,7 @@ impl Lexer<'_> {
         }
         while let Some(c) = self.peek() {
             self.steps += 1;
+            note_prefix(&raw, &mut w);
             if self.ends_word(c) || self.exhausted() {
                 break;
             }
@@ -576,6 +689,7 @@ impl Lexer<'_> {
                     }
                 }
                 '`' => {
+                    let from = self.i;
                     self.i += 1;
                     while let Some(n) = self.peek() {
                         self.i += 1;
@@ -586,6 +700,7 @@ impl Lexer<'_> {
                             self.i += 1;
                         }
                     }
+                    self.note_sub(from);
                     w.dynamic = true;
                 }
                 '\'' => {
@@ -621,7 +736,15 @@ impl Lexer<'_> {
                     self.i += 1;
                 }
                 '{' | '(' if ps => {
+                    let from = self.i;
                     self.skip_balanced(c, if c == '{' { '}' } else { ')' });
+                    if c == '{' {
+                        self.unexamined = true;
+                    }
+                    if c == '(' && w.sub.is_none() && self.i - from <= MAX_WORD {
+                        let inner: String = self.c[from + 1..self.i].iter().collect();
+                        w.sub = Some(inner.strip_suffix(')').unwrap_or(&inner).to_string());
+                    }
                     w.dynamic = true;
                 }
                 '@' if ps && matches!(self.at(1), Some('(' | '{')) => {
@@ -655,6 +778,7 @@ impl Lexer<'_> {
                 }
             }
         }
+        note_prefix(&raw, &mut w);
         if self.i == start {
             self.i += 1;
             return;
@@ -760,6 +884,7 @@ impl Lexer<'_> {
         let ps = !self.bash();
         while let Some(c) = self.peek() {
             self.i += 1;
+            note_prefix(raw, w);
             match c {
                 '"' => {
                     if ps && self.peek() == Some('"') {
@@ -791,6 +916,7 @@ impl Lexer<'_> {
                     }
                 }
                 '`' => {
+                    let from = self.i - 1;
                     while let Some(n) = self.peek() {
                         self.i += 1;
                         if n == '`' {
@@ -800,6 +926,7 @@ impl Lexer<'_> {
                             self.i += 1;
                         }
                     }
+                    self.note_sub(from);
                     w.dynamic = true;
                 }
                 '$' => {
@@ -817,7 +944,9 @@ impl Lexer<'_> {
         let ps = !self.bash();
         match self.peek() {
             Some('(') => {
+                let from = self.i;
                 self.skip_balanced('(', ')');
+                self.note_sub(from);
                 w.dynamic = true;
             }
             Some('{') => {
@@ -830,7 +959,13 @@ impl Lexer<'_> {
                     }
                     name.push(c);
                 }
-                if ps || is_name(&name) {
+                if !ps && name == "TMPDIR:-/tmp" {
+                    // The usual way of writing the temporary folder of a script.
+                    match self.exp.tmpdir {
+                        Some(_) => self.substitute("TMPDIR", raw, w, vars, quoted),
+                        None => raw.push_str("/tmp"),
+                    }
+                } else if ps || is_name(&name) {
                     self.substitute(&name, raw, w, vars, quoted);
                 } else {
                     w.dynamic = true;
@@ -883,6 +1018,7 @@ impl Lexer<'_> {
             },
             None => match key.as_str() {
                 "env:temp" => self.exp.temp.clone(),
+                "env:tmp" => self.exp.tmp.clone(),
                 "env:userprofile" => self.exp.userprofile.clone(),
                 _ => None,
             },
@@ -1054,6 +1190,107 @@ fn gives_script(t: &str) -> bool {
     false
 }
 
+const MOVE_WORDS: [&str; 8] = ["mv", "move", "ren", "rename", "rename-item", "move-item", "mi", "rni"];
+
+/// A word that is itself a move verb, wherever it stands in the command.
+fn is_move_word(t: &str) -> bool {
+    MOVE_WORDS.contains(&stem(t).as_str())
+}
+
+/// Words that run text the tokenizer cannot read.
+const OPAQUE_WORDS: [&str; 6] = ["eval", "iex", "invoke-expression", "alias", "invoke-command", "icm"];
+
+fn is_opaque_word(t: &str) -> bool {
+    OPAQUE_WORDS.contains(&stem(t).as_str())
+}
+
+/// The command word a wrapper runs: what stands after its options (and, for
+/// `timeout`, its duration), after `-exec` for `find`, or in `-FilePath` for
+/// `Start-Process`. It is a command position like any other.
+fn wrapped_command<'a>(name: &str, args: &'a [Word]) -> Option<&'a Word> {
+    let option = |w: &Word| !w.dynamic && w.text.len() > 1 && w.text.starts_with('-');
+    let valued: &[&str] = match name {
+        "sudo" | "doas" => &["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R"],
+        "nice" => &["-n"],
+        "env" => &["-u", "-C", "-S"],
+        "timeout" => &["-s", "-k"],
+        "xargs" => &["-I", "-n", "-L", "-P", "-E", "-d", "-s", "-a", "-l"],
+        _ => &[],
+    };
+    match name {
+        "find" => args
+            .iter()
+            .position(|w| !w.dynamic && matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+            .and_then(|i| args.get(i + 1)),
+        "start-process" | "saps" | "start" => {
+            match args.iter().position(|w| !w.dynamic && w.text.eq_ignore_ascii_case("-filepath")) {
+                Some(i) => args.get(i + 1),
+                None => args.iter().find(|w| !option(w)),
+            }
+        }
+        "env" | "sudo" | "doas" | "nohup" | "time" | "timeout" | "nice" | "xargs" | "command" | "builtin" | "exec" => {
+            let mut skip_duration = name == "timeout";
+            let mut i = 0;
+            while let Some(w) = args.get(i) {
+                if w.assign.is_some() && !w.dynamic {
+                    i += 1;
+                } else if option(w) {
+                    i += 1 + usize::from(valued.contains(&w.text.as_str()));
+                } else if skip_duration {
+                    skip_duration = false;
+                    i += 1;
+                } else {
+                    return Some(w);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Interpreters whose `-c` or `-e` argument is a program.
+const INTERPRETERS: [&str; 11] = ["python", "python3", "py", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua"];
+
+/// A short option cluster that takes a program (`-c`, `-e`, `-pe`, `-lne`).
+fn is_inline_flag(t: &str) -> bool {
+    (t.starts_with('-') && !t.starts_with("--") && t.len() > 1 && t[1..].contains(['c', 'e', 'E']))
+        || matches!(t, "--eval" | "--print" | "--command")
+}
+
+/// The text names an interpreter somewhere.
+fn mentions_interpreter(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| INTERPRETERS.contains(&tok) || matches!(tok, "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell" | "cmd"))
+}
+
+/// A text that calls a library function that moves, wherever it stands: no
+/// shell word shows it.
+fn mentions_library_move(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    ["shutil.move", "os.rename", "os.replace", "movedirectory", "movefile"].iter().any(|p| lower.contains(p))
+}
+
+/// The words of a command include `robocopy` and a `/MOV` or `/MOVE` switch.
+fn is_robocopy_move(words: &[Word]) -> bool {
+    words.iter().any(|w| !w.dynamic && stem(&w.text) == "robocopy")
+        && words.iter().any(|w| !w.dynamic && matches!(w.text.to_ascii_lowercase().as_str(), "/mov" | "/move"))
+}
+
+/// A script text that names a move verb, `robocopy /MOV`, or a library call that
+/// moves, anywhere in it: the tokenizer does not read a script, so a word of it
+/// that is a move verb counts, which only costs coverage.
+fn mentions_move(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    (lower.contains("robocopy") && lower.contains("/mov"))
+        || ["shutil.move", "os.rename", "os.replace"].iter().any(|p| lower.contains(p))
+        || lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).any(|tok| {
+            MOVE_WORDS.contains(&tok) || matches!(tok, "movedirectory" | "movefile" | "movefileex")
+        })
+}
+
 /// A command that renames or moves what it names.
 fn is_move(name: &str, args: &[Word]) -> bool {
     match name {
@@ -1102,22 +1339,144 @@ struct Parser<'a> {
     seen: HashMap<String, usize>,
     /// Words turned into paths so far, kept or not.
     tried: usize,
+    zones: Vec<ZoneNote>,
+    /// The temporary folders of the hook environment, canonical and in lower case.
+    roots: Vec<String>,
+    /// A verb that neither reads nor moves, a redirection to a file, or a
+    /// command that is not known, was seen.
+    non_read: bool,
+    /// A move verb was seen, whatever its arguments.
+    moves: bool,
+    /// Depth of the command substitution this text comes from.
+    level: usize,
+    /// What may still be spent looking into command substitutions, for the whole command.
+    subs_left: &'a Cell<usize>,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        text: &str,
+        shell: ShellKind,
+        exp: &'a Expansions,
+        cwd: Option<String>,
+        vars: Vars,
+        deadline: Option<Instant>,
+        roots: Vec<String>,
+        level: usize,
+        subs_left: &'a Cell<usize>,
+    ) -> Parser<'a> {
+        Parser {
+            shell,
+            exp,
+            lexer: Lexer {
+                c: text.chars().collect(),
+                i: 0,
+                shell,
+                exp,
+                heredocs: Vec::new(),
+                queue: VecDeque::new(),
+                steps: 0,
+                next_clock: 0,
+                deadline,
+                subs: Vec::new(),
+                unexamined: false,
+                heredoc_seen: false,
+            },
+            cwd,
+            vars,
+            poisoned: false,
+            saved: Vec::new(),
+            deep: 0,
+            pending_or: None,
+            role: Role::default(),
+            out: Vec::new(),
+            seen: HashMap::new(),
+            tried: 0,
+            zones: Vec::new(),
+            roots,
+            non_read: false,
+            moves: false,
+            level,
+            subs_left,
+        }
+    }
+
+    /// Looks into the commands a `$(...)` or a backtick runs, for the folders
+    /// they make: their zones count, their candidates do not.
+    fn scan_sub(&mut self, text: &str) {
+        let cost = text.len() + SUB_COST;
+        if self.level >= MAX_SUB_LEVEL || self.subs_left.get() < cost {
+            self.moves = true;
+            return;
+        }
+        self.subs_left.set(self.subs_left.get() - cost);
+        let mut child = Parser::new(
+            text,
+            self.shell,
+            self.exp,
+            if self.poisoned { None } else { self.cwd.clone() },
+            self.vars.clone(),
+            self.lexer.deadline,
+            self.roots.clone(),
+            self.level + 1,
+            self.subs_left,
+        );
+        child.run();
+        self.non_read |= child.non_read;
+        self.moves |= child.moves;
+        for z in child.zones {
+            self.merge_zone(z);
+        }
+    }
+
+    fn merge_zone(&mut self, z: ZoneNote) {
+        let key = z.path.to_ascii_lowercase();
+        if let Some(known) = self.zones.iter_mut().find(|k| k.path.eq_ignore_ascii_case(&key)) {
+            if known.pattern.is_none() {
+                known.pattern = z.pattern;
+            }
+            known.inert &= z.inert;
+        } else if self.zones.len() < MAX_ZONES {
+            self.zones.push(z);
+        }
+    }
+
+    /// The command being read names `path` as a place where a folder may appear.
+    fn add_zone(&mut self, path: String, pattern: Option<NamePattern>) {
+        let inert = self.role.moved || self.role.read;
+        self.merge_zone(ZoneNote { path, pattern, inert });
+    }
+
     fn full(&self) -> bool {
         self.out.len() >= MAX_CANDIDATES || self.tried >= MAX_ATTEMPTS
     }
 
+    /// Reads the text. Whatever it could not look into is taken for a move: a
+    /// false alarm costs coverage, a miss lets a moved folder pass for a new one.
     fn run(&mut self) {
+        self.run_inner();
+        self.moves |= self.lexer.unexamined;
+        if self.lexer.heredoc_seen {
+            let text: String = self.lexer.c.iter().collect();
+            self.moves |= mentions_interpreter(&text);
+        }
+    }
+
+    fn run_inner(&mut self) {
         let mut words: Vec<Word> = Vec::new();
         let mut redirs: Vec<Word> = Vec::new();
         let mut pending: Option<Redir> = None;
         loop {
             if self.full() {
+                self.moves = true;
                 return;
             }
-            match self.lexer.next(&self.vars) {
+            let tok = self.lexer.next(&self.vars);
+            for text in std::mem::take(&mut self.lexer.subs) {
+                self.scan_sub(&text);
+            }
+            match tok {
                 None => {
                     self.finish(&words, &redirs, Op::Seq);
                     return;
@@ -1125,6 +1484,7 @@ impl Parser<'_> {
                 Some(Tok::Word(w)) => match pending.take() {
                     Some(Redir::Out) if redirs.len() < MAX_ATTEMPTS => redirs.push(w),
                     None if words.len() < MAX_ATTEMPTS => words.push(w),
+                    None => self.moves = true,
                     _ => {}
                 },
                 Some(Tok::Redir(r)) => pending = Some(r),
@@ -1136,6 +1496,7 @@ impl Parser<'_> {
                             if self.saved.len() >= MAX_DEPTH {
                                 self.deep += 1;
                                 self.poisoned = true;
+                                self.moves = true;
                             } else {
                                 self.lexer.steps += 1 + self.vars.bytes / 16;
                                 self.saved.push((self.cwd.clone(), self.vars.clone()));
@@ -1160,12 +1521,15 @@ impl Parser<'_> {
     }
 
     fn finish(&mut self, words: &[Word], redirs: &[Word], term: Op) {
+        self.moves |= words.iter().any(|w| !w.dynamic && (is_move_word(&w.text) || is_opaque_word(&w.text)))
+            || is_robocopy_move(words);
         let after_or = self.pending_or.take();
         match self.shell {
             ShellKind::Bash => self.finish_bash(words, term),
             ShellKind::PowerShell => self.finish_ps(words, term),
         }
         for r in redirs {
+            self.non_read |= r.dynamic || !matches!(r.text.to_ascii_lowercase().as_str(), "/dev/null" | "nul");
             self.emit_written(r, &None);
         }
         if words.is_empty() {
@@ -1176,24 +1540,212 @@ impl Parser<'_> {
         }
     }
 
+    /// The folder a relative token resolves against, if it is known.
+    fn origin(&self, base: &Base) -> Option<String> {
+        if self.poisoned {
+            return None;
+        }
+        match base {
+            None => self.cwd.clone(),
+            Some(dir) => dir.clone(),
+        }
+    }
+
+    /// The path `text` names when it is a temporary folder of the hook environment.
+    fn root_named(&self, text: &str, origin: Option<&str>) -> Option<String> {
+        if self.roots.is_empty() {
+            return None;
+        }
+        let path = resolve(text, origin, self.shell, self.exp)?;
+        self.roots.contains(&path.to_ascii_lowercase()).then_some(path)
+    }
+
+    /// The folder that holds what `text` names: everything before its last separator.
+    fn dir_of(&self, text: &str, origin: Option<&str>) -> Option<String> {
+        let cut = text.rfind(['/', '\\'])?;
+        let dir = if cut == 2 && text.as_bytes().get(1) == Some(&b':') { &text[..=cut] } else { &text[..cut] };
+        if dir.is_empty() {
+            return None;
+        }
+        resolve(dir, origin, self.shell, self.exp)
+    }
+
+    /// A word that holds an unknown part still names the folder its known part
+    /// puts it in (`/tmp/$NAME`, `(Join-Path $env:TEMP $n)`): a folder may be made there.
+    fn name_dynamic_zone(&mut self, w: &Word, origin: Option<&str>) {
+        if w.glob {
+            return;
+        }
+        let dir = match (&w.sub, &w.prefix) {
+            (Some(inner), _) => self.joined_base(inner, origin),
+            (None, Some(prefix)) => self.dir_of(prefix, origin),
+            (None, None) => None,
+        };
+        if let Some(dir) = dir {
+            self.add_zone(dir, None);
+        }
+    }
+
+    /// The first part of a `Join-Path` expression, when it is known.
+    fn joined_base(&self, inner: &str, origin: Option<&str>) -> Option<String> {
+        let mut lexer = Lexer {
+            c: inner.chars().collect(),
+            i: 0,
+            shell: self.shell,
+            exp: self.exp,
+            heredocs: Vec::new(),
+            queue: VecDeque::new(),
+            steps: 0,
+            next_clock: 0,
+            deadline: self.lexer.deadline,
+            subs: Vec::new(),
+            unexamined: false,
+            heredoc_seen: false,
+        };
+        let mut words = Vec::new();
+        while words.len() < 4 {
+            match lexer.next(&self.vars) {
+                Some(Tok::Word(w)) => words.push(w),
+                Some(Tok::Redir(_)) => {}
+                _ => break,
+            }
+        }
+        let [cmd, rest @ ..] = words.as_slice() else { return None };
+        if cmd.dynamic || !cmd.text.eq_ignore_ascii_case("join-path") {
+            return None;
+        }
+        let named = |t: &str| {
+            let t = t.trim_start_matches('-').to_ascii_lowercase();
+            (!t.is_empty() && "path".starts_with(t.as_str())) || t == "literalpath"
+        };
+        let base = match rest {
+            [flag, value, ..] if !flag.dynamic && flag.text.starts_with('-') && named(&flag.text) => value,
+            [first, ..] if first.dynamic || !first.text.starts_with('-') => first,
+            _ => return None,
+        };
+        if base.dynamic || base.glob || base.text.is_empty() {
+            return None;
+        }
+        resolve(&base.text, origin, self.shell, self.exp)
+    }
+
+    /// `mktemp -d` makes a folder in the folder of its template, in `-p DIR`
+    /// or `--tmpdir=DIR`, else in `$TMPDIR`, else in `/tmp`.
+    ///
+    /// The name it gives the folder is the template's last segment with its
+    /// trailing `X` run replaced by letters and digits, or `tmp.` and ten of
+    /// them: the zone keeps that shape. A dry run makes nothing; a template
+    /// that mktemp would refuse, or that is not known, names no zone.
+    fn mktemp(&mut self, args: &[Word], base: &Base) {
+        let mut directory = false;
+        let mut dry = false;
+        let mut dir: Option<Word> = None;
+        let mut template: Option<&Word> = None;
+        let mut i = 0;
+        while i < args.len() {
+            let w = &args[i];
+            i += 1;
+            if w.dynamic {
+                template.get_or_insert(w);
+                continue;
+            }
+            let t = w.text.as_str();
+            if let Some(v) = t.strip_prefix("--tmpdir=") {
+                dir = Some(Word::plain(v.to_string()));
+            } else if t == "--directory" {
+                directory = true;
+            } else if t == "--dry-run" {
+                dry = true;
+            } else if t == "--suffix" || t.starts_with("--suffix=") {
+                return;
+            } else if t.starts_with("--") {
+                continue;
+            } else if t.len() > 1 && t.starts_with('-') {
+                for (k, c) in t.char_indices().skip(1) {
+                    match c {
+                        'd' => directory = true,
+                        'u' => dry = true,
+                        'p' => {
+                            let rest = &t[k + 1..];
+                            if rest.is_empty() {
+                                dir = args.get(i).cloned();
+                                i += 1;
+                            } else {
+                                dir = Some(Word::plain(rest.to_string()));
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            } else if template.is_none() && w.assign.is_none() {
+                template = Some(w);
+            }
+        }
+        if !directory || dry {
+            return;
+        }
+        let origin = self.origin(base);
+        if template.is_some_and(|t| t.dynamic || t.glob) {
+            return;
+        }
+        let separator = template.is_some_and(|t| t.text.contains(['/', '\\']));
+        let pattern = match template {
+            Some(t) => {
+                let seg = t.text.rsplit(['/', '\\']).next().unwrap_or("");
+                let random = seg.chars().rev().take_while(|c| *c == 'X').count();
+                if random < 3 {
+                    return;
+                }
+                NamePattern { prefix: seg[..seg.len() - random].to_string(), random }
+            }
+            None => NamePattern { prefix: "tmp.".to_string(), random: 10 },
+        };
+        let zone = if let Some(d) = &dir {
+            if d.dynamic || d.glob || separator {
+                return;
+            }
+            resolve(&d.text, origin.as_deref(), self.shell, self.exp)
+        } else if separator {
+            self.dir_of(&template.map(|t| t.text.clone()).unwrap_or_default(), origin.as_deref())
+        } else {
+            match &self.exp.tmpdir {
+                Some(d) => resolve(d, None, self.shell, self.exp),
+                None => resolve("/tmp", None, self.shell, self.exp),
+            }
+        };
+        if let Some(zone) = zone {
+            self.add_zone(zone, Some(pattern));
+        }
+    }
+
+    /// A folder the command writes into, whose new entries it does not name.
+    fn zone_dir(&mut self, w: &Word, origin: Option<&str>) {
+        if !w.dynamic && !w.glob && !w.text.is_empty() {
+            if let Some(path) = resolve(&w.text, origin, self.shell, self.exp) {
+                self.add_zone(path, None);
+            }
+        }
+    }
+
     fn emit(&mut self, w: &Word, base: &Base) {
         if self.full() {
             return;
         }
+        let origin = self.origin(base);
         if w.dynamic {
+            self.name_dynamic_zone(w, origin.as_deref());
             self.poisoned = true;
             return;
         }
         if w.glob || w.text.is_empty() {
             return;
         }
-        let origin = match base {
-            None => self.cwd.as_deref(),
-            Some(dir) => dir.as_deref(),
-        };
-        let origin = if self.poisoned { None } else { origin };
         self.tried += 1;
-        if let Some(path) = resolve(&w.text, origin, self.shell, self.exp) {
+        if let Some(zone) = self.root_named(&w.text, origin.as_deref()) {
+            self.add_zone(zone, None);
+        }
+        if let Some(path) = resolve(&w.text, origin.as_deref(), self.shell, self.exp) {
             let key = path.to_ascii_lowercase();
             match self.seen.get(&key) {
                 Some(&at) => {
@@ -1254,7 +1806,7 @@ impl Parser<'_> {
                 "env" => {
                     i += 1;
                     while i < words.len() && (words[i].assign.is_some() || (!words[i].dynamic && words[i].text.starts_with('-'))) {
-                        i += 1;
+                        i += 1 + usize::from(!words[i].dynamic && matches!(words[i].text.as_str(), "-u" | "-C" | "-S"));
                     }
                 }
                 _ => break,
@@ -1268,6 +1820,7 @@ impl Parser<'_> {
         };
         if cmd.dynamic {
             self.poisoned = true;
+            self.moves = true;
         }
         let name = if cmd.dynamic { String::new() } else { stem(&cmd.text) };
         let args = &words[i + 1..];
@@ -1295,6 +1848,11 @@ impl Parser<'_> {
     /// A command that is not a shell built-in or a PowerShell cmdlet.
     fn native(&mut self, name: &str, args: &[Word], base: &Base) {
         self.role = verb_role(name, args);
+        self.non_read |= !self.role.read && name != "git";
+        self.moves |= self.role.moved;
+        self.moves |= wrapped_command(name, args).is_some_and(|w| w.dynamic)
+            || (INTERPRETERS.contains(&name) && args.iter().any(|w| is_inline_flag(&w.text)))
+            || (name == "deno" && args.iter().any(|w| !w.dynamic && w.text == "eval"));
         self.native_inner(name, args, base);
         self.role = Role::default();
     }
@@ -1317,9 +1875,15 @@ impl Parser<'_> {
                         _ => t.starts_with('-') && !t.starts_with("--") && t.contains('c'),
                     }
                 });
+                let script = &args[stop.unwrap_or(args.len())..];
+                self.moves |= script.iter().any(|w| w.dynamic || mentions_move(&w.text));
                 self.generic(name, &args[..stop.unwrap_or(args.len())], base);
             }
             "[" | "[[" | "test" | "case" | ":" | "true" | "false" => {}
+            "mktemp" => {
+                self.mktemp(args, base);
+                self.generic(name, args, base);
+            }
             "eval" => self.poisoned = true,
             _ => self.generic(name, args, base),
         }
@@ -1419,10 +1983,13 @@ impl Parser<'_> {
                 read: !sub.dynamic && READ_GIT.contains(&sub.text.as_str()),
                 writer: false,
             };
+            self.non_read |= !self.role.read;
+            self.moves |= self.role.moved;
             self.generic("git", rest, &base);
             self.role = Role::default();
             return;
         }
+        self.non_read = true;
         const WITH_VALUE: [&str; 16] = [
             "-b",
             "--branch",
@@ -1512,6 +2079,7 @@ impl Parser<'_> {
         }
         if cmd.dynamic {
             self.poisoned = true;
+            self.moves = true;
         }
         let name = if cmd.dynamic { String::new() } else { stem(&cmd.text) };
         let args = &words[i + 1..];
@@ -1534,6 +2102,7 @@ impl Parser<'_> {
             i += 1;
             if w.dynamic {
                 self.poisoned = true;
+                p.unknown.push(w.clone());
                 continue;
             }
             let t = w.text.as_str();
@@ -1593,18 +2162,27 @@ impl Parser<'_> {
 
     fn ps_cmdlet(&mut self, name: &str, args: &[Word]) {
         self.role = verb_role(name, args);
+        self.non_read |= !self.role.read;
+        self.moves |= self.role.moved;
+        self.moves |= wrapped_command(name, args).is_some_and(|w| w.dynamic);
         self.ps_cmdlet_inner(name, args);
         self.role = Role::default();
     }
 
     fn ps_cmdlet_inner(&mut self, name: &str, args: &[Word]) {
+        let origin = self.origin(&None);
         let p = self.ps_params(args);
+        for w in &p.unknown {
+            self.name_dynamic_zone(w, origin.as_deref());
+        }
         let targets: Vec<&Word> = p.path.iter().chain(&p.positional).collect();
         if matches!(name, "new-item" | "ni" | "mkdir" | "md") {
             match &p.name {
                 Some(n) if !targets.is_empty() => {
                     for t in &targets {
                         if n.dynamic || n.glob {
+                            let origin = self.origin(&None);
+                            self.zone_dir(t, origin.as_deref());
                             self.emit(n, &None);
                         } else {
                             self.emit_joined(t, &n.text, &None);
@@ -1660,6 +2238,8 @@ struct PsArgs {
     dest: Option<Word>,
     name: Option<Word>,
     positional: Vec<Word>,
+    /// Arguments with an unknown part, which name no path of their own.
+    unknown: Vec<Word>,
     recurse: bool,
 }
 
@@ -2317,5 +2897,514 @@ mod tests {
         assert_eq!(ps("cargo new foo"), vec![r"C:\work\new", r"C:\work\foo"]);
         let r = ps("xcopy src dest /E");
         assert!(has(&r, r"C:\work\dest\src"));
+    }
+
+    const TEMP: &str = r"C:\Users\u\AppData\Local\Temp";
+
+    fn zones_in(command: &str, shell: ShellKind, e: &Expansions) -> Vec<(String, bool)> {
+        select_within(command, shell, CWD, e, None).zones.into_iter().map(|z| (z.path, z.generator)).collect()
+    }
+
+    fn zones(command: &str) -> Vec<(String, bool)> {
+        zones_in(command, ShellKind::Bash, &exp())
+    }
+
+    fn ps_zones(command: &str) -> Vec<(String, bool)> {
+        zones_in(command, ShellKind::PowerShell, &exp())
+    }
+
+    fn zone(path: &str, generator: bool) -> Vec<(String, bool)> {
+        vec![(path.to_string(), generator)]
+    }
+
+    fn read_only(command: &str, shell: ShellKind) -> bool {
+        select_within(command, shell, CWD, &exp(), None).read_only
+    }
+
+    #[test]
+    fn a_word_that_resolves_to_a_temporary_folder_names_it_as_a_zone() {
+        for command in ["cp x $TEMP", "cp x $TMP/", "cp x /tmp", "cp x /tmp/", "cp x ${TEMP}", "cp x \"$TEMP\""] {
+            assert_eq!(zones(command), zone(TEMP, false), "{command}");
+        }
+        assert_eq!(zones("cp x /c/Users/u/AppData/Local/Temp"), zone(TEMP, false));
+        assert_eq!(ps_zones("Copy-Item x $env:TEMP"), zone(TEMP, false));
+        assert_eq!(ps_zones("Copy-Item x $env:tmp"), zone(TEMP, false));
+        assert_eq!(ps_zones("Copy-Item x -Destination \"$env:TEMP\""), zone(TEMP, false));
+    }
+
+    #[test]
+    fn a_word_under_a_temporary_folder_or_elsewhere_names_no_zone() {
+        assert!(zones("mkdir /tmp/x").is_empty());
+        assert!(zones("mkdir $TEMP/x").is_empty());
+        assert!(zones("cp x /var/tmp").is_empty());
+        assert!(zones("cp x out").is_empty());
+        assert!(ps_zones("New-Item -ItemType Directory -Path $env:TEMP\\x").is_empty());
+    }
+
+    #[test]
+    fn tmpdir_is_a_zone_root_only_when_the_hook_environment_has_it() {
+        let with = Expansions { tmpdir: Some(r"C:\scratch".into()), ..exp() };
+        assert_eq!(zones_in("cp x $TMPDIR", ShellKind::Bash, &with), zone(r"C:\scratch", false));
+        assert!(zones("cp x $TMPDIR").is_empty());
+    }
+
+    #[test]
+    fn a_dynamic_word_names_the_folder_its_known_prefix_ends_in() {
+        assert_eq!(zones("mkdir /tmp/$NAME"), zone(TEMP, false));
+        assert_eq!(zones("mkdir \"$TEMP/work-$(date +%s)\""), zone(TEMP, false));
+        assert_eq!(zones("mkdir -p /tmp/$A/sub"), zone(TEMP, false));
+        assert_eq!(zones("mkdir /c/data/out-$N"), zone(r"C:\data", false));
+        assert_eq!(zones("mkdir out/$N"), zone(r"C:\work\out", false));
+        assert_eq!(zones("mkdir ../up/$N"), zone(r"C:\up", false));
+        assert_eq!(ps_zones("New-Item -ItemType Directory -Path \"$env:TEMP\\$n\""), zone(TEMP, false));
+        assert_eq!(ps_zones("mkdir $env:TEMP\\build-$id"), zone(TEMP, false));
+    }
+
+    #[test]
+    fn a_dynamic_word_without_a_known_folder_names_no_zone() {
+        assert!(zones("mkdir $NAME").is_empty());
+        assert!(zones("mkdir build-$N").is_empty());
+        assert!(zones("mkdir $OTHER/x-$N").is_empty());
+        assert!(zones("cd $X; mkdir out/$N").is_empty());
+        assert!(zones("mkdir /$N").is_empty());
+        assert!(zones_in("mkdir /tmp/$N", ShellKind::Bash, &Expansions::default()).is_empty());
+    }
+
+    #[test]
+    fn a_join_path_expression_names_the_folder_it_starts_from() {
+        assert_eq!(ps_zones("New-Item -ItemType Directory -Path (Join-Path $env:TEMP $n)"), zone(TEMP, false));
+        assert_eq!(ps_zones("New-Item -ItemType Directory -Path (Join-Path -Path $env:TEMP -ChildPath $n)"), zone(TEMP, false));
+        assert_eq!(ps_zones("md (Join-Path \"$env:TEMP\" ('x' + $n))"), zone(TEMP, false));
+        assert_eq!(ps_zones("mkdir (Join-Path C:\\data $n)"), zone(r"C:\data", false));
+        assert!(ps_zones("mkdir (Join-Path $d $n)").is_empty());
+        assert!(ps_zones("mkdir (Get-Something $env:TEMP)").is_empty());
+    }
+
+    #[test]
+    fn a_dynamic_name_in_new_item_names_the_folder_of_its_path() {
+        assert_eq!(ps_zones("New-Item -ItemType Directory -Path $env:TEMP -Name $n"), zone(TEMP, false));
+    }
+
+    #[test]
+    fn mktemp_d_names_the_default_temporary_folder() {
+        assert_eq!(zones("mktemp -d"), zone(TEMP, true));
+        assert_eq!(zones("mktemp --directory"), zone(TEMP, true));
+        assert_eq!(zones("mktemp -d -t"), zone(TEMP, true));
+        assert_eq!(zones("mktemp -d name.XXXX"), zone(TEMP, true));
+        assert_eq!(zones("mktemp -dq"), zone(TEMP, true));
+        let with = Expansions { tmpdir: Some(r"C:\scratch".into()), ..exp() };
+        assert_eq!(zones_in("mktemp -d", ShellKind::Bash, &with), zone(r"C:\scratch", true));
+        assert_eq!(zones_in("mktemp -d -p /tmp", ShellKind::Bash, &with), zone(TEMP, true));
+    }
+
+    #[test]
+    fn mktemp_without_d_and_a_dry_run_name_no_zone() {
+        assert!(zones("mktemp").is_empty());
+        assert!(zones("mktemp /tmp/x.XXXX").is_empty());
+        assert!(zones("mktemp -u").is_empty());
+        for command in ["mktemp -d -u", "mktemp -du", "mktemp -d --dry-run", "mktemp --directory --dry-run /tmp/x.XXXX"] {
+            assert!(zones(command).is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_percent_text_is_no_zone_because_no_shell_expands_it() {
+        for command in ["cp x %TEMP%", "cp x %tmp%\\", "mkdir %TEMP%\\x-$n"] {
+            assert!(zones(command).is_empty(), "{command}");
+        }
+        assert!(ps_zones("Copy-Item x %TEMP%").is_empty());
+    }
+
+    fn pattern(command: &str) -> Option<(String, usize)> {
+        let sel = select_within(command, ShellKind::Bash, CWD, &exp(), None);
+        sel.zones.into_iter().next().and_then(|z| z.pattern).map(|p| (p.prefix, p.random))
+    }
+
+    #[test]
+    fn a_generator_zone_carries_the_shape_of_the_name_mktemp_gives() {
+        assert_eq!(pattern("mktemp -d"), Some(("tmp.".to_string(), 10)));
+        assert_eq!(pattern("mktemp -d name.XXXX"), Some(("name.".to_string(), 4)));
+        assert_eq!(pattern("mktemp -d /tmp/work-XXXXXX"), Some(("work-".to_string(), 6)));
+        assert_eq!(pattern("mktemp -d -p /c/data a_XXX"), Some(("a_".to_string(), 3)));
+        assert_eq!(pattern("mktemp -d XXXXXX"), Some((String::new(), 6)));
+    }
+
+    #[test]
+    fn a_template_that_mktemp_refuses_or_that_is_not_known_names_no_zone() {
+        for command in [
+            "mktemp -d name.XX",
+            "mktemp -d name",
+            "mktemp -d name.XXXXXX.log",
+            "mktemp -d --suffix=.d name.XXXX",
+            "mktemp -d $T/name.XXXX",
+            "mktemp -d -p /c/data /c/other/x.XXXX",
+        ] {
+            assert!(zones(command).is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_zone_that_is_not_a_generator_carries_no_shape() {
+        for command in ["cp x $TEMP", "mkdir /tmp/run-$N"] {
+            let sel = select_within(command, ShellKind::Bash, CWD, &exp(), None);
+            assert!(sel.zones.iter().all(|z| !z.generator && z.pattern.is_none()), "{command}");
+        }
+        let sel = select_within("cp x $TEMP; mktemp -d", ShellKind::Bash, CWD, &exp(), None);
+        assert_eq!(sel.zones.len(), 1);
+        assert!(sel.zones[0].generator, "the generator's shape is kept when a plain word names the zone too");
+    }
+
+    #[test]
+    fn a_name_matches_a_shape_only_with_the_exact_count_of_letters_and_digits() {
+        let p = NamePattern { prefix: "tmp.".to_string(), random: 10 };
+        assert!(p.matches("tmp.aB3dE6gH9k"));
+        for bad in ["tmp.aB3dE6gH9", "tmp.aB3dE6gH9kk", "tmp.aB3dE6gH-k", "xtmp.aB3dE6gH9k", "tmp.", "other", "tmp.aB3dE6gH9\u{e9}"] {
+            assert!(!p.matches(bad), "{bad}");
+        }
+    }
+
+    fn moves(command: &str, shell: ShellKind) -> bool {
+        select_within(command, shell, CWD, &exp(), None).moves
+    }
+
+    #[test]
+    fn a_move_verb_anywhere_in_the_command_sets_the_flag_whatever_its_arguments() {
+        for command in [
+            "mv a b",
+            "cp x /tmp; mv /d/projects/thesis /tmp/",
+            "mv $SRC $DST",
+            "git mv a b",
+            "move a b",
+            "ren a b",
+            "rename a b",
+            "robocopy a b /MOV",
+            "robocopy a b /E /move",
+            "ls && mv * /tmp",
+            "find . -exec mv {} /tmp \\;",
+            "echo $(mv a b)",
+            "bash -c 'mv a /tmp'",
+            "sh -c \"cd x; rename a b\"",
+        ] {
+            assert!(moves(command, ShellKind::Bash), "{command}");
+        }
+        for command in ["Move-Item a b", "mv a b", "mi a b", "Rename-Item a b", "rni a b", "cp x y; move a b", "powershell -Command \"mv a b\""] {
+            assert!(moves(command, ShellKind::PowerShell), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_with_no_move_verb_leaves_the_flag_clear() {
+        for command in ["cp a b", "mkdir out", "robocopy a b /E", "ls mvx", "git status", "mktemp -d", "cargo build $FLAGS", "echo $(date)", "python script.py", "bash script.sh", "cp x /tmp; mktemp -d"] {
+            assert!(!moves(command, ShellKind::Bash), "{command}");
+        }
+        for command in ["Copy-Item a b", "Get-ChildItem | Select-String x", "cargo build", "New-Item -ItemType Directory x", "$x = (Get-Date)"] {
+            assert!(!moves(command, ShellKind::PowerShell), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_a_move_verb_raises_the_flag_wherever_it_stands() {
+        for command in [
+            "echo rename",
+            "grep -r move src",
+            "find . -exec mv {} /tmp \\;",
+            "xargs mv",
+            "xargs -n1 mv -t /tmp",
+            "\"mv\" a b",
+            "'MV' a b",
+            "MOVE a b",
+            "env mv a b",
+            "sudo nohup time timeout 5 nice mv a b",
+            "ls | xargs -I{} mv {} /tmp",
+            "start robocopy a b /MOV",
+            "robocopy a b /E /move",
+            "mv.exe a b",
+            "x=1 mv a b",
+            "false || mv a b",
+        ] {
+            assert!(moves(command, ShellKind::Bash), "{command}");
+        }
+        for command in ["Start-Process mv", "Start-Process -FilePath Move-Item", "gci | ForEach-Object Rename-Item", "RNI a b", "Mi a b"] {
+            assert!(moves(command, ShellKind::PowerShell), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_library_call_that_moves_raises_the_flag_wherever_it_is_written() {
+        for command in [
+            "python3 script.py --mode os.rename",
+            "node x.js shutil.move",
+            "dotnet run MoveDirectory",
+            "pwsh x.ps1 MoveFile",
+            "echo os.replace",
+            "echo \"call [IO.File]::MoveFileEx here\"",
+        ] {
+            assert!(moves(command, ShellKind::Bash), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_data_string_or_a_heredoc_body_that_names_a_move_leaves_the_flag_clear() {
+        for command in [
+            "git commit -m 'move the files'",
+            "git commit -m \"rename the mv helper\"",
+            "echo \"mi casa\"",
+            "echo 'rename it'",
+            "cat <<EOF\nmv a b\nEOF",
+            "git commit -F - <<EOF\nmove everything\nEOF",
+            "echo mover mvp renamed",
+        ] {
+            assert!(!moves(command, ShellKind::Bash), "{command}");
+        }
+        assert!(!moves("Write-Host \"mi casa\"", ShellKind::PowerShell));
+    }
+
+    #[test]
+    fn a_command_the_tokenizer_cannot_see_through_raises_the_flag() {
+        for command in [
+            "$V a b",
+            "${V:-mv} a b",
+            "$'\\x6dv' a b",
+            "m$V a b",
+            "\"$V\" a b",
+            "xargs $V",
+            "xargs -n1 -I{} $V {}",
+            "find . -exec $V {} /tmp \\;",
+            "timeout 5 $V a /tmp/",
+            "timeout -s KILL 5 $V a",
+            "env A=1 -u B $V a",
+            "nice -n 5 $V",
+            "nohup $V",
+            "command $V a",
+            "exec $V a",
+            "deno eval 'x'",
+            "bun -e 'x' \"$X\"",
+            "sudo $V a",
+            "eval \"$V a b\"",
+            "alias m=x",
+            "cat <(ls)",
+            "bash <<EOF\n$V a b\nEOF",
+            "python3 -c 'import x'",
+            "python -ec 'x'",
+            "node -e 'x'",
+            "perl -pe 's/a/b/' f",
+            "ruby -e 'x'",
+            "bash -c \"$V a b\"",
+            "echo $(echo $(echo $(echo $(echo $(echo $(echo true))))))",
+        ] {
+            assert!(moves(command, ShellKind::Bash), "{command}");
+        }
+        let long = format!("echo $({})", "a".repeat(70_000));
+        assert!(moves(&long, ShellKind::Bash));
+        assert!(moves(&format!("echo {}", "$(true)".repeat(20)), ShellKind::Bash));
+        assert!(moves(&format!("echo {}", "x".repeat(2_000_000)), ShellKind::Bash), "a text cut by its bound");
+        for command in [
+            "& $cmd a b",
+            "Start-Process $V",
+            "Start-Process -FilePath $V -ArgumentList x",
+            "saps $V",
+            ". $x",
+            "iex $c",
+            "Invoke-Expression $c",
+            "gci | % { $_ }",
+            "& { Get-Item x }",
+            "gci | ForEach-Object { x }",
+            "icm { x }",
+            "[IO.Directory]::Move($a, $b)",
+            "$a = @{ x = 1 }; mi $a.x y",
+        ] {
+            assert!(moves(command, ShellKind::PowerShell), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_dynamic_ordinary_argument_raises_nothing_not_even_after_a_wrapper_or_an_interpreter() {
+        for command in [
+            "cargo build \"$X\"",
+            "git clone \"$URL\" \"$D\"",
+            "python script.py \"$X\"",
+            "node run.js $A $B",
+            "timeout 100 tool sub \"$T/x\"",
+            "timeout -s KILL 5 tool \"$X\"",
+            "xargs echo \"$X\"",
+            "xargs -n1 -I{} tool {} \"$X\"",
+            "find . -type f -exec echo {} \"$X\" \\;",
+            "env A=1 tool \"$X\"",
+            "sudo -u bob tool \"$X\"",
+            "nice -n 5 tool $X",
+            "nohup tool \"$X\" &",
+            "command -v tool",
+            "exec tool \"$X\"",
+        ] {
+            assert!(!moves(command, ShellKind::Bash), "{command}");
+        }
+        assert!(!moves("Start-Process -FilePath tool -ArgumentList $X", ShellKind::PowerShell));
+        assert!(!moves("Start-Process tool $X", ShellKind::PowerShell));
+    }
+
+    #[test]
+    fn a_wrapped_move_verb_raises_the_flag_whatever_wraps_it() {
+        for command in ["timeout 5 mv a b", "env A=1 mv a b", "nice -n 5 mv a b", "sudo -u bob mv a b", "find . -exec mv {} d \\;"] {
+            assert!(moves(command, ShellKind::Bash), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_text_left_unread_past_the_candidate_bound_raises_the_flag() {
+        let names: Vec<String> = (0..80).map(|i| format!("d{i}")).collect();
+        let command = format!("mkdir {}; $V x y", names.join(" "));
+        assert!(moves(&command, ShellKind::Bash));
+        assert!(!moves(&format!("mkdir {}", names[..10].join(" ")), ShellKind::Bash));
+    }
+
+    #[test]
+    fn the_hashtable_and_the_subexpression_of_powershell_are_not_blind_spots() {
+        assert!(!moves("$h = @{ a = 1 }; New-Item -ItemType Directory x", ShellKind::PowerShell));
+        assert!(!moves("Write-Host $(Get-Date)", ShellKind::PowerShell));
+    }
+
+    #[test]
+    fn a_heredoc_that_feeds_no_interpreter_leaves_the_flag_clear() {
+        assert!(!moves("cat <<EOF\nhello $V\nEOF", ShellKind::Bash));
+        assert!(!moves("git commit -F - <<EOF\nmessage\nEOF", ShellKind::Bash));
+    }
+
+    #[test]
+    fn mktemp_d_names_the_dir_it_is_given_or_the_folder_of_its_template() {
+        assert_eq!(zones("mktemp -d -p /c/data"), zone(r"C:\data", true));
+        assert_eq!(zones("mktemp -d -p/c/data"), zone(r"C:\data", true));
+        assert_eq!(zones("mktemp -dp /c/data"), zone(r"C:\data", true));
+        assert_eq!(zones("mktemp -p /c/data -d"), zone(r"C:\data", true));
+        assert_eq!(zones("mktemp -d --tmpdir=/c/data"), zone(r"C:\data", true));
+        assert_eq!(zones("mktemp -d --tmpdir"), zone(TEMP, true));
+        assert_eq!(zones("mktemp -d /c/data/x.XXXX"), zone(r"C:\data", true));
+        assert_eq!(zones("mktemp -d -p out"), zone(r"C:\work\out", true));
+        assert!(zones("mktemp -d -p $UNKNOWN").is_empty());
+        assert!(zones("mktemp -d $UNKNOWN").is_empty());
+    }
+
+    #[test]
+    fn a_generator_is_found_in_a_substitution_a_backtick_or_an_assignment() {
+        for command in [
+            "D=$(mktemp -d); touch $D/f",
+            "D=`mktemp -d`; touch $D/f",
+            "echo \"made $(mktemp -d)\"",
+            "cd \"$(mktemp -d)\" && ls",
+            "export D=\"$(mktemp -d -p /tmp)\"",
+            "x=$(cd /tmp; mktemp -d)",
+            "x=$(echo $(mktemp -d))",
+            "(mktemp -d)",
+        ] {
+            assert_eq!(zones(command), zone(TEMP, true), "{command}");
+        }
+        assert_eq!(ps_zones("$d = $(New-Item -ItemType Directory -Path \"$env:TEMP\\$n\")"), zone(TEMP, false));
+    }
+
+    #[test]
+    fn a_substitution_nested_deeper_than_the_limit_is_not_followed() {
+        let deep = format!("{}mktemp -d{}", "$(".repeat(10), ")".repeat(10));
+        assert!(zones(&deep).is_empty());
+        let near = format!("{}mktemp -d{}", "$(".repeat(3), ")".repeat(3));
+        assert_eq!(zones(&near), zone(TEMP, true));
+    }
+
+    #[test]
+    fn substitutions_are_looked_into_within_a_bounded_budget() {
+        let many = "echo $(mktemp -d); ".repeat(5000);
+        let started = Instant::now();
+        let sel = select_within(&many, ShellKind::Bash, CWD, &exp(), None);
+        assert_eq!(sel.zones.len(), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let huge = format!("echo $({})", "a".repeat(100_000));
+        assert!(zones(&huge).is_empty());
+    }
+
+    #[test]
+    fn a_zone_named_only_by_a_move_or_a_reading_verb_is_not_a_zone() {
+        assert!(zones("mv x $TEMP").is_empty());
+        assert!(zones("mv x /tmp/").is_empty());
+        assert!(zones("git mv x /tmp").is_empty());
+        assert!(zones("ls $TEMP").is_empty());
+        assert!(zones("cat x > /dev/null; ls /tmp").is_empty());
+        assert!(zones("mkdir -p /tmp/$N && ls /tmp").len() == 1);
+        assert_eq!(zones("mv x /tmp/; mktemp -d"), zone(TEMP, true));
+        assert_eq!(zones("ls /tmp; cp x /tmp"), zone(TEMP, false));
+        assert!(ps_zones("Move-Item x $env:TEMP").is_empty());
+        assert!(ps_zones("Get-ChildItem $env:TEMP").is_empty());
+    }
+
+    #[test]
+    fn a_zone_named_twice_is_listed_once_and_a_generator_mark_is_kept() {
+        assert_eq!(zones("cp a $TEMP; cp b /tmp; mktemp -d"), zone(TEMP, true));
+        assert_eq!(zones("cp a $TEMP; cp b /tmp"), zone(TEMP, false));
+    }
+
+    #[test]
+    fn at_most_eight_zones_are_kept() {
+        let command: String = (0..20).map(|i| format!("mkdir /c/z{i}/$N; ")).collect();
+        assert_eq!(zones(&command).len(), 8);
+    }
+
+    #[test]
+    fn the_usual_default_form_of_tmpdir_names_the_temporary_folder() {
+        assert_eq!(zones("mktemp -d \"${TMPDIR:-/tmp}/x-XXXXXX\""), zone(TEMP, true));
+        assert_eq!(zones("cp x \"${TMPDIR:-/tmp}\""), zone(TEMP, false));
+        let with = Expansions { tmpdir: Some(r"C:\scratch".into()), ..exp() };
+        assert_eq!(zones_in("mktemp -d \"${TMPDIR:-/tmp}/x-XXXXXX\"", ShellKind::Bash, &with), zone(r"C:\scratch", true));
+        assert!(zones("cp x \"${OTHER:-/tmp}\"").is_empty());
+    }
+
+    #[test]
+    fn a_zone_that_a_command_does_not_resolve_is_not_named() {
+        assert!(zones("cp x /tmp/../../..").is_empty());
+        assert!(zones("cp x //server/share").is_empty());
+    }
+
+    #[test]
+    fn a_command_whose_verbs_only_read_is_read_only() {
+        assert!(read_only("ls -la", ShellKind::Bash));
+        assert!(read_only("cat a b | grep x | wc -l", ShellKind::Bash));
+        assert!(read_only("git status && git log --oneline", ShellKind::Bash));
+        assert!(read_only("git diff HEAD~1", ShellKind::Bash));
+        assert!(read_only("cd out && ls", ShellKind::Bash));
+        assert!(read_only("ls 2>/dev/null", ShellKind::Bash));
+        assert!(read_only("echo $(cat x)", ShellKind::Bash));
+        assert!(read_only("Get-ChildItem | Select-String x", ShellKind::PowerShell));
+        assert!(read_only("", ShellKind::Bash));
+    }
+
+    #[test]
+    fn any_other_verb_a_redirection_or_an_unknown_command_is_not_read_only() {
+        for command in [
+            "cargo build",
+            "npm install",
+            "mkdir out",
+            "touch f",
+            "ls > out.txt",
+            "ls >> out.txt",
+            "git commit -m x",
+            "git clone https://example.com/x/p.git",
+            "git status; cargo build",
+            "ls | tee log",
+            "$X",
+            "echo $(touch f)",
+            "echo `touch f`",
+            "eval ls",
+            "sed -i s/a/b/ f",
+            "ls $(mktemp -d)",
+        ] {
+            assert!(!read_only(command, ShellKind::Bash), "{command}");
+        }
+        assert!(!read_only("Get-ChildItem > out.txt", ShellKind::PowerShell));
+        assert!(!read_only("New-Item -ItemType Directory x", ShellKind::PowerShell));
+        assert!(!read_only("cargo build", ShellKind::PowerShell));
+    }
+
+    #[test]
+    fn the_candidates_of_a_selection_are_those_of_the_candidate_list() {
+        for command in ["mkdir out", "cp a /tmp", "D=$(mktemp -d); touch $D/f", "mkdir /tmp/$N", "cd x && mkdir y"] {
+            let sel = select_within(command, ShellKind::Bash, CWD, &exp(), None);
+            assert_eq!(sel.candidates, candidates_within(command, ShellKind::Bash, CWD, &exp(), None), "{command}");
+        }
     }
 }

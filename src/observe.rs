@@ -20,13 +20,14 @@ use crate::cli::{Context, Failure};
 use crate::config;
 use crate::error::{escape, Code, MoiraError};
 use crate::identity::Identity;
+use crate::inventory;
 use crate::path::{self, WinPath};
 use crate::paths::Dirs;
 use crate::protect::ProtectSet;
 use crate::guards;
 use crate::registry::{Journal, Observation, Origin, Registry, Renewal, Right};
 use crate::scope::{self, GitProgram};
-use crate::windows::{self, NewWindow, Post, State, Window, WindowStore};
+use crate::windows::{self, Inventory, NewWindow, Post, State, Window, WindowStore};
 
 const EVENTS: [&str; 8] = [
     "PreToolUse",
@@ -41,13 +42,18 @@ const EVENTS: [&str; 8] = [
 
 const WRITE_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
-/// What the Pre and the Post of one shell call may spend together on candidates.
+/// What the Pre and the Post of one shell call may spend together on candidates
+/// and folder readings.
 const CALL_BUDGET: Duration = Duration::from_millis(500);
 
-/// What a shell window stores: the candidates the Pre could read, and the time it used.
+/// What a shell window stores: the candidates the Pre could read, the time it
+/// used, and the instant it read the folders at (file system ticks). A window
+/// of an older version has neither of the last two, and no inventory.
 #[derive(Serialize, Deserialize)]
 struct ShellWindow {
     spent_ms: u64,
+    #[serde(default)]
+    opened: u64,
     candidates: Vec<Marked>,
 }
 
@@ -72,8 +78,24 @@ fn slow(fault: Option<&str>) {
     }
 }
 
-/// The time left for the candidates of one call. The fault `hook_budget_spent:<n>`
-/// (test builds) reads as spent once `n` candidates are done.
+/// Test builds only: `hook_slow_inventory:<ms>` makes each folder reading start that late.
+fn slow_inventory(fault: Option<&str>) {
+    if let Some(ms) = crate::fault_arg!(fault, "hook_slow_inventory:").and_then(|n| n.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// What the folder readings of one call may store or hold, all told: a bound
+/// on memory and on the windows database, not on the number of entries.
+const INVENTORY_BYTES: usize = 32 << 20;
+
+/// Test builds only: `hook_inventory_cap:<bytes>` lowers [`INVENTORY_BYTES`].
+fn byte_cap(fault: Option<&str>) -> usize {
+    crate::fault_arg!(fault, "hook_inventory_cap:").and_then(|n| n.parse::<usize>().ok()).unwrap_or(INVENTORY_BYTES)
+}
+
+/// The time left for the candidates and folder readings of one call. The fault
+/// `hook_budget_spent:<n>` (test builds) reads as spent once `n` of them are done.
 struct Budget {
     started: Instant,
     allowed: Duration,
@@ -187,14 +209,22 @@ pub fn handle(ctx: &Context, event: &str, input: &[u8]) -> Result<(), MoiraError
                     tool_name: p.tool_name.as_deref().unwrap_or_default(),
                     agent_id: agent,
                     failed,
+                    detached: shell.is_some() && (background(&p) || interrupted(&p)),
                 },
                 now,
             )?;
+            // A Post that does not match its window errors above and leaves the
+            // readings, since the genuine Post may still come.
             if !closed || failed {
+                if shell.is_some() {
+                    store.drop_inventories(&session, id)?;
+                }
                 return Ok(());
             }
             match store.window(&session, id, now)? {
-                Some(w) if w.state == State::Closed && shell.is_some() => grant_shell(ctx, &p, &session, &w, started),
+                Some(w) if w.state == State::Closed && shell.is_some() => {
+                    grant_shell(ctx, &p, &session, &w, &mut store, started)
+                }
                 Some(w) if w.state == State::Closed => grant(ctx, &p, &session, &w),
                 _ => Ok(()),
             }
@@ -299,14 +329,20 @@ fn open(ctx: &Context, p: &Payload, session: &str, started: Instant) -> Result<(
     if !dirs.db_dir.is_dir() {
         return Err(MoiraError::new(Code::Db, "no moira data folder yet: nothing is recorded"));
     }
-    let snapshot = match shell {
-        Some(kind) => shell_snapshot(ctx, p, kind, cwd, started)?,
-        None => Some(
-            serde_json::to_string(&acquire::snapshot(declared_path(p)?, acquire::now_filetime())?)
-                .map_err(|e| rejected(format!("cannot record the snapshot: {e}")))?,
+    let (snapshot, inventories) = match shell {
+        Some(kind) => match shell_snapshot(ctx, p, kind, cwd, started)? {
+            Some(pre) => (Some(pre.snapshot), pre.inventories),
+            None => (None, Vec::new()),
+        },
+        None => (
+            Some(
+                serde_json::to_string(&acquire::snapshot(declared_path(p)?, acquire::now_filetime())?)
+                    .map_err(|e| rejected(format!("cannot record the snapshot: {e}")))?,
+            ),
+            Vec::new(),
         ),
     };
-    WindowStore::open(&dirs.db_dir)?.open_window(
+    WindowStore::open_at(&dirs.db_dir, ctx.now)?.open_window(
         &NewWindow {
             session_id: session,
             tool_use_id: id,
@@ -314,22 +350,33 @@ fn open(ctx: &Context, p: &Payload, session: &str, started: Instant) -> Result<(
             agent_id: agent,
             cwd,
             snapshot: snapshot.as_deref(),
+            inventories: &inventories,
+            detached: shell.is_some() && background(p),
         },
         ctx.now,
     )
 }
 
+/// What the Pre of a shell call noted: the window's snapshot and the flat
+/// readings of the folders it may change.
+struct ShellPre {
+    snapshot: String,
+    inventories: Vec<Inventory>,
+}
+
 /// The Pre reading of a shell call: the candidates its command names, each
-/// noted as a write tool's target is. `None` when there is nothing to look at:
-/// a background call, a command that names nothing, or no candidate readable.
-/// Candidates past the time budget are not read, so they grant nothing.
+/// noted as a write tool's target is, and, unless every verb only reads, the
+/// working folder and the zones it names, read flat. `None` when there is
+/// nothing to look at: a background call, or a command that names nothing and
+/// only reads. Candidates and folders past the time budget are not read, so
+/// they decide nothing.
 fn shell_snapshot(
     ctx: &Context,
     p: &Payload,
     kind: ShellKind,
     cwd: &str,
     started: Instant,
-) -> Result<Option<String>, MoiraError> {
+) -> Result<Option<ShellPre>, MoiraError> {
     if background(p) {
         return Ok(None);
     }
@@ -338,31 +385,86 @@ fn shell_snapshot(
     };
     let Ok(base) = path::normalize(cwd, Path::new(r"C:\")) else { return Ok(None) };
     let budget = Budget::new(ctx.fault.as_deref(), started, 0);
-    let named = candidates::candidates_within(command, kind, base.as_str(), &expansions(&ctx.env), Some(budget.deadline()));
-    if named.is_empty() {
-        return Ok(None);
-    }
+    let fault = ctx.fault.as_deref();
+    let selection = candidates::select_within(command, kind, base.as_str(), &expansions(&ctx.env), Some(budget.deadline()));
     let opened = acquire::now_filetime();
     let mut read = Vec::new();
-    for (n, c) in named.iter().enumerate() {
+    for (n, c) in selection.candidates.iter().enumerate() {
         if budget.spent(n) {
             break;
         }
-        if remote(ctx.fault.as_deref(), &c.path) {
+        if remote(fault, &c.path) {
             continue;
         }
         if let Ok(snap) = acquire::snapshot(&c.path, opened) {
             read.push(Marked { role: c.role, snap });
         }
-        slow(ctx.fault.as_deref());
+        slow(fault);
     }
-    if read.is_empty() {
+
+    // Only a generator zone grants. The working folder and a zone named without
+    // a generator are read to renew. A folder with both parts is read once. A
+    // command with a move verb reads none: what a move brings in has a fresh
+    // identity and creation date, like a creation.
+    let mut roots: Vec<Inventory> = Vec::new();
+    if !selection.read_only && !selection.moves {
+        let blank = |root: &str, cwd, zone| Inventory {
+            root: root.to_string(),
+            cwd,
+            zone,
+            identity: Vec::new(),
+            complete: false,
+            blob: Vec::new(),
+            name: None,
+        };
+        roots.push(blank(base.as_str(), true, false));
+        for z in &selection.zones {
+            let name = z.pattern.as_ref().map(|p| (p.prefix.clone(), p.random));
+            let grants = name.is_some();
+            match roots.iter_mut().find(|r| r.root.eq_ignore_ascii_case(&z.path)) {
+                Some(r) => {
+                    r.zone |= grants;
+                    r.cwd |= !grants;
+                    if grants {
+                        r.name = name;
+                    }
+                }
+                None => roots.push(Inventory { name, ..blank(&z.path, !grants, grants) }),
+            }
+        }
+    }
+    let mut stored = 0usize;
+    let cap = byte_cap(fault);
+    let mut inventories = Vec::with_capacity(roots.len());
+    for (j, unread) in roots.into_iter().enumerate() {
+        if budget.spent(selection.candidates.len() + j) || remote(fault, &unread.root) {
+            inventories.push(unread);
+            continue;
+        }
+        slow_inventory(fault);
+        let listing = path::normalize(&unread.root, Path::new(r"C:\"))
+            .ok()
+            .and_then(|wp| inventory::list(&wp, Some(budget.deadline()), cap - stored).ok());
+        inventories.push(match listing {
+            Some(l) => {
+                stored += l.bytes;
+                Inventory {
+                    identity: l.identity.to_bytes().to_vec(),
+                    complete: true,
+                    blob: inventory::encode(&l.entries),
+                    ..unread
+                }
+            }
+            None => unread,
+        });
+    }
+    if read.is_empty() && inventories.is_empty() {
         return Ok(None);
     }
     let spent_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    serde_json::to_string(&ShellWindow { spent_ms, candidates: read })
-        .map(Some)
-        .map_err(|e| rejected(format!("cannot record the snapshot: {e}")))
+    let snapshot = serde_json::to_string(&ShellWindow { spent_ms, opened, candidates: read })
+        .map_err(|e| rejected(format!("cannot record the snapshot: {e}")))?;
+    Ok(Some(ShellPre { snapshot, inventories }))
 }
 
 /// The path the tool declares: `notebook_path` for a notebook, `file_path` otherwise.
@@ -393,13 +495,33 @@ fn grant(ctx: &Context, p: &Payload, session: &str, w: &Window) -> Result<(), Mo
     apply(ctx, session, &cwd, &dirs, &[Observed { snap, decision, holder, ids }])
 }
 
+/// What a flat reading of a folder showed between the Pre and the Post.
+enum Finding {
+    /// The single folder that appeared in a zone, its FileId as listed, and the identity of that zone.
+    Zone { child: String, id: [u8; 16], root: Identity },
+    /// A direct child of the working folder that appeared or changed.
+    Cwd { root: String, child: String },
+}
+
 /// The shell counterpart of [`grant`]: every candidate the Pre noted is
-/// measured, within the budget, and those that changed are applied together.
-/// A candidate that cannot be read again is dropped without an error.
-fn grant_shell(ctx: &Context, p: &Payload, session: &str, w: &Window, started: Instant) -> Result<(), MoiraError> {
+/// measured, within the budget, and the folders read at the Pre are read
+/// again; what changed is applied together. A candidate or a folder that
+/// cannot be read again is dropped without an error. The inventories of the
+/// window are deleted whatever comes out.
+fn grant_shell(
+    ctx: &Context,
+    p: &Payload,
+    session: &str,
+    w: &Window,
+    store: &mut WindowStore,
+    started: Instant,
+) -> Result<(), MoiraError> {
+    let inventories = store.take_inventories(session, &w.tool_use_id)?;
     let Some(text) = w.snapshot.as_deref() else { return Ok(()) };
     let window: ShellWindow = serde_json::from_str(text).map_err(|_| rejected("the snapshot of the window is unreadable"))?;
     let budget = Budget::new(ctx.fault.as_deref(), started, window.spent_ms);
+    let opened = window.opened;
+    let named = window.candidates.len();
     let mut changed = Vec::new();
     for (n, Marked { role, snap }) in window.candidates.into_iter().enumerate() {
         if budget.spent(n) {
@@ -413,21 +535,131 @@ fn grant_shell(ctx: &Context, p: &Payload, session: &str, w: &Window, started: I
             changed.push((snap, decision, after.folder));
         }
     }
-    if changed.is_empty() {
+    // Without the instant of its Pre a window cannot tell what was made after it.
+    let found = if opened == 0 { Vec::new() } else { read_again(ctx, store, session, w, opened, &inventories, &budget, named)? };
+    if changed.is_empty() && found.is_empty() {
         return Ok(());
     }
     let (cwd, dirs) = post_scope(ctx, p, w)?;
-    let observed: Vec<Observed> = changed
+    let mut observed: Vec<Observed> = changed
         .into_iter()
         .filter_map(|(snap, decision, folder)| {
             let (holder, ids) = acquire::candidate_chain(&snap, folder).ok()?;
             Some(Observed { snap, decision, holder, ids })
         })
         .collect();
+    for finding in found {
+        match finding {
+            Finding::Zone { child, root, id } => {
+                // A folder the command also named is one right and one journal row.
+                if observed.iter().any(|o| matches!(&o.decision, Decision::Creation(c) if c.eq_ignore_ascii_case(&child))) {
+                    continue;
+                }
+                let snap = acquire::appeared_snapshot(&child, &root, opened);
+                let Ok((holder, ids)) = acquire::candidate_chain(&snap, true) else { continue };
+                // The name must still lead to the folder that was listed, on the zone's volume.
+                if ids.get(1) != Some(&root) || ids[0].file_id() != id || ids[0].volume_serial() != root.volume_serial() {
+                    continue;
+                }
+                observed.push(Observed { snap, decision: Decision::Creation(child), holder, ids });
+            }
+            Finding::Cwd { root, child } => {
+                let Ok((holder, ids)) = acquire::folder_chain(&root) else { continue };
+                observed.push(Observed { snap: acquire::named_snapshot(&child, opened), decision: Decision::Nothing, holder, ids });
+            }
+        }
+    }
     if observed.is_empty() {
         return Ok(());
     }
     apply(ctx, session, &cwd, &dirs, &observed)
+}
+
+/// The only folder that appeared in the zone, when it is a plain folder made
+/// after the Pre.
+fn only_new_folder<'a>(delta: &inventory::Delta<'a>, opened: u64) -> Option<&'a inventory::Entry> {
+    let mut folders = delta.appeared.iter().copied().filter(|e| e.attrs & inventory::DIRECTORY != 0);
+    let folder = folders.next()?;
+    if folders.next().is_some() || folder.attrs & inventory::REPARSE_POINT != 0 || folder.opaque() {
+        return None;
+    }
+    u64::try_from(folder.created).is_ok_and(|c| c >= opened).then_some(folder)
+}
+
+/// Reads again the folders the Pre read, within the budget. `done` is how many
+/// units of the budget the candidates took. A folder read incompletely at the
+/// Pre or the Post, replaced since, or still unread when the budget runs out,
+/// decides nothing. A zone grants only if no window of another session lived
+/// at the same time as this call, and if no window database replaced since
+/// lost such windows. The overlap is judged up to the clock read once the
+/// folders are read, rounded up to the next second, so a folder another
+/// process makes while they are read is not missed.
+#[allow(clippy::too_many_arguments)]
+fn read_again(
+    ctx: &Context,
+    store: &WindowStore,
+    session: &str,
+    w: &Window,
+    opened: u64,
+    inventories: &[Inventory],
+    budget: &Budget,
+    done: usize,
+) -> Result<Vec<Finding>, MoiraError> {
+    let fault = ctx.fault.as_deref();
+    let cap = byte_cap(fault);
+    let mut held = 0usize;
+    let mut found = Vec::new();
+    for (j, inv) in inventories.iter().enumerate() {
+        if !inv.complete {
+            continue;
+        }
+        if budget.spent(done + j) {
+            break;
+        }
+        if remote(fault, &inv.root) {
+            continue;
+        }
+        slow_inventory(fault);
+        let Ok(root) = path::normalize(&inv.root, Path::new(r"C:\")) else { continue };
+        let Ok(after) = inventory::list(&root, Some(budget.deadline()), cap - held) else { continue };
+        held += after.bytes;
+        let Some(known) = Identity::from_slice(&inv.identity) else { continue };
+        let Some(before) = inventory::decode(&inv.blob) else { continue };
+        if after.identity != known {
+            continue;
+        }
+        let delta = inventory::diff(&before, &after.entries);
+        if inv.zone {
+            // Only a generator's folder is granted: a zone row with no shape grants nothing.
+            let shaped = |name: &str| {
+                inv.name.as_ref().is_some_and(|(prefix, random)| {
+                    candidates::NamePattern { prefix: prefix.clone(), random: *random }.matches(name)
+                })
+            };
+            if let Some(folder) = only_new_folder(&delta, opened).filter(|f| shaped(&f.name)) {
+                found.push(Finding::Zone {
+                    child: root.join_trusted(&folder.name).as_str().to_string(),
+                    id: folder.id,
+                    root: known,
+                });
+            }
+        }
+        if inv.cwd {
+            // The journal needs a path: an entry with no readable name is skipped.
+            let named = |e: &&&inventory::Entry| !e.opaque();
+            if let Some(child) = delta.appeared.iter().find(named).or(delta.changed.iter().find(named)) {
+                found.push(Finding::Cwd { root: root.as_str().to_string(), child: root.join_trusted(&child.name).as_str().to_string() });
+            }
+        }
+    }
+    if found.iter().any(|f| matches!(f, Finding::Zone { .. })) {
+        let until = ctx.now.max(crate::hooks::now()).saturating_add(1);
+        let lost = store.lost_since(w.opened_at - windows::TTL)?;
+        if lost || store.overlaps_other_session(session, w.opened_at, until)? {
+            found.retain(|f| !matches!(f, Finding::Zone { .. }));
+        }
+    }
+    Ok(found)
 }
 
 /// A change the disk showed between a Pre and its Post: the file or candidate
@@ -566,5 +798,5 @@ fn existing_store(ctx: &Context) -> Result<Option<WindowStore>, MoiraError> {
     if !windows::file_in(&dirs.db_dir).is_file() {
         return Ok(None);
     }
-    WindowStore::open(&dirs.db_dir).map(Some)
+    WindowStore::open_at(&dirs.db_dir, ctx.now).map(Some)
 }

@@ -14,6 +14,7 @@ pub mod guards;
 pub mod hooks;
 pub mod identity;
 pub mod input_chain;
+pub mod inventory;
 pub mod ls;
 pub mod mktemp;
 pub mod observe;

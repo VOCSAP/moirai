@@ -760,8 +760,8 @@ legend.lbl { float: none; }
       <div class="notice" data-tone="info" role="note">
         <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
         <div>
-          <p class="notice-title">Bash et PowerShell : seuls les dossiers que la commande nomme sont observés</p>
-          <p class="notice-body">Un dossier nommé dans la commande, créé pendant l'appel, apparaît dans ce journal et renouvelle les droits qui le couvrent. Les créations indirectes (builds, gestionnaires de paquets, archives) ne sont pas attribuées, ni encore celles d'un générateur comme mktemp -d, ni un dossier déplacé.</p>
+          <p class="notice-title">Bash et PowerShell : les dossiers que la commande nomme et ceux qu'un générateur crée seul sont observés</p>
+          <p class="notice-body">Un dossier nommé dans la commande, créé pendant l'appel, apparaît dans ce journal et renouvelle les droits qui le couvrent. Il en va de même du dossier unique que mktemp -d crée dans un dossier temporaire, si aucune autre session n'était au travail pendant l'appel. Le dossier de travail et les autres dossiers temporaires que la commande nomme ne font que renouveler les droits qui les couvrent. Les créations indirectes (builds, gestionnaires de paquets, archives) ne sont pas attribuées, ni un dossier déplacé.</p>
         </div>
       </div>
       <div class="notice" data-tone="info" role="note">

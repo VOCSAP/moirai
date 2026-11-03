@@ -401,7 +401,7 @@ fn the_page_carries_the_two_notices_renders_the_journal_without_markup_injection
     let page = exchange(srv.port, &rq);
     assert_eq!(page.status, 200);
     assert!(page.body.contains("Journal des droits"));
-    assert!(page.body.contains("seuls les dossiers que la commande nomme sont observés"));
+    assert!(page.body.contains("les dossiers que la commande nomme et ceux qu'un générateur crée seul sont observés"));
     assert!(page.body.contains("renew_grant = false, une écriture observée ne renouvelle rien"));
     assert!(page.body.contains("après celle du grant lui-même"));
     assert!(page.body.contains("unicode-bidi: isolate"), "paths are isolated against format characters");

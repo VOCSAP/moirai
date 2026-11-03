@@ -84,11 +84,11 @@ fn hook_on(rig: &Rig, event: &str, tool_use_id: &str, file: &Path) -> Duration {
 }
 
 /// A hook payload of a `Bash` call, as Claude Code sends it.
-fn bash_payload(rig: &Rig, event: &str, tool_use_id: &str, command: &str) -> String {
+fn bash_payload_in(rig: &Rig, event: &str, tool_use_id: &str, command: &str, cwd: &Path) -> String {
     let mut p = serde_json::json!({
         "session_id": SESSION,
         "transcript_path": rig.root.join("transcript.jsonl").to_str(),
-        "cwd": rig.work.to_str(),
+        "cwd": cwd.to_str(),
         "permission_mode": "acceptEdits",
         "hook_event_name": event,
         "tool_name": "Bash",
@@ -104,13 +104,25 @@ fn bash_payload(rig: &Rig, event: &str, tool_use_id: &str, command: &str) -> Str
 /// The Pre and the Post of one `Bash` call, `effect` running between them;
 /// the time is the two launches together.
 fn bash_call(rig: &Rig, tool_use_id: &str, command: &str, effect: impl FnOnce()) -> Duration {
-    let pre = launch_hook(rig, "PreToolUse", &bash_payload(rig, "PreToolUse", tool_use_id, command));
+    bash_call_in(rig, tool_use_id, command, &rig.work, None, effect)
+}
+
+/// [`bash_call`] from another working folder, with another `TEMP` for the hook.
+fn bash_call_in(rig: &Rig, id: &str, command: &str, cwd: &Path, temp: Option<&Path>, effect: impl FnOnce()) -> Duration {
+    let pre = launch_hook_with(rig, "PreToolUse", &bash_payload_in(rig, "PreToolUse", id, command, cwd), temp);
     effect();
-    pre + launch_hook(rig, "PostToolUse", &bash_payload(rig, "PostToolUse", tool_use_id, command))
+    pre + launch_hook_with(rig, "PostToolUse", &bash_payload_in(rig, "PostToolUse", id, command, cwd), temp)
 }
 
 fn launch_hook(rig: &Rig, event: &str, payload: &str) -> Duration {
+    launch_hook_with(rig, event, payload, None)
+}
+
+fn launch_hook_with(rig: &Rig, event: &str, payload: &str, temp: Option<&Path>) -> Duration {
     let mut c = command(rig);
+    if let Some(t) = temp {
+        c.env("TEMP", t).env("TMP", t);
+    }
     c.args(["hook", event]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let t = Instant::now();
     let mut child = c.spawn().unwrap();
@@ -175,20 +187,41 @@ const PAIR_BASH_NONE: &str = "`hook` Pre + Post, Bash payload naming no candidat
 const PAIR_BASH_ONE: &str = "`hook` Pre + Post, Bash payload naming 1 candidate, not created";
 const PAIR_BASH_TEN: &str = "`hook` Pre + Post, Bash payload naming 10 candidates, none created";
 const PAIR_BASH_GRANT: &str = "`hook` Pre + Post, Bash `mkdir` that created a folder (right granted)";
+const PAIR_BASH_CWD: &str =
+    "`hook` Pre + Post, Bash payload naming nothing (`cargo build`), working folder of 100 entries read flat";
+const PAIR_BASH_NAMED: &str =
+    "`hook` Pre + Post, Bash payload naming 1 candidate (`mkdir out`), working folder of 100 entries read flat";
+const PAIR_BASH_ZONE: &str =
+    "`hook` Pre + Post, Bash `mktemp -d`, zone of 28 000 entries and working folder of 100 entries read flat";
 const TARGET_BASH_MS: f64 = 40.0;
+const BUDGET_MS: f64 = 500.0;
+const ZONE_ENTRIES: usize = 28_000;
 
-/// What the Pre + Post rows say about the 40 ms target of a Bash call that names no candidate.
+/// What the Pre + Post rows say about the 40 ms target of a Bash call that names no
+/// candidate, and about the 500 ms ceiling of a call that reads a large zone.
 fn bash_paragraph(rows: &[Row]) -> String {
-    let (none, write) = (row(rows, PAIR_BASH_NONE), row(rows, PAIR_WRITE));
-    let verdict = if over(none.p50, TARGET_BASH_MS) { "**La cible n'est pas tenue.**" } else { "**La cible est tenue.**" };
+    let (none, cwd, write) = (row(rows, PAIR_BASH_NONE), row(rows, PAIR_BASH_CWD), row(rows, PAIR_WRITE));
+    let (named, zone) = (row(rows, PAIR_BASH_NAMED), row(rows, PAIR_BASH_ZONE));
+    let held = !over(none.p50, TARGET_BASH_MS) && !over(cwd.p50, TARGET_BASH_MS);
+    let verdict = if held { "**La cible est tenue.**" } else { "**La cible n'est pas tenue.**" };
+    let ceiling = if over(zone.p95, BUDGET_MS) { "dépasse" } else { "reste sous" };
     format!(
-        "{verdict} Pour un appel Bash qui ne nomme aucun candidat, le Pre et le Post réunis coûtent {} ms (p50) et {} ms (p95), \
-         contre {TARGET_BASH_MS} ms visés au p50 ; un Write dont rien ne change coûte {} ms (p50) et {} ms (p95) dans la même \
-         génération de mesures.",
+        "{verdict} Pour un appel Bash qui ne nomme aucun candidat, le Pre et le Post réunis coûtent {} ms (p50) et {} ms (p95) \
+         quand il ne fait que lire (`ls` : aucun dossier lu) et {} ms (p50) et {} ms (p95) quand il peut écrire (`cargo build` : \
+         dossier de travail de 100 entrées lu à plat), contre {TARGET_BASH_MS} ms visés au p50 ; avec un candidat nommé, {} ms (p50) \
+         et {} ms (p95). Un Write dont rien ne change coûte {} ms (p50) et {} ms (p95) dans la même génération de mesures. \
+         Avec une zone de 28 000 entrées nommée (`mktemp -d`), le coût réuni est de {} ms (p50) et {} ms (p95), qui {ceiling} le \
+         plafond de {BUDGET_MS} ms par appel.",
         ms(none.p50),
         ms(none.p95),
+        ms(cwd.p50),
+        ms(cwd.p95),
+        ms(named.p50),
+        ms(named.p95),
         ms(write.p50),
-        ms(write.p95)
+        ms(write.p95),
+        ms(zone.p50),
+        ms(zone.p95)
     )
 }
 /// The `rm` rows of 10 files, with how the paragraph names each.
@@ -385,6 +418,20 @@ fn launch_times() {
     }));
     assert_eq!(hooked(&rig) - before, LAUNCHES, "every sampled Bash Post granted its folder");
 
+    let cwd100 = rig.root.join("cwd100");
+    std::fs::create_dir_all(&cwd100).unwrap();
+    for n in 0..100 {
+        std::fs::write(cwd100.join(format!("entry{n:03}.txt")), "x").unwrap();
+    }
+    let zone = rig.root.join("zone28k");
+    std::fs::create_dir_all(&zone).unwrap();
+    for n in 0..ZONE_ENTRIES {
+        std::fs::write(zone.join(format!("f{n:06}.tmp")), "").unwrap();
+    }
+    rows.push(sample(PAIR_BASH_CWD, || bash_call_in(&rig, &next_id("pc"), "cargo build", &cwd100, None, || {})));
+    rows.push(sample(PAIR_BASH_NAMED, || bash_call_in(&rig, &next_id("pq"), "mkdir out", &cwd100, None, || {})));
+    rows.push(sample(PAIR_BASH_ZONE, || bash_call_in(&rig, &next_id("pz"), "mktemp -d", &cwd100, Some(&zone), || {})));
+
     let mut doc = String::from(
         "# Mesures de lancement\n\n\
          Produit par `tests/measures.rs` (test ignoré), sur le binaire de release compilé avec `test-hooks`. \
@@ -400,7 +447,10 @@ fn launch_times() {
          dont rien ne change, puis un appel `Bash` (charge utile de moins de 1 Ko, `cwd` dans une zone en mode \
          `created`) qui ne nomme aucun candidat (`ls`), en nomme un (`mkdir out`) ou dix, sans que le harnais crée \
          quoi que ce soit entre le Pre et le Post, et un `mkdir` dont le dossier est créé entre les deux, ce qui \
-         inscrit un droit.\n\n\
+         inscrit un droit. Trois lignes ajoutent la lecture à plat : un appel Bash qui peut écrire (`cargo build`) \
+         depuis un dossier de travail de 100 entrées, un `mkdir out` depuis le même dossier, et un `mktemp -d` dont \
+         le dossier temporaire (`TEMP` du hook) compte 28 000 entrées, en plus du dossier de 100 entrées ; rien n'est \
+         créé entre le Pre et le Post. Un appel qui ne fait que lire (`ls`) ne lit aucun dossier.\n\n\
          Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution \
          du scope, moins de 25 ms avec la table `sessions`.\n\n",
     );
