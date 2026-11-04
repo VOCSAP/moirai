@@ -263,17 +263,19 @@ mod tests {
     use super::*;
     use crate::registry::Origin;
 
+    // Fields drop in declaration order: the registry must close before the folder
+    // goes, as Windows cannot delete a database that is still open.
     struct World {
-        _dir: tempfile::TempDir,
-        root: std::path::PathBuf,
         registry: Registry,
+        root: std::path::PathBuf,
+        _dir: tempfile::TempDir,
     }
 
     fn world() -> World {
         let dir = tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let registry = Registry::create(&root.join("home")).unwrap();
-        World { _dir: dir, root, registry }
+        World { registry, root, _dir: dir }
     }
 
     impl World {
