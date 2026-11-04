@@ -1482,6 +1482,25 @@ pub fn serve_process_with(ctx: &Context, elevated: &dyn Fn() -> bool) -> Result<
     Ok(String::new())
 }
 
+/// What the server file says, read without removing a stale one.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PageServer {
+    NotRunning,
+    Running { port: u16, this_exe: bool },
+}
+
+pub fn page_server(db_dir: &Path) -> PageServer {
+    match read_server_file(db_dir) {
+        Some((_, Some(info))) if !detach::process_gone(info.pid, info.start) && owns_listener(info.pid, info.port) => {
+            PageServer::Running {
+                port: info.port,
+                this_exe: runs_this_exe(info.pid),
+            }
+        }
+        _ => PageServer::NotRunning,
+    }
+}
+
 fn live_server(db_dir: &Path) -> Option<ServerInfo> {
     match read_server_file(db_dir)? {
         (_, Some(info)) if info.live() => Some(info),

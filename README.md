@@ -58,8 +58,11 @@ moira ls [--all] [--json]
 moira config check | config accept | config ui [--stop]
 moira db init | clock reset
 moira hook <event>
+moira doctor [--json]
 moira paths
 ```
+
+`moira doctor` checks the wiring on this machine and prints one line per check, `ok`, `warn` or `fail`: the binary (a `test-hooks` build is a failure), the first `moira.exe` on `PATH`, the data folders and databases (opened read-only), the configuration, the Claude Code hooks (plugin or `settings.json`, never both), the optional deny rules and the configuration page server. It writes nothing, is allowed from a tool call, and exits with code 1 when a check fails.
 
 `moira hook` is started by the Claude Code hooks, with the event JSON on stdin. It exits with code 0 and writes nothing on stdout, except at the Pre where it can refuse with code 2 (cases above, plus a move whose revocation mark cannot be written).
 

@@ -40,7 +40,7 @@ Commands reserved to the operator: `grant`, `forget`, `config accept`, `db init`
 
 Run them from Windows Terminal. Under Git Bash (mintty), a native program has no visible Windows console: prefix with `winpty`. Never run them from a Claude Code tool call: the console is hidden there and the command fails after 120 s (plan, "Known limits", confirmation by retyped code).
 
-Allowed from a tool call: `ls`, `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, as well as `rm`, `mktemp` and `paths`.
+Allowed from a tool call: `ls`, `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, as well as `rm`, `mktemp` and `paths`.
 
 ## 3. `config.toml`
 
@@ -200,6 +200,16 @@ Good to know:
 - **`timeout`.** In seconds. 5 is enough: the hook works within a budget of 500 ms per call (`CALL_BUDGET`, `src/observe.rs`).
 - **What `PreToolUse` refuses**, with code 2, reason on stderr (plan § 11, lot 3a and § 7.2): a recursive delete (`rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` or `/PURGE`), with a message that points to `moira rm`; a reserved subcommand typed as a command; a write or a move under the configuration or database folder; an announced move whose revocation mark cannot be written, or whose destination is unreadable while a right could be touched.
 - **Everything else exits with code 0 and writes nothing on stdout.** An unknown event or an unreadable payload never blocks the call.
+
+### Check the wiring
+
+At the end of the installation, and after every upgrade of the binary or of the plugin, run:
+
+```bash
+moira doctor
+```
+
+It prints one line per check (`ok`, `warn` or `fail`) and exits with code 1 when one fails. It writes nothing, and may run from a tool call. It reports a `test-hooks` build, a `moira.exe` on `PATH` that is not the running one, a missing or unmigrated database, a configuration that is invalid or not accepted, hooks that are missing, incomplete or declared twice (plugin and `settings.json`), `permissions.deny` rules for the reserved subcommands that are missing (a warning, they are optional), and a configuration page server still running an older `moira.exe` (it blocks `cargo install`; stop it with `moira config ui --stop`). `moira doctor --json` gives the same result as an array of `{check, status, detail}`.
 
 ## 5. Existing delete guard or deny rules
 

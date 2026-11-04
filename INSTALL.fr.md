@@ -40,7 +40,7 @@ Commandes réservées à l'opérateur : `grant`, `forget`, `config accept`, `db 
 
 Lancez-les depuis Windows Terminal. Sous Git Bash (mintty), un programme natif n'a pas de console Windows visible : préfixez par `winpty`. Ne les lancez jamais depuis un appel d'outil de Claude Code : la console y est cachée, la commande échoue au bout de 120 s (plan, « Limites connues », confirmation par code recopié).
 
-Autorisées depuis un appel d'outil : `ls`, `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, ainsi que `rm`, `mktemp` et `paths`.
+Autorisées depuis un appel d'outil : `ls`, `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, ainsi que `rm`, `mktemp` et `paths`.
 
 ## 3. `config.toml`
 
@@ -200,6 +200,16 @@ Points à savoir :
 - **`timeout`.** En secondes. 5 suffit : le hook travaille dans un budget de 500 ms par appel (`CALL_BUDGET`, `src/observe.rs`).
 - **Ce que `PreToolUse` refuse**, en code 2, raison sur stderr (plan § 11, lot 3a et § 7.2) : une suppression récursive (`rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` ou `/PURGE`), avec un message qui renvoie vers `moira rm` ; une sous-commande réservée tapée comme commande ; une écriture ou un déplacement sous le dossier de configuration ou de la base ; un déplacement annoncé dont la marque de révocation ne peut pas s'écrire, ou dont la destination est illisible alors qu'un droit pourrait être touché.
 - **Tout le reste sort en code 0 sans rien écrire sur stdout.** Un événement inconnu ou un payload illisible ne bloque jamais l'appel.
+
+### Vérifier le câblage
+
+À la fin de l'installation, et après chaque mise à jour du binaire ou du plugin, lancez :
+
+```bash
+moira doctor
+```
+
+La commande affiche une ligne par contrôle (`ok`, `warn` ou `fail`) et sort en code 1 quand l'un échoue. Elle n'écrit rien, et peut tourner depuis un appel d'outil. Elle signale une compilation `test-hooks`, un `moira.exe` du `PATH` qui n'est pas celui qui tourne, une base absente ou non migrée, une configuration invalide ou non acceptée, des hooks absents, incomplets ou déclarés deux fois (plugin et `settings.json`), des règles `permissions.deny` absentes pour les sous-commandes réservées (un avertissement, elles sont facultatives), et un serveur de la page de configuration qui tient encore un ancien `moira.exe` (il bloque `cargo install` ; arrêtez-le avec `moira config ui --stop`). `moira doctor --json` donne le même résultat sous forme de tableau de `{check, status, detail}`.
 
 ## 5. Garde de suppression ou règles deny existantes
 

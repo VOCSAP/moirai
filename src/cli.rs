@@ -13,7 +13,7 @@ use crate::paths::Dirs;
 use crate::purge::Carry;
 use crate::registry::Registry;
 use crate::render::{self, PathFormat};
-use crate::{grant, ls, mktemp, observe, purge, rm, scope, startup, trash, ui};
+use crate::{doctor, grant, ls, mktemp, observe, purge, rm, scope, startup, trash, ui};
 
 pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|wsl]\n\
        moira rm [--] <path>...\n\
@@ -27,6 +27,7 @@ pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|ws
        moira config check | config accept | config ui [--stop]\n\
        moira db init | clock reset\n\
        moira hook <event>\n\
+       moira doctor [--json]\n\
        moira paths";
 
 pub struct Context<'a> {
@@ -114,6 +115,7 @@ pub enum Command {
     /// Any arguments parse: an unusable invocation must not exit non-zero,
     /// which Claude Code would read as a decision.
     Hook { event: String },
+    Doctor { json: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +284,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "hook" => Ok(Command::Hook {
             event: rest.first().cloned().unwrap_or_default(),
         }),
+        "doctor" => match rest {
+            [] => Ok(Command::Doctor { json: false }),
+            [a] if a == "--json" => Ok(Command::Doctor { json: true }),
+            [a, ..] => Err(format!("unexpected argument {}", escape(a))),
+        },
         other => Err(format!("unknown command {}", escape(other))),
     }
 }
@@ -345,6 +352,7 @@ fn dispatch(args: &[String], ctx: &Context, carry: &mut Option<Carry>) -> Result
         Command::DbInit => db_init(ctx),
         Command::ClockReset => clock_reset(ctx),
         Command::Hook { event } => observe::run(ctx, &event),
+        Command::Doctor { json } => doctor::run(ctx, json),
     }
 }
 

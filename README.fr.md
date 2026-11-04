@@ -58,8 +58,11 @@ moira ls [--all] [--json]
 moira config check | config accept | config ui [--stop]
 moira db init | clock reset
 moira hook <event>
+moira doctor [--json]
 moira paths
 ```
+
+`moira doctor` vérifie le câblage de ce poste et affiche une ligne par contrôle, `ok`, `warn` ou `fail` : le binaire (une compilation `test-hooks` est un échec), le premier `moira.exe` du `PATH`, les dossiers de données et les bases (ouvertes en lecture seule), la configuration, les hooks de Claude Code (plugin ou `settings.json`, jamais les deux), les règles de refus facultatives et le serveur de la page de configuration. Il n'écrit rien, est autorisé depuis un appel d'outil et sort en code 1 quand un contrôle échoue.
 
 `moira hook` est lancé par les hooks de Claude Code, avec le JSON de l'événement sur stdin. Il sort en code 0 sans rien écrire sur stdout, sauf au Pre où il peut refuser en code 2 (cas ci-dessus, plus un déplacement dont la marque de révocation ne peut pas s'écrire).
 

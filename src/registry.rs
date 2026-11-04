@@ -156,6 +156,29 @@ fn registered_identity(value: &str) -> Result<Identity, MoiraError> {
     })
 }
 
+/// Opens a database file read-only without creating anything beside it. A WAL
+/// database opened read-only still creates its `-wal` and `-shm` files, so when
+/// neither exists (no connection is open and nothing is in flight) the file is
+/// opened immutable, which takes no lock and creates no file.
+pub fn open_untouched(file: &Path) -> rusqlite::Result<Connection> {
+    use rusqlite::OpenFlags;
+    let name = file.to_string_lossy();
+    let beside = |suffix: &str| std::path::PathBuf::from(format!("{name}{suffix}")).exists();
+    if beside("-wal") || beside("-shm") {
+        return Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY);
+    }
+    let mut uri = String::from("file:///");
+    for b in name.replace('\\', "/").bytes() {
+        if b.is_ascii_alphanumeric() || b"/:.-_~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
+}
+
 fn db(e: rusqlite::Error) -> MoiraError {
     MoiraError::new(Code::Db, format!("database error: {e}"))
 }
@@ -418,11 +441,25 @@ impl Registry {
     /// For commands that must not write: the connection cannot, and a database
     /// that would need a migration is refused instead of migrated.
     pub fn open_read_only(db_dir: &Path) -> Result<Registry, MoiraError> {
+        Registry::open_read_only_with(db_dir, false)
+    }
+
+    /// Like [`Registry::open_read_only`], and leaves the folder as it is: see [`open_untouched`].
+    pub fn open_untouched(db_dir: &Path) -> Result<Registry, MoiraError> {
+        Registry::open_read_only_with(db_dir, true)
+    }
+
+    fn open_read_only_with(db_dir: &Path, untouched: bool) -> Result<Registry, MoiraError> {
         let file = db_dir.join(DB_FILE);
         if !file.is_file() {
             return Err(disappeared(&file));
         }
-        let conn = Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db)?;
+        let conn = if untouched {
+            open_untouched(&file)
+        } else {
+            Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        }
+        .map_err(db)?;
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
         let latest = MIGRATIONS.len() as i64;
         let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)?;
@@ -433,6 +470,11 @@ impl Registry {
             ));
         }
         Ok(Registry { conn })
+    }
+
+    /// The schema version this binary reads and writes.
+    pub fn latest_schema() -> i64 {
+        MIGRATIONS.len() as i64
     }
 
     pub fn user_version(&self) -> Result<i64, MoiraError> {
