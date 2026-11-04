@@ -60,7 +60,7 @@ impl State {
 /// `None` when the file does not exist; an unreadable file is an error.
 pub fn read(config_dir: &Path) -> Result<Option<State>, MoiraError> {
     let file = config_dir.join(STATE_FILE);
-    match std::fs::read_to_string(&file) {
+    match crate::atomic::read_to_string(&file) {
         Ok(text) => State::parse(&text).map(Some),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(err(format!("cannot read the state file {}: {e}", escape(&file.display().to_string())))),

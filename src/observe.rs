@@ -102,7 +102,9 @@ fn byte_cap(fault: Option<&str>) -> usize {
 }
 
 /// The time left for the candidates and folder readings of one call. The fault
-/// `hook_budget_spent:<n>` (test builds) reads as spent once `n` of them are done.
+/// `hook_budget_spent:<n>` (test builds) replaces the clock: the budget reads as
+/// spent once `n` of them are done, and only then, so a test does not depend on
+/// how loaded the machine is.
 struct Budget {
     started: Instant,
     allowed: Duration,
@@ -119,11 +121,17 @@ impl Budget {
     }
 
     fn deadline(&self) -> Instant {
-        self.started + self.allowed
+        match self.after {
+            Some(_) => self.started + Duration::from_secs(3600),
+            None => self.started + self.allowed,
+        }
     }
 
     fn spent(&self, done: usize) -> bool {
-        self.after.is_some_and(|n| done >= n) || self.started.elapsed() >= self.allowed
+        match self.after {
+            Some(n) => done >= n,
+            None => self.started.elapsed() >= self.allowed,
+        }
     }
 }
 
@@ -866,4 +874,21 @@ fn existing_store(ctx: &Context) -> Result<Option<WindowStore>, MoiraError> {
         return Ok(None);
     }
     WindowStore::open_at(&dirs.db_dir, ctx.now).map(Some)
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_counted_budget_ignores_the_clock_and_the_plain_one_does_not() {
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let counted = Budget::new(Some("hook_budget_spent:3"), long_ago, 0);
+        assert!(!counted.spent(2));
+        assert!(counted.spent(3));
+        assert!(counted.deadline() > Instant::now());
+        let clocked = Budget::new(None, long_ago, 0);
+        assert!(clocked.spent(0));
+        assert!(clocked.deadline() < Instant::now());
+    }
 }

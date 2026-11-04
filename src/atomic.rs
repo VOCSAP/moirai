@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// The step that failed and the system error, for the caller to word.
 #[derive(Debug)]
@@ -44,26 +45,52 @@ pub fn write_with(
     })
 }
 
+// Windows answers ERROR_ACCESS_DENIED (5), not ERROR_SHARING_VIOLATION (32),
+// while a file is being replaced: another rename over the same file fails
+// (both MoveFileExW and the POSIX-semantics fallback of std::fs::rename), and
+// so, at that instant, does an open for reading. Writers that retry in step
+// keep colliding: under load one stayed denied for seconds behind the others,
+// so the pause doubles and is jittered. That error alone is retried; any other
+// fails at once, and a lasting denial still fails closed.
 const ERROR_ACCESS_DENIED: i32 = 5;
-const RENAME_ATTEMPTS: u32 = 4;
+const FIRST_PAUSE: Duration = Duration::from_millis(10);
+const LONGEST_PAUSE: Duration = Duration::from_millis(250);
+/// Replacing the state file is an operator command or a first start.
+const RENAME_PATIENCE: Duration = Duration::from_secs(5);
+/// Every call reads the state file, hooks included.
+const READ_PATIENCE: Duration = Duration::from_millis(150);
 
-/// A rename over a file another process is reading at that instant fails with
-/// access denied; that error alone is retried, three more times at 50 ms.
+/// `pause` scaled by a factor between 0.5 and 1.5 taken from the clock.
+fn jittered(pause: Duration) -> Duration {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    pause * (50 + nanos % 101) / 100
+}
+
+fn retry_denied<T>(patience: Duration, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let started = std::time::Instant::now();
+    let mut pause = FIRST_PAUSE;
+    loop {
+        match op() {
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) && started.elapsed() < patience => {
+                std::thread::sleep(jittered(pause).min(patience.saturating_sub(started.elapsed())));
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// `std::fs::read_to_string`, with a read denied while the file is being replaced retried.
+pub fn read_to_string(path: &Path) -> std::io::Result<String> {
+    retry_denied(READ_PATIENCE, || std::fs::read_to_string(path))
+}
+
 pub fn rename_with(
     from: &Path,
     to: &Path,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let mut attempt = 1;
-    loop {
-        match rename(from, to) {
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) && attempt < RENAME_ATTEMPTS => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            other => return other,
-        }
-    }
+    retry_denied(RENAME_PATIENCE, || rename(from, to))
 }
 
 #[cfg(test)]
@@ -74,13 +101,11 @@ mod tests {
         tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap()
     }
 
-    fn flaky(
-        fail_times: u32,
-        code: i32,
-    ) -> (std::rc::Rc<std::cell::Cell<u32>>, impl Fn(&Path, &Path) -> std::io::Result<()>) {
+    /// Fails `fail_times` times with `code`, then succeeds; counts the calls.
+    fn flaky(fail_times: u32, code: i32) -> (std::rc::Rc<std::cell::Cell<u32>>, impl FnMut() -> std::io::Result<()>) {
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let seen = calls.clone();
-        let f = move |_: &Path, _: &Path| {
+        let f = move || {
             seen.set(seen.get() + 1);
             if seen.get() <= fail_times {
                 Err(std::io::Error::from_raw_os_error(code))
@@ -92,24 +117,47 @@ mod tests {
     }
 
     #[test]
-    fn rename_denied_up_to_three_times_succeeds_on_the_fourth_try() {
-        let (calls, f) = flaky(3, 5);
-        rename_with(Path::new("a"), Path::new("b"), &f).unwrap();
+    fn a_denial_is_retried_until_it_clears() {
+        let (calls, f) = flaky(3, ERROR_ACCESS_DENIED);
+        retry_denied(Duration::from_secs(5), f).unwrap();
         assert_eq!(calls.get(), 4);
     }
 
     #[test]
-    fn rename_denied_four_times_fails_after_four_tries() {
-        let (calls, f) = flaky(10, 5);
-        assert!(rename_with(Path::new("a"), Path::new("b"), &f).is_err());
-        assert_eq!(calls.get(), 4);
+    fn a_lasting_denial_fails_once_the_patience_is_spent() {
+        let patience = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let (calls, f) = flaky(u32::MAX, ERROR_ACCESS_DENIED);
+        let e = retry_denied(patience, f).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED));
+        assert!(started.elapsed() >= patience);
+        assert!(calls.get() > 2, "{}", calls.get());
     }
 
     #[test]
-    fn rename_failing_for_another_reason_is_not_retried() {
-        let (calls, f) = flaky(10, 32);
-        assert!(rename_with(Path::new("a"), Path::new("b"), &f).is_err());
+    fn a_failure_for_another_reason_is_not_retried() {
+        let (calls, f) = flaky(u32::MAX, 32);
+        assert!(retry_denied(RENAME_PATIENCE, f).is_err());
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn the_pause_stays_within_half_and_one_and_a_half_of_its_value() {
+        for _ in 0..100 {
+            let p = jittered(LONGEST_PAUSE);
+            assert!(p >= LONGEST_PAUSE / 2 && p <= LONGEST_PAUSE * 3 / 2, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_rename_denied_a_few_times_succeeds() {
+        let calls = std::cell::Cell::new(0);
+        let denied_thrice = |_: &Path, _: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() <= 3 { Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED)) } else { Ok(()) }
+        };
+        rename_with(Path::new("a"), Path::new("b"), &denied_thrice).unwrap();
+        assert_eq!(calls.get(), 4);
     }
 
     #[test]

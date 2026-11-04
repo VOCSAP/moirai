@@ -473,7 +473,10 @@ fn more_than_sixty_four_candidates_keep_the_first_sixty_four() {
     let rig = Rig::new();
     let plain = rig.at("plain");
     let names: Vec<String> = (0..100).map(|n| format!("d{n:03}")).collect();
-    rig.bash("t1", &plain, &format!("mkdir {}", names.join(" ")), || {
+    // A count far above what the call reads stands in for the clock, which a
+    // loaded machine spends before the 64 candidates are read.
+    let unbounded = [("MOIRA_FAULT", "hook_budget_spent:1000".to_string())];
+    rig.call_with(&unbounded, "Bash", "t1", &plain, &format!("mkdir {}", names.join(" ")), || {
         for n in &names {
             mk(&plain.join(n));
         }
