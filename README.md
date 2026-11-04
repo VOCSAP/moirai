@@ -2,19 +2,44 @@
 
 Version française : [README.fr.md](README.fr.md)
 
-`moira` is a Windows CLI that keeps a registry of what Claude Code agents create or modify, and allows a recursive delete only on those folders.
+`moira` is a Windows CLI that keeps a registry of the folders Claude Code agents create or modify, and allows a recursive delete (`moira rm`) only on those folders.
 
 - **Clotho**: the hooks observe a creation or a modification and open a right.
 - **Lachesis**: the right lasts 24 h (configurable, `[rights]`) after the last observation.
 - **Atropos**: `moira rm` deletes, only if the right is valid.
 
-Principles: a one-shot binary started on every tool call, with no daemon and no network, with one exception: the configuration page is the only listening port and the only long-lived process: loopback only, temporary, started on demand, never consulted by rm, mktemp or the hooks; fail closed (when in doubt, `moira rm` refuses); authorization rests on the physical identity of the path (volume + file index), not on its textual form.
+Principles:
+
+- One-shot binary, started on every tool call. No daemon, no network, with one exception: the configuration page (see below).
+- Fail closed: an unreadable configuration, an unresolved path, a reparse point, a missing or expired right all give a refusal.
+- Authorization rests on the physical identity of the path (volume serial number + file index, read from a handle), never on its text.
+
+## How it works for an agent
+
+1. **Observe.** Claude Code runs `moira hook <event>` before and after each Write, Edit, MultiEdit, NotebookEdit, Bash and PowerShell call. The hook compares what the disk shows between the two. A folder that was created or modified under a location that allows it gets a right, valid for `[rights] duration` after the last observation. Every later write under that folder renews the right. The hook never trusts the payload alone: it relies on the change it measured.
+2. **Scratch folder.** `moira mktemp` creates a folder that is already registered. In Bash: `TMP=$(moira mktemp --format posix)`.
+3. **Delete.** `moira rm <dir>` deletes a folder only if a valid right of the caller's scope covers it. Depending on the location, the folder goes to the trash (kept for a set time, `moira trash ls`, then purged) or is deleted directly. If the trash is unavailable, `rm` refuses; it never falls back to a permanent delete. It never deletes a location root, an ancestor of a protected object, or the root of a main repository.
+4. **Classic deletes are refused.** The hook refuses at the Pre (exit code 2, one line on stderr) a recursive delete typed in a shell call: `rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` or `/PURGE`. The message points to `moira rm`. It also refuses the operator-only subcommands typed as commands, and writes to moira's configuration and database folders.
+5. **Moves block a right.** When a command announces a move (`mv`, `git mv`, `move`, `ren`, `Move-Item`, `Rename-Item`, `robocopy /MOV`) that brings a folder under a valid right, the hook marks that right as revoked before the command runs. `moira rm` then refuses it (`MOIRA-E-REVOKED`) until the operator runs `moira grant`.
+
+What moira does not see:
+
+- Creations made indirectly by builds, package managers or archive extraction, unless the command text names the target.
+- Moves the command text does not announce (dynamic command word, interpreter script, encoded command). Such a folder can end up under a right without a mark.
+- A recursive delete built at run time (`rm $FLAGS x`, `shutil.rmtree`).
+
+These and the other known limits are listed in [`docs/plan.md`](docs/plan.md), section "Limites connues" (in French). The detection of an operator console is a guard against mistakes, not a security boundary against an agent running under the same account.
 
 ## Status
 
-Delivered: slice A (resolver and physical identity, registry, configuration, trash, `rm`, `mktemp`, `grant`, `ls`), slices B1 to B3 (`moira hook` for the write tools: rights of origin `hook` and renewal, based on what the disk shows between the Pre and the Post), slices C1a, C1b, C2 and C3 (observation of Bash and PowerShell, revocation before a move, copies) and lot 3a (delete guard at the Pre of the hook). An expired right is never reactivated. The activation lot is done on the author's workstation, following [INSTALL.md](INSTALL.md). Detail per slice: `CLAUDE.md`.
+What works: physical-identity resolution, the registry, the trash, `rm`, `mktemp`, `grant`, `forget`, `ls`, `purge`, the hook for the write tools and for Bash and PowerShell (rights, renewals, revocation before a move, copies), the Pre guard, the configuration lock and the configuration page. It is wired on the author's workstation, following [INSTALL.md](INSTALL.md).
 
-Launch measurements: [`docs/measures.md`](docs/measures.md). They vary with the load of the machine: depending on the generation, the latency target of `rm` on 10 files is met or exceeded.
+Known limits:
+
+- Observation is based on what the command text names and on what the disk shows around the call; see "What moira does not see".
+- The `rm` latency target (60 ms for 10 files) is met by some measurement generations and exceeded by others, depending on the load of the machine: see [`docs/measures.md`](docs/measures.md).
+- A hook payload can be forged from a tool call, so moira never trusts it alone.
+- An expired right is never reactivated by a later write.
 
 ## Commands
 
@@ -26,20 +51,27 @@ moira trash restore <id>
 moira trash adopt <letter>:
 moira purge
 moira grant <dir> [--session <uuid>]
+moira forget <scope>
 moira ls [--all] [--json]
 moira config check | config accept | config ui [--stop]
 moira db init | clock reset
-moira paths
 moira hook <event>
+moira paths
 ```
 
-`moira hook` is started by the Claude Code hooks, with the event JSON on stdin; it exits with code 0, except at the Pre where it refuses with code 2 (one line on stderr, nothing written): a recursive delete (`rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` or `/PURGE`; the reason points to `moira rm`), an operator-reserved subcommand typed as a command, a write to the configuration or database folder, then a move whose rights revocation cannot be written.
+`moira hook` is started by the Claude Code hooks, with the event JSON on stdin. It exits with code 0 and writes nothing on stdout, except at the Pre where it can refuse with code 2 (cases above, plus a move whose revocation mark cannot be written).
 
-`grant`, `config accept`, `db init`, `clock reset`, `trash restore` and `trash adopt` are reserved to the operator: they ask for a code displayed on the console and are refused from a tool call. `config accept` can also be done from the configuration page: the code then appears in a separate window on the desktop, never in the browser, and the page is refused when it was started from a tool call. The configuration page follows the browser language (French or English, English otherwise), with a language switch at the top of the page.
+Reserved to the operator: `grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. They ask for a code displayed on the console and are refused from a tool call. `forget <scope>` retires a scope, named as `moira ls --all` shows it (`repo:<identity>` or `session:<uuid>`, in full), with its sessions, rights and revocation marks, in one transaction; its main repository root and git common dir stop being protected, and the next observation in that repository registers the scope again. `forget` never touches the file system.
 
 ## Configuration
 
-`config.toml` lists the locations and the default rule; the `[rights]` table is optional:
+`config.toml` lists locations, in order, and a default rule. Each location has a `mode`:
+
+- `protected`: no right is ever granted, never deleted. `applies = "self"` or `"tree"` says whether it covers the folder alone or its subtree.
+- `touched`: a right is granted on an observed creation or modification.
+- `created`: a right is granted on an observed creation only.
+
+`trash` is `none` (direct delete) or a retention time (`72h`, `3d`, at most 365 days). A path under no location follows `[default]`. The built-in table protects the user profile, `~/.claude` and `%TEMP%/claude`, and treats `%TEMP%` as `touched`. The detail is in [INSTALL.md](INSTALL.md), section 3.
 
 ```toml
 schema = 1
@@ -58,10 +90,24 @@ duration = "24h"      # lifetime of each right and of each renewal, from 1h to 3
 renew_grant = false   # true: an observed write also extends the rights given by `grant`
 ```
 
-Without `[rights]`, these two values apply. They can only be set in this file (or by `moira config ui`), never by an environment variable; an invalid value makes the configuration invalid. The content of this file is not locked by `moira config accept`: see "Known limits" in the plan.
+`[rights]` is optional; without it these two values apply. They can only be set in this file (or by `moira config ui`), never by an environment variable. An unknown key or an invalid value makes the configuration invalid. Two locations on one physical folder are refused.
+
+The content of `config.toml` is locked: a change of mode, `trash`, `applies`, locations, `[default]` or `[rights]` is refused (`MOIRA-E-CONFIG`) until the operator runs `moira config accept`. `moira config check` reports the state.
+
+## Configuration page
+
+`moira config ui` starts a local page; `moira config ui --stop` stops it. It is the only listening port of moira and the only long-lived process: loopback only (`127.0.0.1`), started on demand, stopped when idle for 30 minutes, never consulted by `rm`, `mktemp` or the hooks. The address carries a token.
+
+- You edit and save `config.toml`. Saving writes the file; it is in force only once accepted.
+- Two locations on one physical folder open the file editable, with an inconsistency banner and the two rows marked; saving stays disabled until it is fixed.
+- Acceptance can be done from the page: the code shows in a separate moira window on the desktop, never in the browser, and you type it into the page within 120 seconds. After a save, the page opens the acceptance. The page refuses it when its server was started from a tool call.
+- Two panels: Configuration, and a read-only journal of the rights (`mktemp`, `grant`, hook; kept 30 days).
+- The page follows the browser language, French or English.
 
 ## Documents
 
-- [`docs/plan.md`](docs/plan.md): the authoritative plan (in French; operator decisions O1 to O13, right model, observation, `rm`, trash, lots).
-- [`docs/probes.md`](docs/probes.md): the lot 1 measurements (in French; junctions, trash, WSL, hook payloads).
+- [`INSTALL.md`](INSTALL.md): build, wire the hooks, configuration, operator commands.
+- [`docs/plan.md`](docs/plan.md): the authoritative plan (in French; operator decisions O1 to O13, right model, observation, `rm`, trash, known limits).
+- [`docs/measures.md`](docs/measures.md): launch measurements.
+- [`docs/probes.md`](docs/probes.md): the measurements that preceded the design (in French; junctions, trash, WSL, hook payloads).
 - [`probes/`](probes): the probe code.
