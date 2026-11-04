@@ -4,6 +4,8 @@ Version française : [README.fr.md](README.fr.md)
 
 `moira` is a Windows CLI that keeps a registry of the folders Claude Code agents create or modify, and allows a recursive delete (`moira rm`) only on those folders.
 
+The binary and the moira plugin go together: the plugin ([VOCSAP/moirai-plug-in](https://github.com/VOCSAP/moirai-plug-in), the `plugin/` submodule) wires the hooks into Claude Code, the binary does the work.
+
 - **Clotho**: the hooks observe a creation or a modification and open a right.
 - **Lachesis**: the right lasts 24 h (configurable, `[rights]`) after the last observation.
 - **Atropos**: `moira rm` deletes, only if the right is valid.
@@ -16,7 +18,7 @@ Principles:
 
 ## How it works for an agent
 
-1. **Observe.** Claude Code runs `moira hook <event>` before and after each Write, Edit, MultiEdit, NotebookEdit, Bash and PowerShell call. The hook compares what the disk shows between the two. A folder that was created or modified under a location that allows it gets a right, valid for `[rights] duration` after the last observation. Every later write under that folder renews the right. The hook never trusts the payload alone: it relies on the change it measured.
+1. **Observe.** The moira plugin makes Claude Code run `moira hook <event>` before and after each Write, Edit, MultiEdit, NotebookEdit, Bash and PowerShell call. The hook compares what the disk shows between the two. A folder that was created or modified under a location that allows it gets a right, valid for `[rights] duration` after the last observation. Every later write under that folder renews the right. The hook never trusts the payload alone: it relies on the change it measured.
 2. **Scratch folder.** `moira mktemp` creates a folder that is already registered. In Bash: `TMP=$(moira mktemp --format posix)`.
 3. **Delete.** `moira rm <dir>` deletes a folder only if a valid right of the caller's scope covers it. Depending on the location, the folder goes to the trash (kept for a set time, `moira trash ls`, then purged) or is deleted directly. If the trash is unavailable, `rm` refuses; it never falls back to a permanent delete. It never deletes a location root, an ancestor of a protected object, or the root of a main repository.
 4. **Classic deletes are refused.** The hook refuses at the Pre (exit code 2, one line on stderr) a recursive delete typed in a shell call: `rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` or `/PURGE`. The message points to `moira rm`. It also refuses the operator-only subcommands typed as commands, and writes to moira's configuration and database folders.

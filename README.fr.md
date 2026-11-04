@@ -4,6 +4,8 @@ English version: [README.md](README.md)
 
 `moira` est un CLI Windows qui tient le registre des dossiers que les agents Claude Code créent ou modifient, et qui n'autorise une suppression récursive (`moira rm`) que sur ces dossiers.
 
+Le binaire et le plugin moira vont ensemble : le plugin ([VOCSAP/moirai-plug-in](https://github.com/VOCSAP/moirai-plug-in), le sous-module `plugin/`) branche les hooks dans Claude Code, le binaire fait le travail.
+
 - **Clotho** : les hooks constatent une création ou une modification et ouvrent un droit.
 - **Lachésis** : le droit dure 24 h (réglable, `[rights]`) après le dernier constat.
 - **Atropos** : `moira rm` supprime, seulement si le droit est valide.
@@ -16,7 +18,7 @@ Principes :
 
 ## Comment cela marche pour un agent
 
-1. **Constater.** Claude Code lance `moira hook <événement>` avant et après chaque appel Write, Edit, MultiEdit, NotebookEdit, Bash et PowerShell. Le hook compare ce que le disque montre entre les deux. Un dossier créé ou modifié sous un emplacement qui le permet reçoit un droit, valide `[rights] duration` après le dernier constat. Chaque écriture ultérieure sous ce dossier renouvelle le droit. Le hook ne se fie jamais au seul payload : il s'appuie sur le changement qu'il a mesuré.
+1. **Constater.** Le plugin moira fait lancer à Claude Code `moira hook <événement>` avant et après chaque appel Write, Edit, MultiEdit, NotebookEdit, Bash et PowerShell. Le hook compare ce que le disque montre entre les deux. Un dossier créé ou modifié sous un emplacement qui le permet reçoit un droit, valide `[rights] duration` après le dernier constat. Chaque écriture ultérieure sous ce dossier renouvelle le droit. Le hook ne se fie jamais au seul payload : il s'appuie sur le changement qu'il a mesuré.
 2. **Dossier de travail.** `moira mktemp` crée un dossier déjà enregistré. Sous Bash : `TMP=$(moira mktemp --format posix)`.
 3. **Supprimer.** `moira rm <dossier>` ne supprime un dossier que si un droit valide du scope de l'appelant le couvre. Selon l'emplacement, le dossier va à la corbeille (conservé un temps réglé, `moira trash ls`, puis purgé) ou est supprimé directement. Si la corbeille est indisponible, `rm` refuse ; il ne bascule jamais vers un effacement définitif. Il ne supprime jamais une racine d'emplacement, un ancêtre d'objet protégé ni la racine d'un dépôt principal.
 4. **Les suppressions classiques sont refusées.** Le hook refuse au Pre (code 2, une ligne sur stderr) une suppression récursive tapée dans un appel shell : `rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` ou `/PURGE`. Le message renvoie vers `moira rm`. Il refuse aussi les sous-commandes réservées à l'opérateur tapées comme commande, et les écritures dans les dossiers de configuration et de base de moira.

@@ -124,9 +124,33 @@ After a save in `moira config ui`, moira refuses `rm` and `mktemp` and the hook 
 
 The page follows the browser language (French or English, English otherwise), with a language switch at the top of the page; the choice lasts for the tab and is never written to the address or to `config.toml`.
 
-## 4. Wire the hooks in Claude Code's `settings.json`
+## 4. Wire the hooks in Claude Code
 
-The code accepts eight events (`EVENTS` in `src/observe.rs`): `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SubagentStop`, `UserPromptSubmit`, `SessionEnd`. Any other name is rejected.
+The binary and the moira plugin go together: the binary does the work, the plugin ([VOCSAP/moirai-plug-in](https://github.com/VOCSAP/moirai-plug-in), checked out here as the `plugin/` submodule) declares the hooks that call it. Wire them with the plugin or by hand in `settings.json`: one or the other.
+
+The code accepts eight events (`EVENTS` in `src/observe.rs`): `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SubagentStop`, `UserPromptSubmit`, `SessionEnd`. Any other name is rejected. `tests/plugin.rs` fails when the plugin's `hooks.json` covers other events than these.
+
+### With the plugin
+
+In Claude Code:
+
+```
+/plugin marketplace add VOCSAP/moirai-plug-in
+/plugin install moira@moirai
+/reload-plugins
+```
+
+`/reload-plugins` loads a newly installed plugin without restarting the session.
+
+The plugin sets `"onFailure": "block"` on `PreToolUse` only. Measured: with `moira.exe` missing or broken, every Write, Edit, MultiEdit, NotebookEdit, Bash and PowerShell call is refused with `PreToolUse:<Tool> hook error: [moira hook PreToolUse]: failed; blocking because onFailure is "block"`, until the binary is fixed. The seven other events stay non-blocking.
+
+A plugin cannot ship `permissions.deny` rules nor auto-mode rules: the deny rules (section 5) and the auto-mode `soft_deny` exception that names `moira rm` as the route for recursive deletes stay manual, optional steps in your own `settings.json`.
+
+The repository of the plugin is private, like this one for now: cloning with `git clone --recurse-submodules` needs access to both. In a clone made without it, run `git submodule update --init`.
+
+### By hand, in `settings.json`
+
+Instead of the plugin, put the entries below in `settings.json`.
 
 Matcher of the three tool events (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`): `Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell`. The other five have an empty matcher (`""`).
 
@@ -135,7 +159,7 @@ Matcher of the three tool events (`PreToolUse`, `PostToolUse`, `PostToolUseFailu
   "hooks": {
     "PreToolUse": [
       { "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
-        "hooks": [ { "type": "command", "command": "moira", "args": ["hook", "PreToolUse"], "timeout": 5 } ] }
+        "hooks": [ { "type": "command", "command": "moira", "args": ["hook", "PreToolUse"], "timeout": 5, "onFailure": "block" } ] }
     ],
     "PostToolUse": [
       { "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
@@ -198,7 +222,7 @@ The French guide gives the same paragraph in French.
 
 ## 7. Rollback
 
-Remove the eight `moira hook` entries from `settings.json`. Nothing else changes: `moira rm` and `moira mktemp` stay commands that nobody calls, and the data folders can stay. If you removed deny rules at activation, restore them first (plan § 11, lot 4).
+Disable or uninstall the plugin (`/plugin`, or `/plugin uninstall moira@moirai`), or remove the eight `moira hook` entries from `settings.json` if you wired them by hand. Nothing else changes: `moira rm` and `moira mktemp` stay commands that nobody calls, and the data folders can stay. If you removed deny rules at activation, restore them first (plan § 11, lot 4).
 
 ## 8. Known limits
 

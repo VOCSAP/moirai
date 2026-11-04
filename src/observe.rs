@@ -35,7 +35,8 @@ use crate::revoke::{self, Plan};
 use crate::scope::{self, GitProgram};
 use crate::windows::{self, Inventory, NewWindow, Post, State, Window, WindowStore};
 
-const EVENTS: [&str; 8] = [
+/// The events `moira hook` accepts; the plugin's hooks.json must cover exactly these.
+pub const EVENTS: [&str; 8] = [
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",

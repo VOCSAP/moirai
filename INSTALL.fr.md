@@ -124,9 +124,33 @@ Après un enregistrement dans `moira config ui`, moira refuse `rm` et `mktemp` e
 
 La page suit la langue du navigateur (français ou anglais, anglais dans les autres cas), avec un sélecteur de langue en haut de la page ; le choix dure le temps de l'onglet et n'est jamais écrit dans l'adresse ni dans `config.toml`.
 
-## 4. Brancher les hooks dans `settings.json` de Claude Code
+## 4. Brancher les hooks dans Claude Code
 
-Le code accepte huit événements (`EVENTS` dans `src/observe.rs`) : `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SubagentStop`, `UserPromptSubmit`, `SessionEnd`. Tout autre nom est rejeté.
+Le binaire et le plugin moira vont ensemble : le binaire fait le travail, le plugin ([VOCSAP/moirai-plug-in](https://github.com/VOCSAP/moirai-plug-in), présent ici comme sous-module `plugin/`) déclare les hooks qui l'appellent. Brancher les hooks avec le plugin ou à la main dans `settings.json` : l'un ou l'autre.
+
+Le code accepte huit événements (`EVENTS` dans `src/observe.rs`) : `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SubagentStop`, `UserPromptSubmit`, `SessionEnd`. Tout autre nom est rejeté. `tests/plugin.rs` échoue quand le `hooks.json` du plugin couvre d'autres événements que ceux-ci.
+
+### Avec le plugin
+
+Dans Claude Code :
+
+```
+/plugin marketplace add VOCSAP/moirai-plug-in
+/plugin install moira@moirai
+/reload-plugins
+```
+
+`/reload-plugins` charge un plugin tout juste installé sans redémarrer la session.
+
+Le plugin pose `"onFailure": "block"` sur `PreToolUse` seulement. Mesuré : quand `moira.exe` manque ou est cassé, chaque appel Write, Edit, MultiEdit, NotebookEdit, Bash et PowerShell est refusé avec `PreToolUse:<Outil> hook error: [moira hook PreToolUse]: failed; blocking because onFailure is "block"`, jusqu'à la réparation du binaire. Les sept autres événements restent non bloquants.
+
+Un plugin ne peut pas livrer de règles `permissions.deny` ni de règles du mode auto : les règles deny (section 5) et l'exception `soft_deny` du mode auto qui désigne `moira rm` comme voie des suppressions récursives restent des étapes manuelles facultatives, dans votre propre `settings.json`.
+
+Le dépôt du plugin est privé, comme celui-ci pour l'instant : `git clone --recurse-submodules` demande l'accès aux deux. Dans un clone fait sans cette option, lancer `git submodule update --init`.
+
+### À la main, dans `settings.json`
+
+À la place du plugin, mettre les entrées ci-dessous dans `settings.json`.
 
 Matcher des trois événements d'outil (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) : `Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell`. Les cinq autres portent un matcher vide (`""`).
 
@@ -135,7 +159,7 @@ Matcher des trois événements d'outil (`PreToolUse`, `PostToolUse`, `PostToolUs
   "hooks": {
     "PreToolUse": [
       { "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
-        "hooks": [ { "type": "command", "command": "moira", "args": ["hook", "PreToolUse"], "timeout": 5 } ] }
+        "hooks": [ { "type": "command", "command": "moira", "args": ["hook", "PreToolUse"], "timeout": 5, "onFailure": "block" } ] }
     ],
     "PostToolUse": [
       { "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
@@ -196,7 +220,7 @@ Mesuré (Claude Code 2.1.314, sonde en mode headless) : quand un hook `PreToolUs
 
 ## 7. Retour arrière
 
-Retirez les huit entrées `moira hook` de `settings.json`. Rien d'autre ne change : `moira rm` et `moira mktemp` restent des commandes que personne n'appelle, et les dossiers de données peuvent rester. Si vous avez retiré des règles deny au moment de l'activation, restaurez-les d'abord (plan § 11, lot 4).
+Désactivez ou désinstallez le plugin (`/plugin`, ou `/plugin uninstall moira@moirai`), ou retirez les huit entrées `moira hook` de `settings.json` si vous les avez câblées à la main. Rien d'autre ne change : `moira rm` et `moira mktemp` restent des commandes que personne n'appelle, et les dossiers de données peuvent rester. Si vous avez retiré des règles deny au moment de l'activation, restaurez-les d'abord (plan § 11, lot 4).
 
 ## 8. Limites connues
 
