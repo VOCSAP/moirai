@@ -151,6 +151,58 @@ code {
   color: var(--ink-2);
 }
 
+/* ---------- panel tabs: two stops on the masthead thread ---------- */
+
+/* The thread is the rule under the tabs; the open panel is the solid knot on it. */
+.tabs {
+  display: flex;
+  gap: var(--s5);
+  margin-top: var(--s4);
+  border-bottom: 2px solid var(--line-strong);
+}
+.tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  margin: 0;
+  padding: var(--s2) 0 var(--s3);
+  border: 0;
+  border-radius: var(--r1);
+  background: transparent;
+  color: var(--ink-3);
+  font: 600 14.5px/1.2 var(--font-sans);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tab::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -7px;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--vellum);
+}
+.tab:hover { color: var(--ink-1); }
+.tab:hover::after { border-color: var(--ink-2); }
+.tab[aria-selected="true"] { color: var(--ink-1); }
+.tab[aria-selected="true"]::after { border-color: var(--ink-1); background: var(--ink-1); }
+.tab:focus-visible { outline: none; box-shadow: var(--focus); }
+
+/* status pip: solid = conflict, ring with centre = pending; shape and hidden text, not colour alone */
+.tab-pip {
+  flex: none;
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid var(--ochre);
+  border-radius: 50%;
+}
+.tab-pip[data-tone="err"] { border-color: var(--madder); background: var(--madder); }
+.tab-pip[data-tone="warn"] { background: radial-gradient(circle, var(--ochre) 0 30%, var(--vellum) 34%); }
+
 .chip {
   display: inline-flex;
   align-items: center;
@@ -224,6 +276,9 @@ code {
 .section-head { margin: 0 0 var(--s3); }
 .section-title { margin: 0; font: 600 19px/1.3 var(--font-serif); }
 .section-sub { margin: var(--s1) 0 0; color: var(--ink-3); font-size: 13.5px; max-width: 64ch; }
+.section-head.has-action { display: flex; flex-wrap: wrap; gap: var(--s3) var(--s4); align-items: flex-start; justify-content: space-between; }
+.section-head.has-action > div { flex: 1 1 280px; min-width: 0; }
+.section-head.has-action .btn { flex: none; }
 .bare { margin: 0; padding: 0; min-width: 0; border: 0; }
 
 /* ---------- the thread ---------- */
@@ -591,6 +646,7 @@ legend.lbl { float: none; }
 
 @media (max-width: 640px) {
   .page { padding: var(--s4) var(--s3) var(--s6); }
+  .tabs { gap: var(--s4); }
   .dock-in { padding: var(--s3); }
   .stop { grid-template-columns: 40px minmax(0, 1fr); padding-right: var(--s3); }
   .stop::before { left: 19px; }
@@ -600,7 +656,7 @@ legend.lbl { float: none; }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .btn, .icon-btn, .in, .seg-opt span { transition: background-color 0.12s ease-out, border-color 0.12s ease-out, color 0.12s ease-out; }
+  .btn, .icon-btn, .in, .seg-opt span, .tab { transition: background-color 0.12s ease-out, border-color 0.12s ease-out, color 0.12s ease-out; }
 }
 </style>
 </head>
@@ -615,6 +671,15 @@ legend.lbl { float: none; }
     <div class="file-line" id="file-line" hidden>
       <span class="file-path" id="file-path"></span>
       <span class="chip" id="source-chip" data-tone=""></span>
+    </div>
+    <div class="tabs" id="tabs" role="tablist" aria-orientation="horizontal">
+      <button type="button" class="tab" id="tab-config" role="tab" aria-selected="true" aria-controls="panel-config" tabindex="0">
+        <span id="tab-config-label"></span>
+        <span class="tab-pip" id="tab-pip" hidden><span class="visually-hidden" id="tab-pip-text"></span></span>
+      </button>
+      <button type="button" class="tab" id="tab-journal" role="tab" aria-selected="false" aria-controls="panel-journal" tabindex="-1">
+        <span id="tab-journal-label"></span>
+      </button>
     </div>
   </header>
 
@@ -642,6 +707,8 @@ legend.lbl { float: none; }
   </section>
 
   <main id="main">
+
+    <div id="panel-config" role="tabpanel" aria-labelledby="tab-config">
 
     <section id="view-loading" class="loading" aria-live="polite">
       <div class="skeleton">Chargement de config.toml</div>
@@ -781,10 +848,19 @@ legend.lbl { float: none; }
       </div>
     </section>
 
-    <section class="section" id="journal" aria-labelledby="h-journal" hidden>
-      <div class="section-head">
-        <h2 class="section-title" id="h-journal">Journal des droits</h2>
-        <p class="section-sub">Par scope puis par session déclarée : les dossiers qui portent un droit et les écritures observées qui l'ont accordé ou renouvelé. Lecture seule ; <code>moira rm</code> ne le consulte pas. Les sessions sont déclarées par l'appelant et masquées.</p>
+    </div>
+
+    <div id="panel-journal" role="tabpanel" aria-labelledby="tab-journal" hidden>
+    <section class="section" id="journal" aria-labelledby="h-journal">
+      <div class="section-head has-action">
+        <div>
+          <h2 class="section-title" id="h-journal">Journal des droits</h2>
+          <p class="section-sub">Par scope puis par session déclarée : les dossiers qui portent un droit et les écritures observées qui l'ont accordé ou renouvelé. Lecture seule ; <code>moira rm</code> ne le consulte pas. Les sessions sont déclarées par l'appelant et masquées.</p>
+        </div>
+        <button type="button" class="btn small" id="btn-journal-refresh">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3"/></svg>
+          <span id="btn-journal-refresh-label"></span>
+        </button>
       </div>
       <div class="notice" data-tone="info" role="note">
         <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
@@ -814,9 +890,11 @@ legend.lbl { float: none; }
           <p class="notice-body" id="journal-truncated-text"></p>
         </div>
       </div>
+      <p class="hint" id="journal-status" role="status" hidden></p>
       <p class="hint" id="journal-empty" hidden>Aucun droit ni aucune écriture observée n'est enregistré.</p>
       <div class="jr" id="journal-body"></div>
     </section>
+    </div>
 
     <p class="foot" id="foot">Page temporaire servie par moira sur 127.0.0.1 uniquement. Elle s'arrête seule après 30 minutes d'inactivité.</p>
   </main>
@@ -969,12 +1047,23 @@ legend.lbl { float: none; }
   var TRASH_HINT_NONE = 'La suppression est définitive.';
   var TRASH_HINT_KEEP = 'Durée de conservation dans la corbeille, 365 jours au plus.';
 
-  /* Texts of the same-object inconsistency, gathered for translation. */
+  /* Texts of the same-object inconsistency and of the panels, gathered for translation. */
   var T = {
     dupTitle: 'Incohérence de configuration',
     dupRule: 'Deux emplacements ne peuvent pas désigner le même dossier, quelle que soit leur écriture ou leur mode : moira refuse de charger cette configuration tant que l\'un des deux reste.',
     dupRows: function (a, b) { return 'Emplacements n° ' + a + ' et n° ' + b + '. Corrigez ou retirez l\'un des deux, puis enregistrez.'; },
-    dupNote: function (other) { return 'Désigne le même dossier que l\'emplacement n° ' + other + '.'; }
+    dupNote: function (other) { return 'Désigne le même dossier que l\'emplacement n° ' + other + '.'; },
+
+    /* the two panels and the journal loading */
+    tabsLabel: 'Panneaux de la page',
+    tabConfig: 'Configuration',
+    tabJournal: 'Journal des droits',
+    pipConflict: 'conflit à résoudre',
+    pipDirty: 'modifications non enregistrées',
+    pipPending: 'configuration à accepter',
+    journalRefresh: 'Actualiser',
+    journalLoading: 'Chargement du journal…',
+    journalOffline: 'Le serveur est arrêté : le journal n\'a pas été chargé.'
   };
 
   /* Texts of the acceptance from the page, gathered for translation. */
@@ -1028,7 +1117,11 @@ legend.lbl { float: none; }
     changedPaths: Object.create(null),
     error: '',
     raw: '',
-    nextId: 1
+    nextId: 1,
+    panel: 'config',
+    pending: false,
+    journalBusy: false,
+    journalLoaded: false
   };
 
   var armed = { stop: false, reload: false };
@@ -1308,6 +1401,7 @@ legend.lbl { float: none; }
   function renderCheck() {
     var c = S.check;
     $('check').hidden = !c || S.view !== 'editor';
+    S.pending = false;
     if (!c) return;
 
     var chip = $('check-chip');
@@ -1349,6 +1443,7 @@ legend.lbl { float: none; }
       setText(chip, 'Conforme');
     }
     $('n-accept').hidden = !changed;
+    S.pending = changed;
     $('check-stale').hidden = !S.dirty;
 
     document.querySelectorAll('#thread li.loc').forEach(function (li) { if (li.__sync) li.__sync(); });
@@ -1367,6 +1462,7 @@ legend.lbl { float: none; }
     S.dup = dupOf(c);
     renderDup();
     updateDisabled();
+    renderPip();
   }
 
   function renderDup() {
@@ -1424,13 +1520,33 @@ legend.lbl { float: none; }
     var off = S.busy || S.stopped;
     $('editor-fields').disabled = off;
     var editor = S.view === 'editor';
-    $('btn-save').hidden = !editor;
+    var onConfig = S.panel === 'config';
+    /* Only Stop is common to both panels; the rest of the dock belongs to the editor. */
+    $('btn-save').hidden = !editor || !onConfig;
     $('btn-save').disabled = off || S.conflict || !!S.dup;
+    $('btn-reload').hidden = !onConfig;
     $('btn-reload').disabled = S.busy || S.stopped;
     $('btn-stop').disabled = S.busy || S.stopped;
     $('result-reload').disabled = S.busy || S.stopped;
     $('btn-accept').disabled = off || S.dirty || S.conflict || !!S.dup;
-    $('dirty').hidden = !editor;
+    $('dirty').hidden = !editor || !onConfig;
+    $('btn-journal-refresh').disabled = S.stopped || S.journalBusy;
+  }
+
+  /* The pip stays on the Configuration tab so that a conflict, unsaved edits
+     or an unaccepted content show from the Journal panel too. */
+  function renderPip() {
+    var pip = $('tab-pip');
+    var reasons = [];
+    var tone = '';
+    if (S.view === 'editor') {
+      if (S.dup || S.conflict) { tone = 'err'; reasons.push(T.pipConflict); }
+      if (S.dirty) { tone = tone || 'warn'; reasons.push(T.pipDirty); }
+      if (S.pending) { tone = tone || 'warn'; reasons.push(T.pipPending); }
+    }
+    pip.hidden = tone === '';
+    pip.setAttribute('data-tone', tone);
+    setText($('tab-pip-text'), reasons.length ? ' (' + reasons.join(', ') + ')' : '');
   }
 
   function renderDock() {
@@ -1446,6 +1562,49 @@ legend.lbl { float: none; }
     setText($('btn-reload-label'), armed.reload ? 'Abandonner les modifications' : 'Recharger');
     $('btn-reload').classList.toggle('armed', armed.reload);
     $('check-stale').hidden = !S.dirty || !S.check;
+    renderPip();
+  }
+
+  /* ---------- panels ---------- */
+
+  var PANELS = ['config', 'journal'];
+
+  /* Both panels stay in the DOM and are only hidden: the form keeps its
+     values, its dirty flag and its focus target across a switch. */
+  function renderPanels() {
+    var gone = S.view === 'notoken';
+    $('tabs').hidden = gone;
+    PANELS.forEach(function (name) {
+      var on = S.panel === name;
+      var tab = $('tab-' + name);
+      tab.setAttribute('aria-selected', on ? 'true' : 'false');
+      tab.tabIndex = on ? 0 : -1;
+      $('panel-' + name).hidden = gone || !on;
+    });
+  }
+
+  function switchPanel(name, focusTab) {
+    if (PANELS.indexOf(name) < 0 || S.view === 'notoken') return;
+    var changed = name !== S.panel;
+    S.panel = name;
+    renderPanels();
+    renderDock();
+    if (focusTab) $('tab-' + name).focus();
+    if (changed && name === 'journal') loadJournal();
+  }
+
+  function onTabKey(e) {
+    var tab = e.target.closest('[role="tab"]');
+    if (!tab) return;
+    var i = PANELS.indexOf(tab.id.slice('tab-'.length));
+    var to = -1;
+    if (e.key === 'ArrowRight') to = (i + 1) % PANELS.length;
+    else if (e.key === 'ArrowLeft') to = (i + PANELS.length - 1) % PANELS.length;
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = PANELS.length - 1;
+    if (to < 0) return;
+    e.preventDefault();
+    switchPanel(PANELS[to], true);
   }
 
   function renderHeader() {
@@ -1473,6 +1632,7 @@ legend.lbl { float: none; }
     $('editor').hidden = S.view !== 'editor';
     $('foot').hidden = S.view === 'notoken';
     $('dock').hidden = S.view === 'notoken';
+    renderPanels();
     $('n-stopped').hidden = !S.stopped;
 
     if (S.view === 'editor') {
@@ -1622,8 +1782,6 @@ legend.lbl { float: none; }
         return;
       }
       applyDocument(r.json);
-    }).then(function () {
-      if (!S.stopped) return loadJournal();
     });
   }
 
@@ -1696,15 +1854,36 @@ legend.lbl { float: none; }
     });
   }
 
+  function setJournalStatus(text) {
+    setText($('journal-status'), text);
+    $('journal-status').hidden = text === '';
+  }
+
+  /* Called when the journal tab opens and by the refresh button, never at page
+     start. A stopped server is not asked: what was loaded stays readable. */
   function loadJournal() {
+    if (S.journalBusy) return Promise.resolve();
+    if (S.stopped) {
+      setJournalStatus(S.journalLoaded ? '' : T.journalOffline);
+      return Promise.resolve();
+    }
+    S.journalBusy = true;
+    setJournalStatus(T.journalLoading);
+    updateDisabled();
     return call('GET', '/api/journal').then(function (r) {
-      if (unreachable(r)) return;
-      $('journal').hidden = false;
+      S.journalBusy = false;
+      setJournalStatus('');
+      if (unreachable(r)) {
+        if (!S.journalLoaded) setJournalStatus(T.journalOffline);
+        return;
+      }
       var ok = r.status === 200 && r.json.status === 'ok';
+      S.journalLoaded = ok;
       $('journal-error').hidden = ok;
       $('journal-empty').hidden = true;
       $('journal-truncated').hidden = true;
       $('journal-body').replaceChildren();
+      updateDisabled();
       if (!ok) {
         setText($('journal-error-text'), str(r.json.error) || 'Réponse inattendue du serveur (code ' + r.status + ').');
         return;
@@ -1892,7 +2071,20 @@ legend.lbl { float: none; }
 
   /* ---------- boot ---------- */
 
+  function bindTabs() {
+    $('tabs').setAttribute('aria-label', T.tabsLabel);
+    setText($('tab-config-label'), T.tabConfig);
+    setText($('tab-journal-label'), T.tabJournal);
+    setText($('btn-journal-refresh-label'), T.journalRefresh);
+    PANELS.forEach(function (name) {
+      $('tab-' + name).addEventListener('click', function () { switchPanel(name, false); });
+    });
+    $('tabs').addEventListener('keydown', onTabKey);
+    $('btn-journal-refresh').addEventListener('click', function () { loadJournal(); });
+  }
+
   function boot() {
+    bindTabs();
     bindDefaultMode();
     bindRights();
     $('btn-save').addEventListener('click', save);

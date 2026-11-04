@@ -256,3 +256,82 @@ fn each_guard_fails_on_a_trapped_sample() {
         assert!(without_nonce(fine).is_empty(), "{fine}");
     }
 }
+
+fn tag_of(id: &str) -> String {
+    let needle = format!("id=\"{id}\"");
+    tags(PAGE).into_iter().find(|t| t.contains(&needle)).unwrap_or_else(|| panic!("no tag with {needle}"))
+}
+
+fn at(id: &str) -> usize {
+    PAGE.find(&format!("id=\"{id}\"")).unwrap_or_else(|| panic!("no id {id}"))
+}
+
+fn has_attr(tag: &str, attr: &str) -> bool {
+    attribute_names(tag).iter().any(|n| n == attr)
+}
+
+#[test]
+fn the_masthead_tablist_wires_two_tabs_to_two_tabpanels() {
+    let list = tag_of("tabs");
+    assert!(list.contains("role=\"tablist\""), "{list}");
+    assert!(at("tabs") > PAGE.find("<header").unwrap() && at("tabs") < PAGE.find("</header>").unwrap());
+
+    let all = tags(PAGE);
+    let roles = |role: &str| all.iter().filter(|t| t.contains(&format!("role=\"{role}\""))).count();
+    assert_eq!(roles("tab"), 2);
+    assert_eq!(roles("tabpanel"), 2);
+
+    for (key, selected) in [("config", true), ("journal", false)] {
+        let tab = tag_of(&format!("tab-{key}"));
+        let panel = tag_of(&format!("panel-{key}"));
+        assert!(tab.contains("role=\"tab\""), "{tab}");
+        assert!(tab.contains(&format!("aria-controls=\"panel-{key}\"")), "{tab}");
+        assert!(tab.contains(&format!("aria-selected=\"{selected}\"")), "{tab}");
+        assert!(tab.contains(if selected { "tabindex=\"0\"" } else { "tabindex=\"-1\"" }), "{tab}");
+        assert!(panel.contains("role=\"tabpanel\""), "{panel}");
+        assert!(panel.contains(&format!("aria-labelledby=\"tab-{key}\"")), "{panel}");
+        assert_eq!(has_attr(&panel, "hidden"), !selected, "{panel}");
+    }
+}
+
+#[test]
+fn each_panel_holds_its_own_sections_and_the_two_banners_stay_outside() {
+    let (cfg, jr) = (at("panel-config"), at("panel-journal"));
+    let end = at("foot");
+    assert!(cfg < jr && jr < end);
+    for id in ["n-dup", "n-canonical", "n-builtin", "view-readonly", "editor", "check", "n-accept", "btn-accept"] {
+        assert!((cfg..jr).contains(&at(id)), "{id} belongs to the Configuration panel");
+    }
+    for id in ["journal", "journal-error", "journal-truncated", "journal-empty", "journal-body", "btn-journal-refresh"] {
+        assert!((jr..end).contains(&at(id)), "{id} belongs to the Journal panel");
+    }
+    for id in ["view-notoken", "n-stopped", "tabs"] {
+        assert!(at(id) < cfg, "{id} stays outside both panels");
+    }
+    assert!(at("btn-stop") > end, "the stop button is in the dock, outside both panels");
+}
+
+#[test]
+fn the_tab_labels_come_from_the_string_table_and_the_keys_are_handled() {
+    assert!(PAGE.contains("tabConfig: 'Configuration'") && PAGE.contains("tabJournal: 'Journal des droits'"));
+    for empty in ["<span id=\"tab-config-label\"></span>", "<span id=\"tab-journal-label\"></span>", "<span id=\"btn-journal-refresh-label\"></span>"] {
+        assert!(PAGE.contains(empty), "{empty}");
+    }
+    for key in ["'ArrowRight'", "'ArrowLeft'", "'Home'", "'End'"] {
+        assert!(PAGE.contains(key), "{key}");
+    }
+}
+
+#[test]
+fn the_journal_is_fetched_on_demand_and_the_panel_never_reaches_the_address() {
+    let from = PAGE.find("function load() {").expect("load");
+    let to = from + PAGE[from + 1..].find("\n  function ").expect("next function");
+    assert!(!PAGE[from..to].contains("loadJournal"), "load() must not fetch the journal");
+    assert!(PAGE.contains("function switchPanel("));
+    assert_eq!(find_all(PAGE, "history.").len(), 1);
+    assert!(PAGE.contains("history.replaceState(null, '', location.pathname)"));
+    for forbidden in ["location.hash =", "location.hash=", "location.search", "pushState", "location.assign", "location.replace"] {
+        assert!(!PAGE.contains(forbidden), "{forbidden}");
+    }
+    assert_eq!(find_all(PAGE, "sessionStorage.setItem").len(), 1, "only the token is stored");
+}

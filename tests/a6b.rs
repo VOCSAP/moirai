@@ -405,6 +405,25 @@ fn the_page_carries_a_fresh_nonce_on_every_inline_script_and_style_and_every_sec
 }
 
 #[test]
+fn the_served_page_carries_the_tablist_and_both_panels() {
+    let srv = Srv::start(World::new());
+    let page = srv.get("/");
+    assert_eq!(page.status, 200);
+    for needle in [
+        "role=\"tablist\"",
+        "id=\"tab-config\"",
+        "id=\"tab-journal\"",
+        "aria-controls=\"panel-config\"",
+        "aria-controls=\"panel-journal\"",
+        "id=\"panel-config\" role=\"tabpanel\"",
+        "id=\"panel-journal\" role=\"tabpanel\"",
+        "id=\"btn-journal-refresh\"",
+    ] {
+        assert!(page.body.contains(needle), "{needle}");
+    }
+}
+
+#[test]
 fn a_request_without_the_right_host_origin_or_token_is_refused_and_changes_nothing() {
     let (w, _) = configured();
     let before = snapshot(&w);
