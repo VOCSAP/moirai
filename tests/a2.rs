@@ -282,6 +282,36 @@ fn junction_and_its_target_listed_together_are_the_same_object() {
 }
 
 #[test]
+fn the_same_object_refusal_names_both_entries_with_their_position_in_the_file() {
+    let mut w = world();
+    let real = w.sb.root.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = w.sb.root.join("lnk");
+    junction(&link, &real);
+    let entry = |p: &Path| format!("[[location]]\npath = {}\nmode = \"touched\"\ntrash = \"none\"\n", lit(p));
+    let text = format!(
+        "schema = 1\n{}{}{}{}[default]\nmode = \"created\"\ntrash = \"72h\"\n",
+        entry(&w.profile()),
+        entry(&real),
+        entry(&w.sb.root.join("missing")),
+        entry(&link)
+    );
+    w.write_config(&text);
+    let e = w.load().unwrap_err();
+    assert_eq!(e.code(), Code::Config);
+    let expected = format!(
+        "locations #2 {} and #4 {} designate the same object",
+        real.to_str().unwrap(),
+        link.to_str().unwrap()
+    );
+    assert!(e.message().contains(&expected), "{e}");
+    let conflict = config::conflict_of(&text, &w.fake).expect("a conflict is reported");
+    assert_eq!((conflict.first, conflict.second), (1, 3), "zero-based rows, an absent row counted");
+    let fine = text.replacen(&entry(&link), "", 1);
+    assert!(config::conflict_of(&fine, &w.fake).is_none());
+}
+
+#[test]
 fn location_that_does_not_exist_is_ignored() {
     let mut w = world();
     let text = format!(

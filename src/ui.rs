@@ -18,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUG
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
 use crate::cli::{self, Context, Failure};
-use crate::config::{self, DocDefault, DocLocation, DocRights, Document, Mode};
+use crate::config::{self, Conflict, DocDefault, DocLocation, DocRights, Document, Mode};
 use crate::detach;
 use crate::error::{escape, Code, MoiraError};
 use crate::folders::{FolderSource, SystemFolders};
@@ -868,10 +868,10 @@ fn read_view(dirs: &Dirs) -> View {
     }
 }
 
-fn view_json(v: &View, file: &Path, check: &CheckInfo) -> String {
+fn view_json(v: &View, file: &Path, check: &CheckInfo, conflict: Option<Conflict>) -> String {
     let raw = if v.document.is_none() { format!(",\"raw\":{}", json_str(&v.raw)) } else { String::new() };
     format!(
-        "{{{}\"file\":{},\"source\":{},\"fingerprint\":{},\"canonical\":{},\"document\":{},\"error\":{}{raw},\"check\":{}}}",
+        "{{{}\"file\":{},\"source\":{},\"fingerprint\":{},\"canonical\":{},\"document\":{},\"error\":{}{raw},\"conflict\":{},\"check\":{}}}",
         hooks::json_banner(),
         json_str(&file.display().to_string()),
         json_str(v.source),
@@ -879,6 +879,7 @@ fn view_json(v: &View, file: &Path, check: &CheckInfo) -> String {
         v.canonical,
         v.document.as_ref().map_or("null".to_string(), document_json),
         json_opt(&v.error),
+        conflict_json(conflict),
         check_json(check)
     )
 }
@@ -1116,7 +1117,11 @@ fn read_and_route(conn: &mut Conn, sh: &Shared) -> Result<Reply, Gone> {
             sh.touch();
             let view = read_view(&sh.dirs);
             let check = check_info(sh.folders, &sh.dirs);
-            Ok(Reply::json(200, view_json(&view, &sh.dirs.config_file(), &check)))
+            let conflict = match (view.source, &view.document) {
+                ("file", Some(doc)) => config::conflict_of(&config::emit(doc), sh.folders),
+                _ => None,
+            };
+            Ok(Reply::json(200, view_json(&view, &sh.dirs.config_file(), &check, conflict)))
         }
         ("/api/journal", Method::Get) => {
             sh.touch();
@@ -1126,7 +1131,7 @@ fn read_and_route(conn: &mut Conn, sh: &Shared) -> Result<Reply, Gone> {
                 Err(e) => Reply::status_error(503, &e, "unavailable"),
             })
         }
-        ("/api/save", Method::Post) | ("/api/stop", Method::Post) => {
+        ("/api/save", Method::Post) | ("/api/validate", Method::Post) | ("/api/stop", Method::Post) => {
             sh.touch();
             let len = match content_length(&head) {
                 Ok(n) => n,
@@ -1146,10 +1151,39 @@ fn read_and_route(conn: &mut Conn, sh: &Shared) -> Result<Reply, Gone> {
             if !head.header("content-type").is_some_and(|t| t.starts_with("application/x-www-form-urlencoded")) {
                 return Ok(refuse(400, "the content type is not application/x-www-form-urlencoded").into());
             }
-            Ok(save(sh, &body))
+            Ok(if head.path == "/api/validate" { validate(sh, &body) } else { save(sh, &body) })
         }
-        ("/", _) | ("/api/document", _) | ("/api/journal", _) | ("/api/save", _) | ("/api/stop", _) => Ok(refuse(405, "method not allowed here").into()),
+        ("/", _) | ("/api/document", _) | ("/api/journal", _) | ("/api/save", _) | ("/api/validate", _) | ("/api/stop", _) => {
+            Ok(refuse(405, "method not allowed here").into())
+        }
         _ => Ok(refuse(404, "no such page").into()),
+    }
+}
+
+fn conflict_json(c: Option<Conflict>) -> String {
+    c.map_or("null".to_string(), |c| format!("{{\"first\":{},\"second\":{}}}", c.first, c.second))
+}
+
+/// A 422 that names the two rows when the refusal is the same-object rule.
+fn invalid_reply(e: &MoiraError, doc: &Document, folders: &dyn FolderSource) -> Reply {
+    let conflict = conflict_json(config::conflict_of(&config::emit(doc), folders));
+    Reply::json(
+        422,
+        format!("{{{}\"status\":\"invalid\",\"error\":{},\"conflict\":{conflict}}}", hooks::json_banner(), json_str(&e.to_string())),
+    )
+}
+
+/// Whether the document would load, with nothing read from `moira.db` and
+/// nothing written.
+fn validate(sh: &Shared, body: &[u8]) -> Reply {
+    let (_, doc) = match parse_form(body) {
+        Ok(parsed) => parsed,
+        Err(FormError::Malformed(message)) => return Reply::error(400, message),
+        Err(FormError::Invalid(e)) => return Reply::status_error(422, &e, "invalid"),
+    };
+    match config::validate(&config::emit(&doc), sh.folders) {
+        Ok(()) => Reply::json(200, format!("{{{}\"status\":\"ok\",\"conflict\":null}}", hooks::json_banner())),
+        Err(e) => invalid_reply(&e, &doc, sh.folders),
     }
 }
 
@@ -1178,7 +1212,7 @@ fn save(sh: &Shared, body: &[u8]) -> Reply {
                 ),
             )
         }
-        Err(config::SaveRefusal::Invalid(e)) => Reply::status_error(422, &e, "invalid"),
+        Err(config::SaveRefusal::Invalid(e)) => invalid_reply(&e, &doc, sh.folders),
         Err(config::SaveRefusal::Conflict(e)) => Reply::status_error(409, &e, "conflict"),
         Err(config::SaveRefusal::Unavailable(e)) => Reply::status_error(503, &e, "unavailable"),
     }

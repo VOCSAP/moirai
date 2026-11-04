@@ -219,7 +219,11 @@ impl Srv {
     }
 
     fn post_form(&self, body: &str) -> Resp {
-        let mut rq = self.rq("POST", "/api/save");
+        self.post_to("/api/save", body)
+    }
+
+    fn post_to(&self, path: &str, body: &str) -> Resp {
+        let mut rq = self.rq("POST", path);
         rq.content_type = Some("application/x-www-form-urlencoded".into());
         rq.content_length = Some(body.len());
         rq.body = body.as_bytes().to_vec();
@@ -644,6 +648,77 @@ fn a_document_build_refuses_answers_422_with_its_sentence_and_the_file_is_unchan
     assert_eq!(bad_default.status, 422);
     assert!(bad_default.json()["error"].as_str().unwrap().contains("[default] mode cannot be"), "{}", bad_default.body);
     same(&before, &snapshot(&srv.w), "after refused documents");
+}
+
+#[test]
+fn two_rows_on_one_object_are_reported_by_position_on_validate_and_on_save() {
+    let (w, plain) = configured();
+    let other = w.dir("other");
+    let before = snapshot(&w);
+    let srv = Srv::start(w);
+    let base = srv.document()["fingerprint"].as_str().unwrap().to_string();
+    let (p, o) = (plain.to_str().unwrap(), other.to_str().unwrap());
+    let rows = [Row(p, "created", "", "1d"), Row(o, "touched", "", "none"), Row(p, "touched", "", "none")];
+    let body = form(&base, "created", "72h", &rows);
+
+    let v = srv.post_to("/api/validate", &body);
+    assert_eq!(v.status, 422, "{}", v.body);
+    let j = v.json();
+    assert_eq!(j["status"], "invalid");
+    assert_eq!(j["conflict"]["first"], 0, "{j}");
+    assert_eq!(j["conflict"]["second"], 2, "{j}");
+    assert!(j["error"].as_str().unwrap().contains("locations #1 "), "{j}");
+
+    let s = srv.post_form(&body);
+    assert_eq!(s.status, 422, "{}", s.body);
+    assert_eq!(s.json()["conflict"]["first"], 0);
+    assert_eq!(s.json()["conflict"]["second"], 2);
+
+    let fixed = srv.post_to("/api/validate", &form(&base, "created", "72h", &rows[..2]));
+    assert_eq!(fixed.status, 200, "{}", fixed.body);
+    assert_eq!(fixed.json()["status"], "ok");
+    assert!(fixed.json()["conflict"].is_null());
+
+    let other_refusal = srv.post_to("/api/validate", &form(&base, "created", "72h", &[Row(p, "touched", "tree", "1d")]));
+    assert_eq!(other_refusal.status, 422);
+    assert!(other_refusal.json()["conflict"].is_null(), "only the same-object rule carries a conflict");
+    same(&before, &snapshot(&srv.w), "validate writes nothing");
+}
+
+#[test]
+fn a_file_with_two_rows_on_one_object_loads_editable_with_the_conflict() {
+    let (w, plain) = configured();
+    let other = w.dir("other");
+    let third = w.dir("third");
+    let (p, o) = (plain.to_str().unwrap(), other.to_str().unwrap());
+    let doc = Document {
+        locations: vec![
+            loc(o, Mode::Touched, None, Some("none")),
+            loc(p, Mode::Touched, None, Some("none")),
+            loc(third.to_str().unwrap(), Mode::Created, None, Some("1d")),
+            loc(p, Mode::Created, None, Some("1d")),
+        ],
+        default: DocDefault {
+            mode: Mode::Created,
+            trash: "72h".into(),
+        },
+        rights: None,
+    };
+    std::fs::write(w.config_file(), config::emit(&doc)).unwrap();
+    let srv = Srv::start(w);
+    let d = srv.document();
+    assert_eq!(d["source"], "file");
+    assert_eq!(d["document"]["locations"].as_array().unwrap().len(), 4, "{d}");
+    assert_eq!(d["conflict"]["first"], 1, "{d}");
+    assert_eq!(d["conflict"]["second"], 3, "{d}");
+    assert!(d["error"].is_null(), "an inconsistency is not a read error: {d}");
+}
+
+#[test]
+fn a_consistent_file_loads_with_no_conflict() {
+    let (w, _) = configured();
+    let srv = Srv::start(w);
+    assert!(srv.document()["conflict"].is_null());
 }
 
 #[test]

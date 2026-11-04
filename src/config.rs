@@ -1129,7 +1129,32 @@ pub fn content_fingerprint(bytes: &[u8]) -> String {
     fnv1a_hex(bytes)
 }
 
+/// Two entries of the file that designate one object, as zero-based positions
+/// among all the entries, absent ones included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conflict {
+    pub first: usize,
+    pub second: usize,
+}
+
+/// The pair `validate` would refuse for designating one object, if that is
+/// what refuses `text`.
+pub fn conflict_of(text: &str, folders: &dyn FolderSource) -> Option<Conflict> {
+    let mut found = None;
+    let _ = build_noting(text, Source::File, folders, &mut found);
+    found
+}
+
 fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Config, MoiraError> {
+    build_noting(body, source, folders, &mut None)
+}
+
+fn build_noting(
+    body: &str,
+    source: Source,
+    folders: &dyn FolderSource,
+    conflict: &mut Option<Conflict>,
+) -> Result<Config, MoiraError> {
     let (raw_locations, raw_default, raw_rights) = parse_raw(body)?;
     if raw_default.mode == Mode::Protected {
         return Err(cfg_err("[default] mode cannot be \"protected\""));
@@ -1144,7 +1169,8 @@ fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Confi
     let mut locations: Vec<Location> = Vec::new();
     let mut absent: Vec<String> = Vec::new();
     let mut shapes: Vec<PolicyLocation> = Vec::new();
-    for rl in &raw_locations {
+    let mut positions: Vec<usize> = Vec::new();
+    for (position, rl) in raw_locations.iter().enumerate() {
         let (applies, trash) = check_shape(rl)?;
         shapes.push(PolicyLocation {
             text: rl.path.clone(),
@@ -1167,16 +1193,20 @@ fn build(body: &str, source: Source, folders: &dyn FolderSource) -> Result<Confi
             applies,
             trash,
         };
-        for other in &locations {
+        for (other, &first) in locations.iter().zip(&positions) {
             if other.has_identity(&loc.link.identity) || other.has_identity(&loc.target.identity) {
+                *conflict = Some(Conflict { first, second: position });
                 return Err(cfg_err(format!(
-                    "locations {} and {} designate the same object",
+                    "locations #{} {} and #{} {} designate the same object",
+                    first + 1,
                     escape(&other.configured),
+                    position + 1,
                     escape(&loc.configured)
                 )));
             }
         }
         locations.push(loc);
+        positions.push(position);
     }
 
     Ok(Config {

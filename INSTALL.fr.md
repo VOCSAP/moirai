@@ -81,6 +81,8 @@ trash = "72h"
 
 Clés d'un `[[location]]` : `path`, `mode`, `applies`, `trash`. Une clé inconnue invalide la configuration.
 
+Deux emplacements sur un même dossier physique sont refusés, quelle que soit leur écriture (variable, jonction, lien) et leur mode : le refus nomme les deux entrées avec leur position dans le fichier. Dans `moira config ui`, un tel fichier s'ouvre modifiable avec un bandeau « Incohérence de configuration » et les deux lignes en rouge ; le bandeau suit vos modifications et l'enregistrement reste désactivé tant que l'une des deux lignes n'est pas corrigée ou retirée.
+
 - `mode` : `protected` (aucun droit, jamais supprimé), `touched` (droit accordé sur une création ou une modification constatée), `created` (droit accordé sur une création seulement). Détail : plan § 5.1.
 - `applies` : `self` ou `tree`. Pour `touched` et `created`, la portée est toujours le sous-arbre.
 - `trash` : `none` (suppression directe) ou une durée de conservation en corbeille, en heures ou en jours (`72h`, `3d`), de 365 jours au plus.

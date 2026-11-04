@@ -256,6 +256,9 @@ code {
 .stop.last::before { display: none; }
 .stop.last.fallback::before { display: block; top: 0; bottom: auto; height: 56px; }
 .stop.last-row::before { bottom: -33px; }
+.stop.dup { background: var(--madder-tint); box-shadow: inset 3px 0 0 var(--madder); }
+.stop.dup .in[data-ref="path"] { border-color: var(--madder); }
+.dup-note { margin: 0; color: var(--madder); font-size: 13px; font-weight: 600; }
 .add-stop .rail { padding-top: 9px; }
 
 .rail {
@@ -651,6 +654,15 @@ legend.lbl { float: none; }
 
     <form id="editor" hidden novalidate autocomplete="off">
 
+      <div class="notice" id="n-dup" data-tone="err" role="alert" hidden>
+        <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
+        <div>
+          <h2 class="notice-title"></h2>
+          <p class="notice-body"></p>
+          <p class="notice-body" id="dup-rows"></p>
+        </div>
+      </div>
+
       <div class="notice" id="n-canonical" data-tone="warn" role="note" hidden>
         <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
         <div>
@@ -897,6 +909,7 @@ legend.lbl { float: none; }
         <p class="hint" data-ref="hint"></p>
         <span class="badge" data-ref="badge" hidden>identité changée</span>
       </div>
+      <p class="dup-note" data-ref="dup-note" hidden></p>
     </div>
   </li>
 </template>
@@ -921,6 +934,14 @@ legend.lbl { float: none; }
   var TRASH_HINT_NONE = 'La suppression est définitive.';
   var TRASH_HINT_KEEP = 'Durée de conservation dans la corbeille, 365 jours au plus.';
 
+  /* Texts of the same-object inconsistency, gathered for translation. */
+  var T = {
+    dupTitle: 'Incohérence de configuration',
+    dupRule: 'Deux emplacements ne peuvent pas désigner le même dossier, quelle que soit leur écriture ou leur mode : moira refuse de charger cette configuration tant que l\'un des deux reste.',
+    dupRows: function (a, b) { return 'Emplacements n° ' + a + ' et n° ' + b + '. Corrigez ou retirez l\'un des deux, puis enregistrez.'; },
+    dupNote: function (other) { return 'Désigne le même dossier que l\'emplacement n° ' + other + '.'; }
+  };
+
   var $ = function (id) { return document.getElementById(id); };
 
   /* The token lives in this closure and in sessionStorage (so a reload still
@@ -941,6 +962,9 @@ legend.lbl { float: none; }
     stopped: false,
     busy: false,
     conflict: false,
+    dup: null,
+    validateSeq: 0,
+    validateTimer: 0,
     confirmed: false,
     file: '',
     source: '',
@@ -1107,6 +1131,12 @@ legend.lbl { float: none; }
       if (p && APPLIES_HINTS[r.applies]) h += ' ' + APPLIES_HINTS[r.applies];
       setText(x.hint, h);
       x.badge.hidden = !S.changedPaths[r.path];
+      var other = null;
+      if (S.dup && r === S.dup.first) other = S.dup.second;
+      else if (S.dup && r === S.dup.second) other = S.dup.first;
+      li.classList.toggle('dup', other !== null);
+      x['dup-note'].hidden = other === null;
+      if (other !== null) setText(x['dup-note'], T.dupNote(S.rows.indexOf(other) + 1));
     }
     li.__sync = sync;
 
@@ -1276,6 +1306,49 @@ legend.lbl { float: none; }
     document.querySelectorAll('#thread li.loc').forEach(function (li) { if (li.__sync) li.__sync(); });
   }
 
+  /* ---------- same-object inconsistency ---------- */
+
+  /* The server names the rows by position; the page keeps the row objects so a
+     move or a removal does not shift the marking. */
+  function dupOf(c) {
+    var ok = c && typeof c === 'object' && S.rows[c.first] && S.rows[c.second];
+    return ok ? { first: S.rows[c.first], second: S.rows[c.second] } : null;
+  }
+
+  function setDup(c) {
+    S.dup = dupOf(c);
+    renderDup();
+    updateDisabled();
+  }
+
+  function renderDup() {
+    if (S.dup && (S.rows.indexOf(S.dup.first) < 0 || S.rows.indexOf(S.dup.second) < 0)) S.dup = null;
+    var n = $('n-dup');
+    n.hidden = !S.dup || S.view !== 'editor';
+    if (S.dup) {
+      var a = S.rows.indexOf(S.dup.first) + 1;
+      var b = S.rows.indexOf(S.dup.second) + 1;
+      setNotice(n, 'err', T.dupTitle, T.dupRule);
+      setText($('dup-rows'), T.dupRows(Math.min(a, b), Math.max(a, b)));
+    }
+    document.querySelectorAll('#thread li.loc').forEach(function (li) { if (li.__sync) li.__sync(); });
+  }
+
+  /* Re-checked by the server after each edit; only the latest answer counts. */
+  function scheduleValidate() {
+    clearTimeout(S.validateTimer);
+    var seq = ++S.validateSeq;
+    S.validateTimer = setTimeout(function () {
+      if (S.view !== 'editor' || S.stopped) return;
+      var body;
+      try { body = buildBody(); } catch (e) { return; }
+      call('POST', '/api/validate', body).then(function (r) {
+        if (seq !== S.validateSeq || unreachable(r)) return;
+        setDup(r.json.conflict);
+      });
+    }, 250);
+  }
+
   /* ---------- results in the dock ---------- */
 
   function setResult(tone, title, body, withReload) {
@@ -1304,7 +1377,7 @@ legend.lbl { float: none; }
     $('editor-fields').disabled = off;
     var editor = S.view === 'editor';
     $('btn-save').hidden = !editor;
-    $('btn-save').disabled = off || S.conflict;
+    $('btn-save').disabled = off || S.conflict || !!S.dup;
     $('btn-reload').disabled = S.busy || S.stopped;
     $('btn-stop').disabled = S.busy || S.stopped;
     $('result-reload').disabled = S.busy || S.stopped;
@@ -1364,11 +1437,13 @@ legend.lbl { float: none; }
     }
     if (S.view !== 'notoken') renderHeader();
     renderCheck();
+    renderDup();
     renderDock();
   }
 
   function onEdit() {
     S.dirty = takeSnapshot() !== S.snapshot;
+    scheduleValidate();
     var r = $('result');
     if (!r.hidden && r.getAttribute('data-tone') === 'ok') clearResult();
     renderDock();
@@ -1456,6 +1531,8 @@ legend.lbl { float: none; }
     S.raw = str(d.raw);
     armed.stop = armed.reload = false;
     clearResult();
+    clearTimeout(S.validateTimer);
+    S.validateSeq++;
 
     var doc = d.document;
     if (doc && typeof doc === 'object') {
@@ -1467,6 +1544,7 @@ legend.lbl { float: none; }
       var rr = doc.rights || {};
       S.rights = { duration: str(rr.duration), renew: rr.renew_grant === true };
       S.view = 'editor';
+      S.dup = dupOf(d.conflict);
       renderRows(null);
       renderDefault();
       renderRights();
@@ -1474,6 +1552,7 @@ legend.lbl { float: none; }
       S.dirty = false;
     } else {
       S.rows = [];
+      S.dup = null;
       S.view = 'readonly';
       S.snapshot = '';
       S.dirty = false;
@@ -1612,6 +1691,7 @@ legend.lbl { float: none; }
         S.source = 'file';
         S.confirmed = false;
         S.conflict = false;
+        S.dup = null;
         S.snapshot = takeSnapshot();
         S.dirty = false;
         if (j.check && typeof j.check === 'object') S.check = j.check;
@@ -1633,6 +1713,7 @@ legend.lbl { float: none; }
         return;
       }
       if (r.status === 422) {
+        setDup(j.conflict);
         setResult('err', 'Enregistrement refusé, rien n\'a été écrit', str(j.error), false);
         return;
       }

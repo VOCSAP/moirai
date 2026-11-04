@@ -81,6 +81,8 @@ trash = "72h"
 
 Keys of a `[[location]]`: `path`, `mode`, `applies`, `trash`. An unknown key makes the configuration invalid.
 
+Two locations on one physical folder are refused, whatever their spelling (a variable, a junction, a link) and their modes: the refusal names both entries with their position in the file. In `moira config ui`, such a file opens editable with an "Incohérence de configuration" banner and the two rows in red; the banner follows your edits and saving stays disabled until one of the two rows is fixed or removed.
+
 - `mode`: `protected` (no right, never deleted), `touched` (right granted on an observed creation or modification), `created` (right granted on a creation only). Detail: plan § 5.1.
 - `applies`: `self` or `tree`. For `touched` and `created`, the scope is always the subtree.
 - `trash`: `none` (direct delete) or a retention time in the trash, in hours or days (`72h`, `3d`), at most 365 days.
