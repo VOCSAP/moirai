@@ -47,6 +47,8 @@ pub struct Expansions {
     pub tmp: Option<String>,
     pub tmpdir: Option<String>,
     pub userprofile: Option<String>,
+    pub appdata: Option<String>,
+    pub localappdata: Option<String>,
     /// `CDPATH` is set in the hook environment: a relative `cd` may go elsewhere.
     pub cdpath: bool,
 }
@@ -120,8 +122,22 @@ pub struct AnnouncedMove {
     pub destination: Endpoint,
 }
 
+/// A recursive delete the command text shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deletion {
+    pub verb: String,
+    /// The command as read: its verb and its words.
+    pub segment: String,
+    /// What it deletes, as written; empty when the text names nothing.
+    pub targets: Vec<String>,
+    /// `robocopy /MIR` or `/PURGE`: what goes is in the destination, `targets` is that destination.
+    pub mirror: bool,
+}
+
 /// Announced moves kept per command; one more stands for those past the bound.
 const MAX_ANNOUNCED: usize = 64;
+/// Deletions, reserved subcommands and written places kept per command.
+const MAX_GUARD: usize = 128;
 
 /// What a command selects to look at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +157,12 @@ pub struct Selection {
     /// The moves a visible verb announces. A verb seen only inside the text of
     /// a script, or text left unread, gives a move with an unknown destination.
     pub announced: Vec<AnnouncedMove>,
+    /// The recursive deletes the verbs show, wrappers and prefixes looked through.
+    pub deletions: Vec<Deletion>,
+    /// The subcommands (`grant`, `config accept`...) a `moira` command word is given.
+    pub moira_subcommands: Vec<String>,
+    /// Canonical paths a verb writes or moves, and zones where it makes entries.
+    pub placed: Vec<String>,
 }
 
 /// A zone as the parser saw it, with whether only inert verbs name it so far.
@@ -166,7 +188,7 @@ const MAX_SUBS: usize = 16;
 /// is not here keeps the general rule. A reader can be pointed at a file while
 /// something else writes it (`tail app.log`), and its argument is never evidence
 /// that this call made anything.
-const READ_VERBS: &[&str] = &[
+pub(crate) const READ_VERBS: &[&str] = &[
     "ls", "dir", "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "find", "fd", "wc", "stat",
     "file", "du", "df", "diff", "cmp", "md5sum", "sha1sum", "sha256sum", "readlink", "realpath", "basename", "dirname",
     "echo", "printf", "test", "[", "[[", "which", "type", "tree", "jq", "sort", "uniq", "cut", "xxd", "od", "strings",
@@ -240,6 +262,7 @@ pub fn select_within(
     let mut parser = Parser::new(text, shell, exp, resolve(cwd, None, shell, exp), vars, deadline, roots, 0, &subs_left);
     parser.poisoned = functions;
     parser.run();
+    parser.placed.extend(parser.zones.iter().filter(|z| !z.inert).map(|z| z.path.clone()));
     // A library call that moves shows in no word; a text cut at the bound is unread.
     parser.moves |= mentions_library_move(text) || text.len() < command.len();
     if text.len() < command.len() && mentions_move(&command[text.len()..]) {
@@ -259,6 +282,9 @@ pub fn select_within(
         read_only: !parser.non_read,
         moves: parser.moves,
         announced: parser.announced,
+        deletions: parser.deletions,
+        moira_subcommands: parser.moira_subcommands,
+        placed: parser.placed,
     }
 }
 
@@ -1107,12 +1133,16 @@ impl Lexer<'_> {
                 "TEMP" => self.exp.temp.clone(),
                 "TMP" => self.exp.tmp.clone(),
                 "TMPDIR" => self.exp.tmpdir.clone(),
+                "APPDATA" => self.exp.appdata.clone(),
+                "LOCALAPPDATA" => self.exp.localappdata.clone(),
                 _ => None,
             },
             None => match key.as_str() {
                 "env:temp" => self.exp.temp.clone(),
                 "env:tmp" => self.exp.tmp.clone(),
                 "env:userprofile" => self.exp.userprofile.clone(),
+                "env:appdata" => self.exp.appdata.clone(),
+                "env:localappdata" => self.exp.localappdata.clone(),
                 _ => None,
             },
         };
@@ -1240,7 +1270,7 @@ fn last_segment(w: &Word) -> Option<String> {
 }
 
 /// Lower-case file name of a command word, without `.exe`.
-fn stem(t: &str) -> String {
+pub(crate) fn stem(t: &str) -> String {
     let base = t.rsplit(['/', '\\']).next().unwrap_or(t).to_ascii_lowercase();
     base.strip_suffix(".exe").map(str::to_string).unwrap_or(base)
 }
@@ -1581,7 +1611,7 @@ fn move_words(text: &str) -> usize {
 }
 
 /// The text without the bodies of its here-documents and without the lines that are a comment.
-fn without_bodies(text: &str) -> String {
+pub(crate) fn without_bodies(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending: Vec<String> = Vec::new();
     for line in text.split('\n') {
@@ -1635,7 +1665,7 @@ fn runs_quoted_script(name: &str) -> bool {
 }
 
 /// The byte spans of the commands (between `;`, `|`, `&` and line ends outside quotes).
-fn command_segments(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn command_segments(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
     let mut spans = Vec::new();
     let (mut start, mut quote, mut i) = (0usize, 0u8, 0usize);
@@ -1656,12 +1686,12 @@ fn command_segments(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// The byte spans of the commands that take free text.
-fn free_text_spans(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn free_text_spans(text: &str) -> Vec<(usize, usize)> {
     command_segments(text).into_iter().filter(|&(s, e)| free_text_command(&text[s..e])).collect()
 }
 
 /// The first word of a segment that is not an assignment.
-fn segment_command(segment: &str) -> Option<&str> {
+pub(crate) fn segment_command(segment: &str) -> Option<&str> {
     segment
         .split_whitespace()
         .map(|w| w.trim_start_matches(['(', '{', '!']))
@@ -1671,7 +1701,7 @@ fn segment_command(segment: &str) -> Option<&str> {
 /// The byte spans of the quoted texts with spaces that a command which is no
 /// script launcher is given: single-quoted, or double-quoted without a
 /// substitution. A command word that is not a plain name counts as a launcher.
-fn data_quote_spans(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn data_quote_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     for (start, end) in command_segments(text) {
         let segment = &text[start..end];
@@ -1704,7 +1734,7 @@ fn data_quote_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-fn free_text_command(segment: &str) -> bool {
+pub(crate) fn free_text_command(segment: &str) -> bool {
     let Some(first) = segment_command(segment) else { return false };
     let name = stem(first);
     match name.as_str() {
@@ -1741,6 +1771,88 @@ fn is_move(name: &str, args: &[Word]) -> bool {
         "mv" | "move" | "ren" | "rename" | "rename-item" | "move-item" | "mi" | "rni" => true,
         "robocopy" => args.iter().any(|a| !a.dynamic && (a.text.eq_ignore_ascii_case("/mov") || a.text.eq_ignore_ascii_case("/move"))),
         _ => false,
+    }
+}
+
+/// An option that makes a delete recursive: a `rm` cluster holding `r` or `R`
+/// (`-rf`, `-Rfv`), `--recursive` or a prefix of it, or a prefix of PowerShell's
+/// `-Recurse` (`-r`, `-Recurse:$true`).
+pub(crate) fn recursive_flag(t: &str) -> bool {
+    if let Some(long) = t.strip_prefix("--") {
+        let name = long.split('=').next().unwrap_or("").to_ascii_lowercase();
+        return !name.is_empty() && "recursive".starts_with(&name);
+    }
+    let Some(short) = t.strip_prefix('-') else { return false };
+    let (name, value) = match short.split_once(':') {
+        Some((n, v)) => (n, Some(v.to_ascii_lowercase())),
+        None => (short, None),
+    };
+    let lower = name.to_ascii_lowercase();
+    let switched_off = value.as_deref().is_some_and(|v| matches!(v, "$false" | "false" | "0"));
+    let prefix = !switched_off && !lower.is_empty() && "recurse".starts_with(&lower);
+    let cluster = value.is_none() && name.contains(['r', 'R']) && name.chars().all(|c| "rRfiIdvPx".contains(c));
+    prefix || cluster
+}
+
+/// A cmd switch cluster that includes `/s` (`/s`, `/S/Q`).
+pub(crate) fn subtree_switch(t: &str) -> bool {
+    t.starts_with('/')
+        && t.split('/').filter(|p| !p.is_empty()).all(|p| p.len() == 1 && p.chars().all(|c| c.is_ascii_alphabetic()) || p.contains(':'))
+        && t.split('/').any(|p| p.eq_ignore_ascii_case("s"))
+}
+
+/// `robocopy` switch that deletes in the destination.
+pub(crate) fn mirror_switch(t: &str) -> bool {
+    t.eq_ignore_ascii_case("/mir") || t.eq_ignore_ascii_case("/purge")
+}
+
+/// `Some(mirror)` when `name` with `args` deletes recursively: `rm`, `ri`,
+/// `Remove-Item`, `rmdir`, `rd`, `del`, `erase` with a recursive option or `/s`,
+/// `find -delete`, and `robocopy /MIR` or `/PURGE` (the `mirror` case).
+fn recursive_delete(name: &str, args: &[Word]) -> Option<bool> {
+    let until_end = || args.iter().take_while(|w| w.dynamic || w.text != "--").filter(|w| !w.dynamic);
+    match name {
+        "rm" | "ri" | "remove-item" => until_end().any(|w| recursive_flag(&w.text)).then_some(false),
+        "rmdir" | "rd" | "del" | "erase" => {
+            until_end().any(|w| recursive_flag(&w.text) || subtree_switch(&w.text)).then_some(false)
+        }
+        "find" => args.iter().any(|w| !w.dynamic && w.text == "-delete").then_some(false),
+        "robocopy" => args.iter().any(|w| !w.dynamic && mirror_switch(&w.text)).then_some(true),
+        _ => None,
+    }
+}
+
+/// What a recursive delete names: the operands of `rm`-like verbs, the places a
+/// `find` starts from, the destination of a `robocopy` mirror.
+fn delete_targets<'a>(name: &str, args: &'a [Word]) -> Vec<&'a Word> {
+    let switch = |w: &Word| !w.dynamic && ((w.text.starts_with('-') && w.text.len() > 1) || (w.text.starts_with('/') && w.text.len() <= 3));
+    let mut out: Vec<&Word> = match name {
+        "robocopy" => args.iter().filter(|w| w.dynamic || !w.text.starts_with('/')).skip(1).take(1).collect(),
+        "find" => args.iter().take_while(|w| w.dynamic || !w.text.starts_with(['-', '(', '!'])).collect(),
+        _ => {
+            let end = args.iter().position(|w| !w.dynamic && w.text == "--");
+            let (options, after) = end.map_or((args, &args[..0]), |i| (&args[..i], &args[i + 1..]));
+            options.iter().filter(|w| !switch(w)).chain(after).collect()
+        }
+    };
+    out.truncate(8);
+    out
+}
+
+/// The reserved subcommand a `moira` command word is given.
+fn reserved_moira(name: &str, args: &[Word]) -> Option<String> {
+    if name != "moira" {
+        return None;
+    }
+    let word = |i: usize| args.get(i).filter(|w| !w.dynamic).map(|w| w.text.to_ascii_lowercase());
+    let first = word(0)?;
+    let second = word(1).unwrap_or_default();
+    match (first.as_str(), second.as_str()) {
+        ("grant" | "forget" | "hook", _) => Some(first),
+        ("config", "accept") | ("db", "init") | ("clock", "reset") | ("trash", "restore" | "adopt") => {
+            Some(format!("{first} {second}"))
+        }
+        _ => None,
     }
 }
 
@@ -1924,6 +2036,9 @@ struct Parser<'a> {
     /// A move verb was seen, whatever its arguments.
     moves: bool,
     announced: Vec<AnnouncedMove>,
+    deletions: Vec<Deletion>,
+    moira_subcommands: Vec<String>,
+    placed: Vec<String>,
     /// How much of the here-document text the commands finished so far have consumed.
     heredoc_taken: usize,
     /// The text of the here-strings (`<<<`) the command being read was given.
@@ -1990,6 +2105,9 @@ impl<'a> Parser<'a> {
             non_read: false,
             moves: false,
             announced: Vec::new(),
+            deletions: Vec::new(),
+            moira_subcommands: Vec::new(),
+            placed: Vec::new(),
             heredoc_taken: 0,
             input_text: String::new(),
             pipe_text: String::new(),
@@ -2031,8 +2149,49 @@ impl<'a> Parser<'a> {
         for m in child.announced {
             self.push_move(m);
         }
+        for d in child.deletions {
+            if self.deletions.len() < MAX_GUARD {
+                self.deletions.push(d);
+            }
+        }
+        for s in child.moira_subcommands {
+            if self.moira_subcommands.len() < MAX_GUARD {
+                self.moira_subcommands.push(s);
+            }
+        }
+        for p in child.placed {
+            self.place(p);
+        }
         for z in child.zones {
             self.merge_zone(z);
+        }
+    }
+
+    fn place(&mut self, path: String) {
+        if self.placed.len() < MAX_GUARD && !self.placed.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+            self.placed.push(path);
+        }
+    }
+
+    /// The command word `name` with its `args` is a recursive delete or a
+    /// reserved `moira` subcommand.
+    fn note_guarded(&mut self, name: &str, args: &[Word]) {
+        if let Some(mirror) = recursive_delete(name, args) {
+            if self.deletions.len() < MAX_GUARD {
+                let written = |w: &Word| w.src.clone().unwrap_or_else(|| w.text.clone());
+                let words: Vec<String> = args.iter().map(written).collect();
+                self.deletions.push(Deletion {
+                    verb: name.to_string(),
+                    segment: format!("{name} {}", words.join(" ")).trim_end().to_string(),
+                    targets: delete_targets(name, args).into_iter().map(written).collect(),
+                    mirror,
+                });
+            }
+        }
+        if let Some(sub) = reserved_moira(name, args) {
+            if self.moira_subcommands.len() < MAX_GUARD {
+                self.moira_subcommands.push(sub);
+            }
         }
     }
 
@@ -2425,6 +2584,9 @@ impl<'a> Parser<'a> {
             self.add_zone(zone, None);
         }
         if let Some(path) = resolve(&w.text, origin.as_deref(), self.shell, self.exp) {
+            if self.role.writer || self.role.moved {
+                self.place(path.clone());
+            }
             let key = path.to_ascii_lowercase();
             match self.seen.get(&key) {
                 Some(&at) => {
@@ -2574,6 +2736,7 @@ impl<'a> Parser<'a> {
                     rest = &rest[..end];
                 }
                 let inner = stem(&verb.text);
+                self.note_guarded(&inner, rest);
                 match inner.as_str() {
                     v @ ("mv" | "move" | "ren") if !matches!(name, "start-process" | "saps" | "start") => {
                         self.announce_mv(v, rest, base);
@@ -2776,6 +2939,7 @@ impl<'a> Parser<'a> {
 
     /// A command that is not a shell built-in or a PowerShell cmdlet.
     fn native(&mut self, name: &str, args: &[Word], base: &Base) {
+        self.note_guarded(name, args);
         self.role = verb_role(name, args);
         self.non_read |= !self.role.read && name != "git";
         self.moves |= self.role.moved;
@@ -3152,6 +3316,7 @@ impl<'a> Parser<'a> {
     }
 
     fn ps_cmdlet(&mut self, name: &str, args: &[Word]) {
+        self.note_guarded(name, args);
         self.role = verb_role(name, args);
         self.non_read |= !self.role.read;
         self.moves |= self.role.moved;
@@ -3259,6 +3424,8 @@ mod tests {
             tmp: Some(r"C:\Users\u\AppData\Local\Temp".into()),
             tmpdir: None,
             userprofile: Some(r"C:\Users\u".into()),
+            appdata: None,
+            localappdata: None,
             cdpath: false,
         }
     }
@@ -5030,5 +5197,78 @@ mod tests {
         let all = announced(&command, ShellKind::Bash);
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!(all[0].destination, Endpoint::Unknown);
+    }
+
+    fn picked(command: &str, shell: ShellKind) -> Selection {
+        select_within(command, shell, CWD, &exp(), None)
+    }
+
+    fn deleted(command: &str, shell: ShellKind) -> Vec<(String, Vec<String>, bool)> {
+        picked(command, shell).deletions.into_iter().map(|d| (d.verb, d.targets, d.mirror)).collect()
+    }
+
+    #[test]
+    fn recursive_deletes_are_read_after_prefixes_wrappers_and_launchers() {
+        let rm = |t: &[&str]| ("rm".to_string(), t.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false);
+        assert_eq!(deleted("rm -rf a b", ShellKind::Bash), vec![rm(&["a", "b"])]);
+        assert_eq!(deleted("rm a -R", ShellKind::Bash), vec![rm(&["a"])]);
+        assert_eq!(deleted("sudo env A=1 nohup rm --rec a", ShellKind::Bash), vec![rm(&["a"])]);
+        assert_eq!(deleted("find x -exec rm -r {} +", ShellKind::Bash), vec![rm(&["{}"])]);
+        assert_eq!(deleted("xargs -n1 rm -fr", ShellKind::Bash), vec![rm(&[])]);
+        assert_eq!(deleted("echo $(rm -rf a)", ShellKind::Bash), vec![rm(&["a"])]);
+        assert_eq!(deleted("find . -name x -delete", ShellKind::Bash)[0].0, "find");
+        assert_eq!(deleted("robocopy src dst /MIR /E", ShellKind::Bash), vec![("robocopy".into(), vec!["dst".into()], true)]);
+        assert_eq!(deleted("rmdir /s /q a", ShellKind::PowerShell), vec![("rmdir".into(), vec!["a".into()], false)]);
+        assert_eq!(deleted("Remove-Item a -Recurse -Force", ShellKind::PowerShell)[0].0, "remove-item");
+        assert_eq!(deleted("ri a -r", ShellKind::PowerShell)[0].0, "ri");
+    }
+
+    #[test]
+    fn a_delete_that_is_not_recursive_or_is_only_mentioned_is_no_deletion() {
+        for c in ["rm a", "rm -f a", "rm -- -r a", "rmdir a", "rmdir -p a", "echo rm -rf a", "git rm -r a", "find a -name b", "robocopy a b /E"] {
+            assert!(deleted(c, ShellKind::Bash).is_empty(), "{c}");
+        }
+        for c in ["Remove-Item a -Force", "rm a -Recurse:$false", "Remove-Item -Path a", "Get-ChildItem -Recurse"] {
+            assert!(deleted(c, ShellKind::PowerShell).is_empty(), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_moira_command_word_gives_its_reserved_subcommand_only() {
+        let subs = |c: &str, s| picked(c, s).moira_subcommands;
+        assert_eq!(subs("moira grant x", ShellKind::Bash), vec!["grant"]);
+        assert_eq!(subs(r"C:\bin\moira.exe config accept", ShellKind::PowerShell), vec!["config accept"]);
+        assert_eq!(subs("sudo ./moira trash adopt C:", ShellKind::Bash), vec!["trash adopt"]);
+        assert_eq!(subs("echo hi && moira hook PreToolUse", ShellKind::Bash), vec!["hook"]);
+        for c in ["moira rm x", "moira config check", "moira trash ls", "echo moira grant", "grep moira grant f", "moira"] {
+            assert!(subs(c, ShellKind::Bash).is_empty(), "{c}");
+        }
+    }
+
+    #[test]
+    fn the_places_a_command_writes_or_moves_are_placed_and_the_places_it_reads_are_not() {
+        let placed = |c: &str| picked(c, ShellKind::Bash).placed;
+        assert_eq!(placed("touch /c/a/f"), vec![r"C:\a\f"]);
+        assert_eq!(placed("echo x > /c/a/f"), vec![r"C:\a\f"]);
+        assert_eq!(placed("mv /c/a/f /c/b/"), vec![r"C:\a\f", r"C:\b"]);
+        assert_eq!(placed("cat /c/a/f"), Vec::<String>::new());
+        assert_eq!(placed("echo $(touch /c/a/f)"), vec![r"C:\a\f"]);
+        assert_eq!(placed("mktemp -d"), vec![r"C:\Users\u\AppData\Local\Temp"]);
+    }
+
+    #[test]
+    fn appdata_and_localappdata_expand_like_the_other_named_folders() {
+        let with = Expansions {
+            appdata: Some(r"C:\Users\u\AppData\Roaming".into()),
+            localappdata: Some(r"C:\Users\u\AppData\Local".into()),
+            ..exp()
+        };
+        let bash = |c: &str| candidates(c, ShellKind::Bash, CWD, &with);
+        let ps = |c: &str| candidates(c, ShellKind::PowerShell, CWD, &with);
+        assert_eq!(bash("touch $APPDATA/moira/x"), vec![r"C:\Users\u\AppData\Roaming\moira\x"]);
+        assert_eq!(bash("touch ${LOCALAPPDATA}/moira/x"), vec![r"C:\Users\u\AppData\Local\moira\x"]);
+        assert_eq!(ps(r"mkdir $env:LOCALAPPDATA\moira\x"), vec![r"C:\Users\u\AppData\Local\moira\x"]);
+        assert_eq!(ps(r"mkdir ${env:APPDATA}\moira"), vec![r"C:\Users\u\AppData\Roaming\moira"]);
+        assert!(candidates("touch $APPDATA/x", ShellKind::Bash, CWD, &exp()).is_empty());
     }
 }

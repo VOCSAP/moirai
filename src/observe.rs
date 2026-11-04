@@ -1,10 +1,11 @@
 //! `moira hook <event>`: the observer. It reads the hook payload on stdin and
 //! keeps the windows of the file-writing tools and of the shell tools in the
-//! windows database. It writes nothing on stdout and refuses a call in one
-//! case only: a PreToolUse of a shell call that announces a move whose rights
-//! it cannot revoke, because a mark cannot be written or because the
-//! destination cannot be read while a right could be affected (exit code 2,
-//! the reason on stderr). Claude Code reads any other non-zero exit
+//! windows database. It writes nothing on stdout and refuses a call in two
+//! cases only, both at the PreToolUse and before anything is written: the guard
+//! (a recursive delete, a reserved `moira` subcommand, a write into moira's
+//! folders), and a shell call that announces a move whose rights it cannot
+//! revoke, because a mark cannot be written or because the destination cannot
+//! be read while a right could be affected (exit code 2, the reason on stderr). Claude Code reads any other non-zero exit
 //! code or output as a decision, so every other failure is one line on stderr
 //! and the exit code stays 0. The main database is written by a Post that
 //! closed its window and measured a change on the disk itself, the payload
@@ -26,6 +27,7 @@ use crate::identity::Identity;
 use crate::inventory;
 use crate::path::{self, WinPath};
 use crate::paths::Dirs;
+use crate::pre_guard;
 use crate::protect::ProtectSet;
 use crate::guards;
 use crate::registry::{Journal, Observation, Origin, Registry, Renewal, Right};
@@ -209,8 +211,14 @@ pub fn handle(ctx: &Context, event: &str, input: &[u8]) -> Result<(), MoiraError
     if p.hook_event_name.as_deref().is_some_and(|name| name != event) {
         return Err(rejected("the payload names another event than the command line"));
     }
-    // Revocation comes first: nothing the payload gets wrong may let a move through unmarked.
-    let selection = if event == "PreToolUse" { revoke_before(ctx, &p, started)? } else { None };
+    // The guard comes first, so a refused call leaves no window and no mark; revocation follows:
+    // nothing the payload gets wrong may let a move through unmarked.
+    let selection = if event == "PreToolUse" {
+        let selection = guard_before(ctx, &p, started)?;
+        revoke_before(ctx, started, selection)?
+    } else {
+        None
+    };
     let session = scope::payload_session(bounded("session_id", p.session_id.as_deref().unwrap_or_default())?)?;
     let now = ctx.now;
     match event {
@@ -338,6 +346,8 @@ fn expansions(env: &Env) -> Expansions {
         tmp: get("TMP"),
         tmpdir: get("TMPDIR"),
         userprofile: get("USERPROFILE"),
+        appdata: get("APPDATA"),
+        localappdata: get("LOCALAPPDATA"),
         cdpath: env.get("CDPATH").is_some(),
     }
 }
@@ -402,13 +412,37 @@ struct ShellPre {
     inventories: Vec<Inventory>,
 }
 
-/// The first thing a PreToolUse does with a shell call: reads its command,
-/// whatever the working folder, and revokes what a move it announces would
-/// reach. Returns what the command selects, for the window.
-fn revoke_before(ctx: &Context, p: &Payload, started: Instant) -> Result<Option<candidates::Selection>, MoiraError> {
+/// The first thing a PreToolUse does: refuses a write tool aimed at moira's
+/// folders, and reads the command of a shell call, whatever the working
+/// folder, to refuse a recursive delete, a reserved `moira` subcommand or a
+/// write into those folders. Returns what the command selects.
+fn guard_before(ctx: &Context, p: &Payload, started: Instant) -> Result<Option<candidates::Selection>, MoiraError> {
+    let dirs = || ctx.dirs().ok();
+    let blocked = |why: String| MoiraError::new(Code::Blocked, why);
+    if writes(p) {
+        if let Some(why) = declared_path(p).ok().and_then(|path| pre_guard::written(path, &dirs)) {
+            return Err(blocked(why));
+        }
+        return Ok(None);
+    }
     let Some(kind) = shell_of(p) else { return Ok(None) };
     let budget = Budget::new(ctx.fault.as_deref(), started, 0);
     let Some(selection) = select(ctx, p, kind, p.cwd.as_deref().unwrap_or_default(), &budget) else { return Ok(None) };
+    let command = p.tool_input.as_ref().and_then(|i| i.get("command")).and_then(serde_json::Value::as_str).unwrap_or_default();
+    match pre_guard::shell(command, &selection, &dirs) {
+        Some(why) => Err(blocked(why)),
+        None => Ok(Some(selection)),
+    }
+}
+
+/// Revokes what a move the command announces would reach.
+fn revoke_before(
+    ctx: &Context,
+    started: Instant,
+    selection: Option<candidates::Selection>,
+) -> Result<Option<candidates::Selection>, MoiraError> {
+    let Some(selection) = selection else { return Ok(None) };
+    let budget = Budget::new(ctx.fault.as_deref(), started, 0);
     revoke_announced(ctx, &selection, &budget)?;
     Ok(Some(selection))
 }

@@ -452,7 +452,8 @@ fn robocopy_without_mov_and_with_mir_announces_no_move() {
     let source = mk(&rig.at("plain/dir"));
 
     passes(&rig.powershell("t1", &format!("robocopy {} {}", source.display(), hold.display())));
-    passes(&rig.powershell("t2", &format!("robocopy {} {} /MIR /MOV", source.display(), hold.display())));
+    // The guard refuses a mirror before any move is read.
+    blocked(&rig.powershell("t2", &format!("robocopy {} {} /MIR /MOV", source.display(), hold.display())));
     assert!(rig.marks().is_empty());
 }
 

@@ -432,7 +432,7 @@ fn a_folder_that_existed_at_the_pre_and_was_replaced_grants_nothing() {
     let plain = rig.at("plain");
     put(&plain.join("src").join("f.txt"), "x");
     put(&plain.join("X").join("old.txt"), "x");
-    rig.bash("t1", &plain, "rm -rf X; cp -r src X", || {
+    rig.bash("t1", &plain, "rm -f X/old.txt; cp -r src X", || {
         std::fs::remove_dir_all(plain.join("X")).unwrap();
         put(&plain.join("X").join("f.txt"), "x");
     });

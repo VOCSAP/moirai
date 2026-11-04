@@ -505,7 +505,10 @@ fn a_protected_location_grants_nothing_and_neither_do_the_moira_folders() {
     put(&rig.at("prot/D/f.txt"), "before");
     rig.write_through("m", &rig.at("prot/D/f.txt"), "a longer content than before");
     rig.write_through("c", &rig.at("prot/N/f.txt"), "x");
-    rig.write_through("h", &rig.home.join("sub").join("f.txt"), "x");
+    let inside = rig.home.join("sub").join("f.txt");
+    assert_eq!(rig.pre("h", &inside).status.code(), Some(2), "the guard refuses the Pre");
+    put(&inside, "x");
+    assert_eq!(rig.post("h", &inside).status.code(), Some(0));
     assert!(rig.rights().is_empty());
 }
 

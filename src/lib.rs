@@ -20,6 +20,7 @@ pub mod mktemp;
 pub mod observe;
 pub mod path;
 pub mod paths;
+pub mod pre_guard;
 pub mod protect;
 pub mod purge;
 pub mod random;
