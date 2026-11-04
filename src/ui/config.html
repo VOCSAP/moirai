@@ -439,6 +439,20 @@ legend.lbl { float: none; }
 .btn.add { border-style: dashed; justify-content: flex-start; }
 .btn.small { height: 28px; padding: 0 var(--s3); font-size: 13px; }
 
+.notice-actions { margin-top: var(--s3); }
+.modal {
+  max-width: 460px;
+  width: calc(100% - 2 * var(--s4));
+  padding: var(--s4);
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  background: var(--linen);
+  color: var(--ink-1);
+}
+.modal::backdrop { background: rgba(0, 0, 0, 0.4); }
+.modal .hint, .modal .notice, .modal .in { margin-top: var(--s3); }
+.modal-actions { display: flex; gap: var(--s2); justify-content: flex-end; margin-top: var(--s4); }
+
 .icon-btn {
   display: inline-flex;
   align-items: center;
@@ -757,7 +771,10 @@ legend.lbl { float: none; }
             <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
             <div>
               <p class="notice-title">La configuration ou l'identité d'un emplacement a changé depuis la dernière acceptation</p>
-              <p class="notice-body">Dans un terminal séparé, exécutez <code>moira config accept</code>. Cette page ne peut ni accepter ni confirmer : l'opérateur seul valide le nouveau contenu et les nouvelles identités. Tant que ce n'est pas fait, <code>moira rm</code> refuse.</p>
+              <p class="notice-body">Dans un terminal séparé, exécutez <code>moira config accept</code>, ou acceptez depuis cette page : une fenêtre moira s'ouvre alors sur le bureau avec un code à recopier ici. Seul l'opérateur valide le nouveau contenu et les nouvelles identités. Tant que ce n'est pas fait, <code>moira rm</code> refuse.</p>
+              <div class="notice-actions">
+                <button type="button" class="btn small" id="btn-accept">Accepter depuis cette page</button>
+              </div>
             </div>
           </div>
         </div>
@@ -835,6 +852,24 @@ legend.lbl { float: none; }
     </div>
   </div>
 </div>
+
+<dialog class="modal" id="accept-modal" aria-labelledby="accept-title">
+  <form id="accept-form" autocomplete="off" novalidate>
+    <h2 class="section-title" id="accept-title">Accepter la configuration</h2>
+    <p class="hint" id="accept-msg"></p>
+    <div class="notice" id="accept-err" data-tone="err" role="alert" hidden>
+      <div>
+        <p class="notice-body" id="accept-err-text"></p>
+      </div>
+    </div>
+    <input class="in mono" type="text" id="accept-code" autocomplete="off" spellcheck="false" aria-label="Code affiché dans la fenêtre moira">
+    <div class="modal-actions">
+      <button type="button" class="btn" id="accept-cancel">Annuler</button>
+      <button type="button" class="btn" id="accept-restart" hidden>Recommencer</button>
+      <button type="submit" class="btn primary" id="accept-ok">Confirmer</button>
+    </div>
+  </form>
+</dialog>
 
 <!-- trash control, cloned for each row and for the default rule -->
 <template id="tpl-trash">
@@ -940,6 +975,17 @@ legend.lbl { float: none; }
     dupRule: 'Deux emplacements ne peuvent pas désigner le même dossier, quelle que soit leur écriture ou leur mode : moira refuse de charger cette configuration tant que l\'un des deux reste.',
     dupRows: function (a, b) { return 'Emplacements n° ' + a + ' et n° ' + b + '. Corrigez ou retirez l\'un des deux, puis enregistrez.'; },
     dupNote: function (other) { return 'Désigne le même dossier que l\'emplacement n° ' + other + '.'; }
+  };
+
+  /* Texts of the acceptance from the page, gathered for translation. */
+  var TA = {
+    waiting: 'Ouverture de la fenêtre moira sur le bureau…',
+    shown: function (secs) { return 'Un code s\'affiche dans la fenêtre moira, sur le bureau (pas dans ce navigateur). Recopiez-le ci-dessous dans les ' + secs + ' secondes.'; },
+    fallback: 'Réponse inattendue du serveur.',
+    nothingTitle: 'Rien à accepter',
+    nothingBody: 'La configuration et les identités sont déjà celles qui ont été acceptées.',
+    doneTitle: 'Configuration acceptée',
+    doneBody: 'Le contenu et les identités affichés par le contrôle sont en vigueur.'
   };
 
   var $ = function (id) { return document.getElementById(id); };
@@ -1381,6 +1427,7 @@ legend.lbl { float: none; }
     $('btn-reload').disabled = S.busy || S.stopped;
     $('btn-stop').disabled = S.busy || S.stopped;
     $('result-reload').disabled = S.busy || S.stopped;
+    $('btn-accept').disabled = off || S.dirty || S.conflict || !!S.dup;
     $('dirty').hidden = !editor;
   }
 
@@ -1730,6 +1777,82 @@ legend.lbl { float: none; }
     });
   }
 
+  /* ---------- accept from the page ---------- */
+
+  /* The code is shown by the server in a window of its own, never here: this
+     page only sends back what the operator types. */
+  var accepting = { id: '' };
+
+  function acceptShowError(text) {
+    accepting.id = '';
+    setText($('accept-err-text'), text);
+    $('accept-err').hidden = false;
+    $('accept-restart').hidden = false;
+    $('accept-ok').disabled = true;
+    $('accept-code').disabled = true;
+  }
+
+  function acceptBusy(b) {
+    $('accept-ok').disabled = b || accepting.id === '';
+    $('accept-restart').disabled = b;
+  }
+
+  function acceptStart() {
+    accepting.id = '';
+    $('accept-err').hidden = true;
+    $('accept-restart').hidden = true;
+    $('accept-code').value = '';
+    $('accept-code').disabled = true;
+    setText($('accept-msg'), TA.waiting);
+    acceptBusy(true);
+    call('POST', '/api/accept/start', '').then(function (r) {
+      if (unreachable(r)) { $('accept-modal').close(); return; }
+      var j = r.json;
+      if (r.status === 200 && j.status === 'started') {
+        accepting.id = str(j.challenge);
+        setText($('accept-msg'), TA.shown(str(j.expires_in)));
+        $('accept-code').disabled = false;
+        acceptBusy(false);
+        $('accept-code').focus();
+        return;
+      }
+      if (r.status === 200 && j.status === 'nothing') {
+        $('accept-modal').close();
+        setResult('ok', TA.nothingTitle, TA.nothingBody, false);
+        return;
+      }
+      acceptBusy(false);
+      acceptShowError(str(j.error) || TA.fallback);
+    });
+  }
+
+  function acceptOpen() {
+    if (typeof $('accept-modal').showModal !== 'function') return;
+    $('accept-modal').showModal();
+    acceptStart();
+  }
+
+  /* One attempt: the challenge is dropped as soon as it is sent. */
+  function acceptConfirm() {
+    var id = accepting.id;
+    if (id === '') return;
+    accepting.id = '';
+    acceptBusy(true);
+    call('POST', '/api/accept/confirm', 'challenge=' + enc(id) + '&code=' + enc($('accept-code').value)).then(function (r) {
+      if (unreachable(r)) { $('accept-modal').close(); return; }
+      var j = r.json;
+      if (r.status === 200 && j.status === 'accepted') {
+        $('accept-modal').close();
+        if (j.check && typeof j.check === 'object') S.check = j.check;
+        render();
+        setResult('ok', TA.doneTitle, TA.doneBody, false);
+        return;
+      }
+      acceptBusy(false);
+      acceptShowError(str(j.error) || TA.fallback);
+    });
+  }
+
   function stop() {
     setBusy(true);
     call('POST', '/api/stop', '').then(function (r) {
@@ -1773,6 +1896,10 @@ legend.lbl { float: none; }
     $('btn-stop').addEventListener('click', guarded('stop', stop));
     $('btn-reload').addEventListener('click', guarded('reload', load));
     $('result-reload').addEventListener('click', function () { load(); });
+    $('btn-accept').addEventListener('click', acceptOpen);
+    $('accept-form').addEventListener('submit', function (e) { e.preventDefault(); acceptConfirm(); });
+    $('accept-restart').addEventListener('click', acceptStart);
+    $('accept-cancel').addEventListener('click', function () { accepting.id = ''; $('accept-modal').close(); });
     $('editor').addEventListener('submit', function (e) { e.preventDefault(); });
     window.addEventListener('beforeunload', function (e) {
       if (S.dirty && !S.stopped) { e.preventDefault(); e.returnValue = ''; }

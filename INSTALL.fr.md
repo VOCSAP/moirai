@@ -120,7 +120,7 @@ moira config accept      # réservé à l'opérateur
 
 Le contenu de la configuration est verrouillé : tout changement de mode, de `trash`, d'`applies`, des emplacements, de `[default]` ou de `[rights]` est refusé (`MOIRA-E-CONFIG`) tant que vous n'avez pas lancé `moira config accept` depuis un terminal d'opérateur. `config check` sort en code 1 pour un contenu modifié ou jamais accepté.
 
-Après un enregistrement dans `moira config ui`, moira refuse `rm` et `mktemp` et le hook n'accorde rien tant que `moira config accept` n'a pas été lancé sur une console : faites-le tout de suite après l'enregistrement.
+Après un enregistrement dans `moira config ui`, moira refuse `rm` et `mktemp` et le hook n'accorde rien tant que `moira config accept` n'a pas été lancé sur une console : faites-le tout de suite après l'enregistrement. La page peut aussi accepter : son bouton « Accepter depuis cette page » ouvre sur le bureau une fenêtre moira qui montre le code (jamais le navigateur), que vous retapez dans la page en 120 secondes, un seul essai par code. Après 3 codes faux ou expirés, la page ne l'offre plus, même après un redémarrage, tant que `moira config accept` n'a pas été lancé sur une console. Elle est refusée quand la page a été lancée depuis un appel d'outil Claude Code : lancez `moira config ui` depuis un terminal.
 
 ## 4. Brancher les hooks dans `settings.json` de Claude Code
 

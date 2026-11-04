@@ -17,6 +17,7 @@ pub mod input_chain;
 pub mod inventory;
 pub mod ls;
 pub mod mktemp;
+pub mod native_window;
 pub mod observe;
 pub mod path;
 pub mod paths;

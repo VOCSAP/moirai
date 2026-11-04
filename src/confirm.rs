@@ -75,8 +75,51 @@ pub fn prompt(action: &Action, code: &str, timeout: Duration) -> String {
     out
 }
 
-/// Exact comparison after dropping the line terminator and ASCII spaces at both
-/// ends; no other character is trimmed, and case counts.
+/// What was typed once the line terminator and the ASCII spaces at both ends
+/// are dropped; no other character is trimmed, and case counts.
+pub fn typed(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n']).trim_matches(' ')
+}
+
+/// A desktop window next to the page: the only place a page acceptance code is
+/// ever shown. Closing it confirms nothing.
+pub trait CodeWindow: Sync {
+    /// Returns once the window exists, or says why it could not be made. It
+    /// does not wait for the window to be closed; the window closes itself
+    /// after `lifetime`, and when the returned handle is dropped.
+    fn show(&self, text: &str, code: &str, lifetime: Duration) -> Result<OpenWindow, MoiraError>;
+}
+
+/// A window that is up. Dropping it closes the window.
+pub struct OpenWindow(Option<Box<dyn FnOnce() + Send>>);
+
+impl OpenWindow {
+    pub fn new(close: impl FnOnce() + Send + 'static) -> OpenWindow {
+        OpenWindow(Some(Box::new(close)))
+    }
+}
+
+impl Drop for OpenWindow {
+    fn drop(&mut self) {
+        if let Some(close) = self.0.take() {
+            close();
+        }
+    }
+}
+
+/// The title never carries the code: a title is readable by any program.
+pub const WINDOW_TITLE: &str = "moira: accept the configuration";
+
+/// What the window paints for an acceptance asked from the page.
+pub fn window_text(action: &Action, code: &str, timeout: Duration) -> String {
+    format!(
+        "moira asks the operator to confirm:\n  command: {}\n  effect:  {}\nNothing happens unless you type the code below into the configuration page within {} seconds. Closing this window confirms nothing.\nNever give this code to an AI agent or paste it into a chat.\ncode: {code}\n",
+        escape(&action.command),
+        escape(&action.effect),
+        timeout.as_secs()
+    )
+}
+
 pub fn require(
     console: &dyn Console,
     action: &Action,
@@ -87,7 +130,7 @@ pub fn require(
     console.write_prompt(&prompt(action, &code, timeout))?;
     match console.read_line(timeout) {
         ReadOutcome::Line(line) => {
-            let typed = line.trim_end_matches(['\r', '\n']).trim_matches(' ');
+            let typed = typed(&line);
             if typed.is_empty() {
                 Err(not_confirmed("an empty line was typed"))
             } else if typed == code {
@@ -337,6 +380,41 @@ pub mod fake {
         }
     }
 
+    /// Stands for the window: the code alone goes to `<file>`, the whole text
+    /// to `<file>.text`, both replaced at each show; a line is appended to
+    /// `<file>.closed` each time a window is closed.
+    pub struct FileWindow {
+        file: PathBuf,
+    }
+
+    impl FileWindow {
+        pub fn new(file: &Path) -> FileWindow {
+            FileWindow { file: file.to_path_buf() }
+        }
+
+        fn side(&self, suffix: &str) -> PathBuf {
+            let mut name = self.file.as_os_str().to_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        }
+    }
+
+    impl CodeWindow for FileWindow {
+        fn show(&self, text: &str, code: &str, _lifetime: Duration) -> Result<OpenWindow, MoiraError> {
+            std::fs::write(self.side(".text"), text)
+                .and_then(|()| std::fs::write(&self.file, code))
+                .map_err(|e| no_console(&format!("fake window: {e}")))?;
+            let closed = self.side(".closed");
+            Ok(OpenWindow::new(move || {
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(closed)
+                    .and_then(|mut f| f.write_all(b"closed\n"));
+            }))
+        }
+    }
+
     impl Console for FileConsole {
         fn write_prompt(&self, text: &str) -> Result<(), MoiraError> {
             *self.last_prompt.borrow_mut() = text.to_string();
@@ -450,6 +528,28 @@ mod tests {
             assert_eq!(e.code(), Code::NotConfirmed, "{answer:?}");
             assert!(e.message().contains("nothing was done"));
         }
+    }
+
+    #[test]
+    fn the_window_paints_the_code_and_the_warning_and_its_title_has_neither() {
+        let code = "wave-42";
+        let text = window_text(&action(), code, Duration::from_secs(120));
+        assert!(text.contains(&format!("code: {code}")), "{text}");
+        assert!(text.contains("Never give this code to an AI agent or paste it into a chat."), "{text}");
+        assert!(text.contains(&action().effect), "{text}");
+        assert!(!WINDOW_TITLE.contains(code) && !WINDOW_TITLE.contains("code"), "{WINDOW_TITLE}");
+    }
+
+    #[test]
+    fn a_dropped_open_window_closes_once() {
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        let w = OpenWindow::new(move || {
+            n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(w);
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

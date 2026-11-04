@@ -296,6 +296,8 @@ pub fn accept_locations(
 /// was computed from.
 pub struct Preview {
     pub effect: String,
+    /// The content and every identity already are the accepted ones.
+    pub nothing_changed: bool,
     policy: String,
     entries: String,
 }
@@ -323,6 +325,7 @@ pub fn preview(folders: &dyn FolderSource, dirs: &Dirs, registry: &Registry) -> 
     }
     Ok(Preview {
         effect,
+        nothing_changed: matches!(report.content, ContentState::Accepted) && changed.is_empty(),
         policy: ev.config.policy,
         entries: ev.current,
     })
@@ -381,7 +384,7 @@ fn load_inner(
         )?,
         Intent::Accept(Some(shown)) if shown.policy != policy || shown.entries != current => {
             return Err(cfg_err(
-                "the configuration changed while confirming; run `moira config accept` again",
+                "the configuration changed while confirming; start the acceptance again",
             ));
         }
         Intent::Accept(_) => {}
@@ -407,6 +410,9 @@ fn load_inner(
     new_state.locations = Some(merged);
     new_state.policy = Some(policy);
     state::write(&dirs.config_dir, &new_state)?;
+    if accept {
+        registry.clear_accept_failures()?;
+    }
     Ok(config)
 }
 

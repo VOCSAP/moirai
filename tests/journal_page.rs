@@ -66,6 +66,7 @@ impl Srv {
                 idle: Duration::from_secs(600),
                 dirs,
                 folders: fake,
+                accept: ui::AcceptOptions::new(false),
             })
         });
         let file = ui::server_file(&w.dirs.db_dir);

@@ -120,7 +120,7 @@ moira config accept      # reserved to the operator
 
 The content of the configuration is locked: any change of mode, `trash`, `applies`, locations, `[default]` or `[rights]` is refused (`MOIRA-E-CONFIG`) until you run `moira config accept` from an operator terminal. `config check` exits with code 1 for content that is modified or was never accepted.
 
-After a save in `moira config ui`, moira refuses `rm` and `mktemp` and the hook grants nothing until `moira config accept` has been run on a console: do it right after the save.
+After a save in `moira config ui`, moira refuses `rm` and `mktemp` and the hook grants nothing until `moira config accept` has been run on a console: do it right after the save. The page can also accept: its "Accept from this page" button opens a moira window on the desktop that shows the code (never the browser), which you type into the page within 120 seconds, one attempt per code. After 3 wrong or expired codes the page stops offering it, even after a restart, until `moira config accept` is run at a console. It is refused when the page was started from a Claude Code tool call: start `moira config ui` from a terminal.
 
 ## 4. Wire the hooks in Claude Code's `settings.json`
 

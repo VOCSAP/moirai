@@ -547,6 +547,38 @@ impl Registry {
         self.meta_set("policy_seen", policy)
     }
 
+    /// Wrong, empty or expired codes typed on the configuration page since the
+    /// last acceptance. An unreadable value counts as the largest number: it
+    /// closes the page's acceptance until an acceptance clears it.
+    pub fn accept_failures(&self) -> Result<u32, MoiraError> {
+        Ok(self.meta_get("accept_failures")?.map_or(0, |v| v.parse().unwrap_or(u32::MAX)))
+    }
+
+    pub fn record_accept_failure(&mut self) -> Result<(), MoiraError> {
+        self.write(|tx| {
+            let n: u32 = get_meta(tx, "accept_failures")?.map_or(0, |v| v.parse().unwrap_or(u32::MAX));
+            set_meta(tx, "accept_failures", &n.saturating_add(1).to_string())
+        })
+    }
+
+    /// Called by every successful acceptance, whichever way it was made.
+    pub fn clear_accept_failures(&mut self) -> Result<(), MoiraError> {
+        if self.meta_get("accept_failures")?.is_none() {
+            return Ok(());
+        }
+        self.write(|tx| tx.execute("DELETE FROM meta WHERE key = 'accept_failures'", []).map(|_| ()))
+    }
+
+    /// Unix milliseconds of the last acceptance started from the page; an
+    /// unreadable value reads as the far future, so the minimum delay holds.
+    pub fn accept_last_start(&self) -> Result<Option<i64>, MoiraError> {
+        Ok(self.meta_get("accept_last_start")?.map(|v| v.parse().unwrap_or(i64::MAX)))
+    }
+
+    pub fn record_accept_start(&mut self, unix_ms: i64) -> Result<(), MoiraError> {
+        self.meta_set("accept_last_start", &unix_ms.to_string())
+    }
+
     pub fn put_right(&mut self, r: &Right) -> Result<(), MoiraError> {
         self.put_right_journaled(r, None)
     }

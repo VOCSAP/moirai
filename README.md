@@ -35,7 +35,7 @@ moira hook <event>
 
 `moira hook` is started by the Claude Code hooks, with the event JSON on stdin; it exits with code 0, except at the Pre where it refuses with code 2 (one line on stderr, nothing written): a recursive delete (`rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` or `/PURGE`; the reason points to `moira rm`), an operator-reserved subcommand typed as a command, a write to the configuration or database folder, then a move whose rights revocation cannot be written.
 
-`grant`, `config accept`, `db init`, `clock reset`, `trash restore` and `trash adopt` are reserved to the operator: they ask for a code displayed on the console and are refused from a tool call.
+`grant`, `config accept`, `db init`, `clock reset`, `trash restore` and `trash adopt` are reserved to the operator: they ask for a code displayed on the console and are refused from a tool call. `config accept` can also be done from the configuration page: the code then appears in a separate window on the desktop, never in the browser, and the page is refused when it was started from a tool call.
 
 ## Configuration
 

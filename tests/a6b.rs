@@ -174,6 +174,7 @@ impl Srv {
                 idle,
                 dirs,
                 folders: fake,
+                accept: ui::AcceptOptions::new(false),
             })
         });
         let file = ui::server_file(&w.dirs.db_dir);
@@ -928,6 +929,7 @@ fn a_live_server_file_keeps_its_owner_and_a_stale_one_is_replaced() {
         idle: Duration::from_secs(60),
         dirs: w.dirs.clone(),
         folders: fake,
+        accept: ui::AcceptOptions::new(false),
     })
     .unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "a second server leaves the first one's file alone");

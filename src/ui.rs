@@ -18,7 +18,10 @@ use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUG
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
 use crate::cli::{self, Context, Failure};
+use crate::caller;
 use crate::config::{self, Conflict, DocDefault, DocLocation, DocRights, Document, Mode};
+use crate::confirm::{self, Action, CodeSource, CodeWindow, OpenWindow, RandomCodes};
+use crate::native_window::NativeWindow;
 use crate::detach;
 use crate::error::{escape, Code, MoiraError};
 use crate::folders::{FolderSource, SystemFolders};
@@ -886,12 +889,72 @@ fn view_json(v: &View, file: &Path, check: &CheckInfo, conflict: Option<Conflict
 
 // --------------------------------------------------------------------- server
 
+/// How the page accepts the configuration: the window that shows the code,
+/// how long a code lives, and whether the server was started from a tool
+/// call, in which case it never starts an acceptance.
+pub struct AcceptOptions<'a> {
+    tool_call: bool,
+    window: &'a dyn CodeWindow,
+    timeout: Duration,
+    min_gap: Duration,
+}
+
+/// A code is one of 2048: failed attempts are capped for the life of the
+/// server, and starts are spaced out.
+const MAX_FAILED_CODES: u32 = 3;
+const MIN_START_GAP: Duration = Duration::from_secs(5);
+
+impl AcceptOptions<'static> {
+    pub fn new(tool_call: bool) -> AcceptOptions<'static> {
+        AcceptOptions {
+            tool_call,
+            window: &NativeWindow,
+            timeout: confirm::TIMEOUT,
+            min_gap: MIN_START_GAP,
+        }
+    }
+}
+
+impl AcceptOptions<'_> {
+    pub fn with_window(self, window: &dyn CodeWindow) -> AcceptOptions<'_> {
+        AcceptOptions {
+            tool_call: self.tool_call,
+            window,
+            timeout: self.timeout,
+            min_gap: self.min_gap,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_min_gap(mut self, gap: Duration) -> Self {
+        self.min_gap = gap;
+        self
+    }
+}
+
+
 pub struct ServeOptions<'a> {
     pub listener: TcpListener,
     pub token: String,
     pub idle: Duration,
     pub dirs: Dirs,
     pub folders: &'a (dyn FolderSource + Sync),
+    pub accept: AcceptOptions<'a>,
+}
+
+/// The one acceptance waiting for its code. The code lives here and in the
+/// window, never in an answer.
+struct Challenge {
+    id: String,
+    code: String,
+    preview: config::Preview,
+    expires: Instant,
+    /// Closes the window when the challenge is dropped, however it ends.
+    _window: OpenWindow,
 }
 
 struct Shared<'a> {
@@ -899,6 +962,8 @@ struct Shared<'a> {
     port: u16,
     dirs: Dirs,
     folders: &'a (dyn FolderSource + Sync),
+    accept: AcceptOptions<'a>,
+    pending: Mutex<Option<Challenge>>,
     save_lock: Mutex<()>,
     stop: AtomicBool,
     born: Instant,
@@ -949,6 +1014,8 @@ pub fn serve(opts: ServeOptions) -> Result<(), MoiraError> {
         port,
         dirs: opts.dirs.clone(),
         folders: opts.folders,
+        accept: opts.accept,
+        pending: Mutex::new(None),
         save_lock: Mutex::new(()),
         stop: AtomicBool::new(false),
         born: Instant::now(),
@@ -1131,7 +1198,11 @@ fn read_and_route(conn: &mut Conn, sh: &Shared) -> Result<Reply, Gone> {
                 Err(e) => Reply::status_error(503, &e, "unavailable"),
             })
         }
-        ("/api/save", Method::Post) | ("/api/validate", Method::Post) | ("/api/stop", Method::Post) => {
+        ("/api/save", Method::Post)
+        | ("/api/validate", Method::Post)
+        | ("/api/stop", Method::Post)
+        | ("/api/accept/start", Method::Post)
+        | ("/api/accept/confirm", Method::Post) => {
             sh.touch();
             let len = match content_length(&head) {
                 Ok(n) => n,
@@ -1151,11 +1222,21 @@ fn read_and_route(conn: &mut Conn, sh: &Shared) -> Result<Reply, Gone> {
             if !head.header("content-type").is_some_and(|t| t.starts_with("application/x-www-form-urlencoded")) {
                 return Ok(refuse(400, "the content type is not application/x-www-form-urlencoded").into());
             }
-            Ok(if head.path == "/api/validate" { validate(sh, &body) } else { save(sh, &body) })
+            Ok(match head.path.as_str() {
+                "/api/validate" => validate(sh, &body),
+                "/api/accept/start" => accept_start(sh),
+                "/api/accept/confirm" => accept_confirm(sh, &body),
+                _ => save(sh, &body),
+            })
         }
-        ("/", _) | ("/api/document", _) | ("/api/journal", _) | ("/api/save", _) | ("/api/validate", _) | ("/api/stop", _) => {
-            Ok(refuse(405, "method not allowed here").into())
-        }
+        ("/", _)
+        | ("/api/document", _)
+        | ("/api/journal", _)
+        | ("/api/save", _)
+        | ("/api/validate", _)
+        | ("/api/stop", _)
+        | ("/api/accept/start", _)
+        | ("/api/accept/confirm", _) => Ok(refuse(405, "method not allowed here").into()),
         _ => Ok(refuse(404, "no such page").into()),
     }
 }
@@ -1218,6 +1299,151 @@ fn save(sh: &Shared, body: &[u8]) -> Reply {
     }
 }
 
+fn accept_refused(message: &str) -> Reply {
+    Reply::json(409, format!("{{{}\"status\":\"refused\",\"error\":{}}}", hooks::json_banner(), json_str(message)))
+}
+
+fn pending_slot<'a, 'b>(sh: &'b Shared<'a>) -> std::sync::MutexGuard<'b, Option<Challenge>> {
+    sh.pending.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Computes the acceptance, shows its code in the window and keeps it as the
+/// one pending challenge; the answer carries an opaque id and the lifetime,
+/// never the code.
+fn accept_start(sh: &Shared) -> Reply {
+    if sh.accept.tool_call {
+        return accept_refused(
+            "this page server was started from a Claude Code tool call, so it cannot accept the configuration; \
+             launch `moira config ui` from a terminal started by the operator and accept from that page",
+        );
+    }
+    let _serial = sh.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut registry = match Registry::open(&sh.dirs.db_dir) {
+        Ok(r) => r,
+        Err(e) => return Reply::status_error(503, &e, "unavailable"),
+    };
+    // Both limits live in the database: restarting the page server resets neither.
+    let (failures, last_start) = match registry.accept_failures().and_then(|n| Ok((n, registry.accept_last_start()?))) {
+        Ok(read) => read,
+        Err(e) => return Reply::status_error(503, &e, "unavailable"),
+    };
+    if failures >= MAX_FAILED_CODES {
+        return accept_refused(
+            "too many wrong or expired codes: the page no longer starts an acceptance; \
+             run `moira config accept` at a console to accept, which also lifts this limit",
+        );
+    }
+    let now_ms = unix_millis();
+    if let Some(last) = last_start {
+        let waited = u128::try_from(now_ms.saturating_sub(last.min(now_ms))).unwrap_or(0);
+        if let Some(wait) = sh.accept.min_gap.as_millis().checked_sub(waited).filter(|w| *w > 0) {
+            return accept_refused(&format!(
+                "an acceptance was started a moment ago; wait {} seconds before starting another",
+                wait / 1000 + 1
+            ));
+        }
+    }
+    if let Err(e) = registry.record_accept_start(now_ms) {
+        return Reply::status_error(503, &e, "unavailable");
+    }
+    pending_slot(sh).take();
+    let preview = match config::preview(sh.folders, &sh.dirs, &registry) {
+        Ok(p) => p,
+        Err(e) => return accept_refused(&e.to_string()),
+    };
+    if preview.nothing_changed {
+        return Reply::json(200, format!("{{{}\"status\":\"nothing\"}}", hooks::json_banner()));
+    }
+    let code = match RandomCodes.next_code() {
+        Ok(c) => c,
+        Err(e) => return Reply::status_error(503, &e, "unavailable"),
+    };
+    let action = Action {
+        command: "config accept".into(),
+        target: None,
+        scope: None,
+        effect: preview.effect.clone(),
+    };
+    let window = match sh.accept.window.show(&confirm::window_text(&action, &code, sh.accept.timeout), &code, sh.accept.timeout) {
+        Ok(w) => w,
+        Err(e) => return Reply::status_error(503, &e, "unavailable"),
+    };
+    let id = new_nonce();
+    *pending_slot(sh) = Some(Challenge {
+        id: id.clone(),
+        code,
+        preview,
+        expires: Instant::now() + sh.accept.timeout,
+        _window: window,
+    });
+    Reply::json(
+        200,
+        format!(
+            "{{{}\"status\":\"started\",\"challenge\":{},\"expires_in\":{}}}",
+            hooks::json_banner(),
+            json_str(&id),
+            sh.accept.timeout.as_secs()
+        ),
+    )
+}
+
+fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// A failure that cannot be recorded is not forgiven: the next start finds the
+/// database unwritable and refuses.
+fn count_failed_code(sh: &Shared) {
+    let _ = Registry::open(&sh.dirs.db_dir).and_then(|mut registry| registry.record_accept_failure());
+}
+
+fn parse_confirm(body: &[u8]) -> Option<(String, String)> {
+    let mut parts = std::str::from_utf8(body).ok()?.split('&');
+    let (k1, v1) = parts.next()?.split_once('=')?;
+    let (k2, v2) = parts.next()?.split_once('=')?;
+    if parts.next().is_some() || url_decode(k1)? != "challenge" || url_decode(k2)? != "code" {
+        return None;
+    }
+    Some((url_decode(v1)?, url_decode(v2)?))
+}
+
+/// One attempt per code: a challenge that is named is spent whatever the
+/// outcome. What is recorded is what `moira config accept` records, from the
+/// acceptance that was shown.
+fn accept_confirm(sh: &Shared, body: &[u8]) -> Reply {
+    let Some((id, typed)) = parse_confirm(body) else {
+        return Reply::error(400, "the form does not carry a challenge and a code");
+    };
+    let _serial = sh.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(challenge) = pending_slot(sh).take_if(|c| same_secret(&c.id, &id)) else {
+        return accept_refused("no acceptance is waiting for a code; start again");
+    };
+    if Instant::now() >= challenge.expires {
+        count_failed_code(sh);
+        return accept_refused(&format!("the code expired after {} seconds; start again", sh.accept.timeout.as_secs()));
+    }
+    let typed = confirm::typed(&typed);
+    if typed.is_empty() || !same_secret(typed, &challenge.code) {
+        count_failed_code(sh);
+        return accept_refused("the typed text is not the code shown in the moira window; start again");
+    }
+    let accepted = Registry::open(&sh.dirs.db_dir)
+        .and_then(|mut registry| config::accept_shown(sh.folders, &sh.dirs, &mut registry, hooks::now(), &challenge.preview));
+    match accepted {
+        Ok(_) => Reply::json(
+            200,
+            format!(
+                "{{{}\"status\":\"accepted\",\"check\":{}}}",
+                hooks::json_banner(),
+                check_json(&check_info(sh.folders, &sh.dirs))
+            ),
+        ),
+        Err(e) => accept_refused(&e.to_string()),
+    }
+}
+
 // ------------------------------------------------------------------- commands
 
 /// Process entry of `config ui --serve`.
@@ -1232,12 +1458,25 @@ pub fn serve_process_with(ctx: &Context, elevated: &dyn Fn() -> bool) -> Result<
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .map_err(|e| refuse(io_err(format!("cannot listen on the loopback interface: {e}"))))?;
     let token = new_token().map_err(refuse)?;
+    // Read now, before the server publishes its file: the launcher that
+    // started this process waits for that file, so it is still in the chain.
+    let tool_call = caller::is_tool_call_in(&ctx.env, ctx.ancestors, ctx.hosts);
+    let timeout = hooks::confirm_timeout().unwrap_or(confirm::TIMEOUT);
+    let accept = AcceptOptions::new(tool_call).with_timeout(timeout);
+    #[cfg(feature = "test-hooks")]
+    let sink = hooks::home().map(|home| confirm::fake::FileWindow::new(&home.join("accept-code.txt")));
+    #[cfg(feature = "test-hooks")]
+    let accept = match &sink {
+        Some(sink) => accept.with_window(sink),
+        None => accept,
+    };
     serve(ServeOptions {
         listener,
         token,
         idle: IDLE,
         dirs,
         folders: &SystemFolders,
+        accept,
     })
     .map_err(refuse)?;
     Ok(String::new())
