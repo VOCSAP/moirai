@@ -1,6 +1,7 @@
 //! Text forms shared by the commands.
 
 use crate::path::WinPath;
+use crate::size::SizeResult;
 
 /// How a path is printed for a shell: `win` is usable by Git Bash and
 /// PowerShell alike.
@@ -118,6 +119,50 @@ pub fn mask_session_scope(scope: &str, own_session: Option<&str>) -> String {
     }
 }
 
+/// Whole bytes below 1 KiB, one decimal in KiB, MiB or GiB above.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let (mut v, mut u) = (n as f64, 0);
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
+/// `1.5 MiB`, or `>= 1.5 MiB` for a lower bound.
+pub fn bound_text(bytes: u64, complete: bool) -> String {
+    if complete {
+        human_bytes(bytes)
+    } else {
+        format!(">= {}", human_bytes(bytes))
+    }
+}
+
+/// The size, `?` when unknown, then the flags in brackets.
+pub fn size_text(r: &SizeResult) -> String {
+    let mut s = r.bytes.map_or("?".to_string(), |b| bound_text(b, r.complete));
+    if !r.flags.is_empty() {
+        let names: Vec<&str> = r.flags.iter().map(|f| f.as_str()).collect();
+        s.push_str(&format!(" [{}]", names.join(",")));
+    }
+    s
+}
+
+/// The `size_*` members of a right, with a leading comma.
+pub fn size_json(r: &SizeResult) -> String {
+    let flags: Vec<String> = r.flags.iter().map(|f| json_str(f.as_str())).collect();
+    format!(
+        ",\"size_bytes\":{},\"size_complete\":{},\"size_flags\":[{}]",
+        r.bytes.map_or("null".to_string(), |b| b.to_string()),
+        r.complete,
+        flags.join(",")
+    )
+}
+
 /// A JSON string literal.
 pub fn json_str(s: &str) -> String {
     let mut out = String::from("\"");
@@ -190,6 +235,18 @@ mod tests {
         assert!(masked.starts_with("session:#") && masked.len() == "session:#".len() + 8, "{masked}");
         assert!(!masked.contains(other));
         assert_eq!(mask_session_scope("repo:abcd", Some(own)), "repo:abcd");
+    }
+
+    #[test]
+    fn sizes_are_shown_in_binary_units_with_one_decimal() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(1_023), "1023 B");
+        assert_eq!(human_bytes(1_024), "1.0 KiB");
+        assert_eq!(human_bytes(3_500), "3.4 KiB");
+        assert_eq!(human_bytes(5 << 20), "5.0 MiB");
+        assert_eq!(human_bytes((5 << 30) + 1), "5.0 GiB");
+        assert_eq!(human_bytes(u64::MAX), "17179869184.0 GiB");
+        assert_eq!(bound_text(1_024, false), ">= 1.0 KiB");
     }
 
     #[test]

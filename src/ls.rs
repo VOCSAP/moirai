@@ -3,12 +3,15 @@
 use crate::cli::{open_for_reading, Context, Failure};
 use crate::error::{escape, MoiraError};
 use crate::registry::{Revocation, Right};
-use crate::render::{iso_utc, json_str, mask_session_scope};
+use crate::identity::Identity;
+use crate::path::WinPath;
+use crate::render::{bound_text, iso_utc, json_str, mask_session_scope, size_json, size_text};
 use crate::scope;
+use crate::size::{measure_all, total, Budget, SizeResult};
 
 const SUBJECT: &str = "ls";
 
-pub fn run(ctx: &Context, all: bool, json: bool) -> Result<String, Failure> {
+pub fn run(ctx: &Context, all: bool, json: bool, size: bool) -> Result<String, Failure> {
     let refuse = |e: MoiraError| Failure::refused(SUBJECT, &e);
     let dirs = ctx.dirs().map_err(refuse)?;
     let registry = open_for_reading(&dirs).map_err(refuse)?;
@@ -28,20 +31,27 @@ pub fn run(ctx: &Context, all: bool, json: bool) -> Result<String, Failure> {
         registry.revocations().map_err(refuse)?.into_iter().filter(|v| in_scope(&v.scope)).collect();
     let clock = registry.check_clock(ctx.now).err();
     let eligible = |r: &Right| ctx.now < r.expires_at;
+    let sizes: Option<Vec<SizeResult>> = size.then(|| {
+        let targets: Vec<(WinPath, Identity)> =
+            rights.iter().map(|r| (WinPath::from_trusted(r.path.clone()), r.identity)).collect();
+        measure_all(&targets, &budget(ctx))
+    });
 
     if json {
         let right_items: Vec<String> = rights
             .iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(i, r)| {
                 format!(
-                    "{{\"path\":{},\"scope\":{},\"origin\":{},\"state\":{},\"created_at\":{},\"last_seen_at\":{},\"expires_at\":{}}}",
+                    "{{\"path\":{},\"scope\":{},\"origin\":{},\"state\":{},\"created_at\":{},\"last_seen_at\":{},\"expires_at\":{}{}}}",
                     json_str(&r.path),
                     json_str(&show(&r.scope)),
                     json_str(origin_name(r)),
                     json_str(if eligible(r) { "eligible" } else { "expired" }),
                     r.created_at,
                     r.last_seen_at,
-                    r.expires_at
+                    r.expires_at,
+                    sizes.as_ref().map_or(String::new(), |s| size_json(&s[i]))
                 )
             })
             .collect();
@@ -81,15 +91,21 @@ pub fn run(ctx: &Context, all: bool, json: bool) -> Result<String, Failure> {
     if let Some(e) = &clock {
         out.push_str(&format!("note: {e}\n"));
     }
-    for r in &rights {
+    for (i, r) in rights.iter().enumerate() {
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}{}\n",
             if eligible(r) { "eligible" } else { "expired" },
             iso_utc(r.expires_at),
             origin_name(r),
             escape(&show(&r.scope)),
+            sizes.as_ref().map_or(String::new(), |s| format!("{}\t", size_text(&s[i]))),
             escape(&r.path)
         ));
+    }
+    if let Some(s) = sizes.as_ref().filter(|s| s.len() > 1) {
+        let ids: Vec<Identity> = rights.iter().map(|r| r.identity).collect();
+        let (bytes, complete) = total(&ids, s);
+        out.push_str(&format!("total\t{}\n", bound_text(bytes, complete)));
     }
     for v in &revocations {
         out.push_str(&format!(
@@ -101,6 +117,17 @@ pub fn run(ctx: &Context, all: bool, json: bool) -> Result<String, Failure> {
         ));
     }
     Ok(out)
+}
+
+fn budget(ctx: &Context) -> Budget {
+    let mut b = Budget::default();
+    let fault = ctx.fault.as_deref();
+    if let Some(n) = crate::fault_arg!(fault, "size_cap:").and_then(|n| n.parse().ok()) {
+        b.cap = n;
+    }
+    b.folder_spent_after_entries = crate::fault_arg!(fault, "size_folder_spent_after:").and_then(|n| n.parse().ok());
+    b.total_spent_after_folders = crate::fault_arg!(fault, "size_total_spent_after:").and_then(|n| n.parse().ok());
+    b
 }
 
 fn origin_name(r: &Right) -> &'static str {

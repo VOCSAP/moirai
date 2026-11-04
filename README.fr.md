@@ -54,7 +54,7 @@ moira trash adopt <letter>:
 moira purge
 moira grant <dir> [--session <uuid>]
 moira forget <scope>
-moira ls [--all] [--json]
+moira ls [--all] [--json] [--size]
 moira config check | config accept | config ui [--stop]
 moira db init | clock reset
 moira hook <event>
@@ -65,6 +65,8 @@ moira paths
 `moira doctor` vérifie le câblage de ce poste et affiche une ligne par contrôle, `ok`, `warn` ou `fail` : le binaire (une compilation `test-hooks` est un échec), le premier `moira.exe` du `PATH`, les dossiers de données et les bases (ouvertes en lecture seule), la configuration, les hooks de Claude Code (plugin ou `settings.json`, jamais les deux), les règles de refus facultatives et le serveur de la page de configuration. Il n'écrit rien, est autorisé depuis un appel d'outil et sort en code 1 quand un contrôle échoue.
 
 `moira hook` est lancé par les hooks de Claude Code, avec le JSON de l'événement sur stdin. Il sort en code 0 sans rien écrire sur stdout, sauf au Pre où il peut refuser en code 2 (cas ci-dessus, plus un déplacement dont la marque de révocation ne peut pas s'écrire).
+
+`moira ls --size` ajoute, pour chaque dossier qui porte un droit, la taille totale de son contenu (`B`, `KiB`, `MiB`, `GiB`, une décimale), avant le chemin, et une ligne `total` quand il y a plusieurs dossiers (un dossier situé dans un autre, ou listé deux fois, compte une fois). Le parcours est borné : 2 s par dossier, 10 s au total et 500 000 entrées par dossier. Un point d'analyse (jonction, lien symbolique, point de montage) n'est jamais traversé et compte pour zéro, et le dossier est marqué `links`. Quand un budget (`budget`), le plafond d'entrées (`cap`) ou un sous-dossier illisible (`unreadable`) arrête le décompte, la taille est un minorant affiché `>= N` ; un dossier disparu, remplacé par un autre, ou non atteint dans les 10 s s'affiche `?`. Avec `--json`, chaque droit reçoit `size_bytes` (un nombre ou `null`), `size_complete` et `size_flags`. Sans `--size`, la sortie et le coût sont inchangés.
 
 Réservés à l'opérateur : `grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. Ils demandent la saisie d'un code affiché sur la console et sont refusés depuis un appel d'outil. `forget <scope>` retire un scope, nommé comme `moira ls --all` le montre (`repo:<identité>` ou `session:<uuid>`, en entier), avec ses sessions, ses droits et ses marques de révocation, en une transaction ; sa racine de dépôt principal et son dossier git commun cessent d'être protégés, et la prochaine observation dans ce dépôt enregistre de nouveau le scope. `forget` ne touche jamais au système de fichiers.
 

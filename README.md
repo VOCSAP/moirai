@@ -54,7 +54,7 @@ moira trash adopt <letter>:
 moira purge
 moira grant <dir> [--session <uuid>]
 moira forget <scope>
-moira ls [--all] [--json]
+moira ls [--all] [--json] [--size]
 moira config check | config accept | config ui [--stop]
 moira db init | clock reset
 moira hook <event>
@@ -65,6 +65,8 @@ moira paths
 `moira doctor` checks the wiring on this machine and prints one line per check, `ok`, `warn` or `fail`: the binary (a `test-hooks` build is a failure), the first `moira.exe` on `PATH`, the data folders and databases (opened read-only), the configuration, the Claude Code hooks (plugin or `settings.json`, never both), the optional deny rules and the configuration page server. It writes nothing, is allowed from a tool call, and exits with code 1 when a check fails.
 
 `moira hook` is started by the Claude Code hooks, with the event JSON on stdin. It exits with code 0 and writes nothing on stdout, except at the Pre where it can refuse with code 2 (cases above, plus a move whose revocation mark cannot be written).
+
+`moira ls --size` adds, for each folder holding a right, the total size of its content (`B`, `KiB`, `MiB`, `GiB`, one decimal), before the path, and a `total` line when there are several folders (a folder inside another one, or listed twice, counts once). The walk is bounded: 2 s per folder, 10 s in all and 500 000 entries per folder. A reparse point (junction, symbolic link, mount point) is never entered and counts as zero, and the folder is flagged `links`. When a budget (`budget`), the entry cap (`cap`) or an unreadable subfolder (`unreadable`) stops the count, the size is a lower bound shown as `>= N`; a folder that is gone, replaced by another one, or not reached within the 10 s shows `?`. With `--json`, each right gets `size_bytes` (a number or `null`), `size_complete` and `size_flags`. Without `--size`, the output and the cost are unchanged.
 
 Reserved to the operator: `grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. They ask for a code displayed on the console and are refused from a tool call. `forget <scope>` retires a scope, named as `moira ls --all` shows it (`repo:<identity>` or `session:<uuid>`, in full), with its sessions, rights and revocation marks, in one transaction; its main repository root and git common dir stop being protected, and the next observation in that repository registers the scope again. `forget` never touches the file system.
 

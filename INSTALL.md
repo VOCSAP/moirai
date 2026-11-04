@@ -40,7 +40,7 @@ Commands reserved to the operator: `grant`, `forget`, `config accept`, `db init`
 
 Run them from Windows Terminal. Under Git Bash (mintty), a native program has no visible Windows console: prefix with `winpty`. Never run them from a Claude Code tool call: the console is hidden there and the command fails after 120 s (plan, "Known limits", confirmation by retyped code).
 
-Allowed from a tool call: `ls`, `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, as well as `rm`, `mktemp` and `paths`.
+Allowed from a tool call: `ls` (also `ls --size`, which walks each folder holding a right under a time budget), `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, as well as `rm`, `mktemp` and `paths`.
 
 ## 3. `config.toml`
 

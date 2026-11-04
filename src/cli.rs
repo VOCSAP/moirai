@@ -23,7 +23,7 @@ pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|ws
        moira purge\n\
        moira grant <dir> [--session <uuid>]\n\
        moira forget <scope>\n\
-       moira ls [--all] [--json]\n\
+       moira ls [--all] [--json] [--size]\n\
        moira config check | config accept | config ui [--stop]\n\
        moira db init | clock reset\n\
        moira hook <event>\n\
@@ -101,7 +101,7 @@ pub enum Command {
     /// The key is checked when the command runs, so a malformed one is a
     /// refusal (exit 1), not a usage error.
     Forget { scope: String },
-    Ls { all: bool, json: bool },
+    Ls { all: bool, json: bool, size: bool },
     TrashLs { all: bool, json: bool },
     TrashRestore { id: String },
     /// `drive` is a letter and a colon, in upper case.
@@ -224,15 +224,16 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             _ => Err("forget takes one scope key".into()),
         },
         "ls" => {
-            let (mut all, mut json) = (false, false);
+            let (mut all, mut json, mut size) = (false, false, false);
             for a in rest {
                 match a.as_str() {
                     "--all" => all = true,
                     "--json" => json = true,
+                    "--size" => size = true,
                     other => return Err(format!("unexpected argument {}", escape(other))),
                 }
             }
-            Ok(Command::Ls { all, json })
+            Ok(Command::Ls { all, json, size })
         }
         "trash" => match rest.split_first() {
             Some((sub, flags)) if sub == "ls" => {
@@ -337,7 +338,7 @@ fn dispatch(args: &[String], ctx: &Context, carry: &mut Option<Carry>) -> Result
         }
         Command::Grant { dir, session } => grant::run(ctx, &dir, session.as_deref()),
         Command::Forget { scope } => forget(ctx, &scope),
-        Command::Ls { all, json } => ls::run(ctx, all, json),
+        Command::Ls { all, json, size } => ls::run(ctx, all, json, size),
         Command::TrashLs { all, json } => trash::ls(ctx, all, json),
         Command::TrashRestore { id } => trash::restore(ctx, &id),
         Command::TrashAdopt { drive } => trash::adopt(ctx, &drive),
@@ -592,6 +593,13 @@ mod tests {
         assert_eq!(p(&["forget", "session:x"]).unwrap().operator_label(), Some("session:x"));
         assert!(p(&["forget"]).is_err() && p(&["forget", "a", "b"]).is_err());
         assert!(USAGE.contains("moira forget <scope>"));
+    }
+
+    #[test]
+    fn ls_takes_all_json_and_size_in_any_order() {
+        assert_eq!(p(&["ls"]).unwrap(), Command::Ls { all: false, json: false, size: false });
+        assert_eq!(p(&["ls", "--size", "--json", "--all"]).unwrap(), Command::Ls { all: true, json: true, size: true });
+        assert!(USAGE.contains("moira ls [--all] [--json] [--size]"));
     }
 
     #[test]

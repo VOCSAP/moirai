@@ -32,6 +32,7 @@ pub mod render;
 pub mod revoke;
 pub mod rm;
 pub mod scope;
+pub mod size;
 pub mod startup;
 pub mod state;
 pub mod trash;

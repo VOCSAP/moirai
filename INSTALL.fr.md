@@ -40,7 +40,7 @@ Commandes réservées à l'opérateur : `grant`, `forget`, `config accept`, `db 
 
 Lancez-les depuis Windows Terminal. Sous Git Bash (mintty), un programme natif n'a pas de console Windows visible : préfixez par `winpty`. Ne les lancez jamais depuis un appel d'outil de Claude Code : la console y est cachée, la commande échoue au bout de 120 s (plan, « Limites connues », confirmation par code recopié).
 
-Autorisées depuis un appel d'outil : `ls`, `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, ainsi que `rm`, `mktemp` et `paths`.
+Autorisées depuis un appel d'outil : `ls` (aussi `ls --size`, qui parcourt chaque dossier portant un droit sous un budget de temps), `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, ainsi que `rm`, `mktemp` et `paths`.
 
 ## 3. `config.toml`
 
