@@ -1,20 +1,22 @@
 # moirai
 
-`moira` est un CLI Windows qui tient le registre de ce que les agents Claude Code créent ou modifient, et qui autorise une suppression récursive seulement sur ces dossiers.
+Version française : [README.fr.md](README.fr.md)
 
-- **Clotho** : les hooks constatent une création ou une modification et ouvrent un droit.
-- **Lachésis** : le droit dure 24 h (réglable, `[rights]`) après le dernier constat.
-- **Atropos** : `moira rm` supprime, seulement si le droit est valide.
+`moira` is a Windows CLI that keeps a registry of what Claude Code agents create or modify, and allows a recursive delete only on those folders.
 
-Principes : un binaire one-shot lancé à chaque appel d'outil, sans démon ni réseau, à une exception : la page de configuration est le seul port en écoute et le seul processus durable : boucle locale seulement, temporaire, lancée à la demande, jamais consultée par rm, mktemp ni les hooks ; échec fermé (en cas de doute, `moira rm` refuse) ; l'autorisation repose sur l'identité physique du chemin (volume + index de fichier), pas sur sa forme textuelle.
+- **Clotho**: the hooks observe a creation or a modification and open a right.
+- **Lachesis**: the right lasts 24 h (configurable, `[rights]`) after the last observation.
+- **Atropos**: `moira rm` deletes, only if the right is valid.
 
-## Statut
+Principles: a one-shot binary started on every tool call, with no daemon and no network, with one exception: the configuration page is the only listening port and the only long-lived process: loopback only, temporary, started on demand, never consulted by rm, mktemp or the hooks; fail closed (when in doubt, `moira rm` refuses); authorization rests on the physical identity of the path (volume + file index), not on its textual form.
 
-Livrés : tranche A (résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`), tranches B1 à B3 (`moira hook` pour les outils d'écriture : droits d'origine `hook` et renouvellement, d'après ce que le disque montre entre le Pre et le Post), tranches C1a, C1b, C2 et C3 (observation de Bash et PowerShell, révocation avant un déplacement, copies) et lot 3a (garde de suppression au Pre du hook). Un droit expiré n'est jamais réactivé. Suite : lot d'activation (voir le plan, § Lots). Détail par tranche : `CLAUDE.md`.
+## Status
 
-Mesures de lancement : [`docs/measures.md`](docs/measures.md). Elles varient avec la charge du poste : selon les générations, la cible de latence de `rm` sur 10 fichiers est tenue ou dépassée.
+Delivered: slice A (resolver and physical identity, registry, configuration, trash, `rm`, `mktemp`, `grant`, `ls`), slices B1 to B3 (`moira hook` for the write tools: rights of origin `hook` and renewal, based on what the disk shows between the Pre and the Post), slices C1a, C1b, C2 and C3 (observation of Bash and PowerShell, revocation before a move, copies) and lot 3a (delete guard at the Pre of the hook). An expired right is never reactivated. Next: activation lot (see the plan, § Lots, in French). Detail per slice: `CLAUDE.md`.
 
-## Commandes
+Launch measurements: [`docs/measures.md`](docs/measures.md). They vary with the load of the machine: depending on the generation, the latency target of `rm` on 10 files is met or exceeded.
+
+## Commands
 
 ```text
 moira mktemp [--in <dir>] [--format win|posix|wsl]
@@ -31,13 +33,13 @@ moira paths
 moira hook <event>
 ```
 
-`moira hook` est lancé par les hooks de Claude Code, avec le JSON de l'événement sur stdin ; il sort en code 0, sauf au Pre où il refuse en code 2 (une ligne sur stderr, rien d'écrit) : une suppression récursive (`rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` ou `/PURGE` ; la raison renvoie vers `moira rm`), une sous-commande réservée à l'opérateur tapée comme commande, une écriture dans le dossier de configuration ou de la base, puis un déplacement dont la révocation des droits ne peut pas s'écrire.
+`moira hook` is started by the Claude Code hooks, with the event JSON on stdin; it exits with code 0, except at the Pre where it refuses with code 2 (one line on stderr, nothing written): a recursive delete (`rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` or `/PURGE`; the reason points to `moira rm`), an operator-reserved subcommand typed as a command, a write to the configuration or database folder, then a move whose rights revocation cannot be written.
 
-`grant`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur : ils demandent la saisie d'un code affiché sur la console et sont refusés depuis un appel d'outil.
+`grant`, `config accept`, `db init`, `clock reset`, `trash restore` and `trash adopt` are reserved to the operator: they ask for a code displayed on the console and are refused from a tool call.
 
 ## Configuration
 
-`config.toml` liste les emplacements et la règle par défaut ; la table `[rights]` est optionnelle :
+`config.toml` lists the locations and the default rule; the `[rights]` table is optional:
 
 ```toml
 schema = 1
@@ -52,14 +54,14 @@ mode = "created"
 trash = "72h"
 
 [rights]
-duration = "24h"      # durée de chaque droit et de chaque renouvellement, de 1h à 30d
-renew_grant = false   # true : une écriture constatée prolonge aussi les droits donnés par `grant`
+duration = "24h"      # lifetime of each right and of each renewal, from 1h to 30d
+renew_grant = false   # true: an observed write also extends the rights given by `grant`
 ```
 
-Sans `[rights]`, ces deux valeurs s'appliquent. Elles ne se règlent que dans ce fichier (ou par `moira config ui`), jamais par une variable d'environnement ; une valeur invalide rend la configuration invalide. Le contenu de ce fichier n'est pas verrouillé par `moira config accept` : voir « Limites connues » dans le plan.
+Without `[rights]`, these two values apply. They can only be set in this file (or by `moira config ui`), never by an environment variable; an invalid value makes the configuration invalid. The content of this file is not locked by `moira config accept`: see "Known limits" in the plan.
 
 ## Documents
 
-- [`docs/plan.md`](docs/plan.md) : le plan qui fait foi (décisions de l'opérateur O1 à O13, modèle de droit, observation, `rm`, corbeille, lots).
-- [`docs/probes.md`](docs/probes.md) : les mesures du lot 1 (jonctions, corbeille, WSL, payloads des hooks).
-- [`probes/`](probes) : le code des sondes.
+- [`docs/plan.md`](docs/plan.md): the authoritative plan (in French; operator decisions O1 to O13, right model, observation, `rm`, trash, lots).
+- [`docs/probes.md`](docs/probes.md): the lot 1 measurements (in French; junctions, trash, WSL, hook payloads).
+- [`probes/`](probes): the probe code.

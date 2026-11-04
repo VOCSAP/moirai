@@ -1,48 +1,50 @@
-# Installer moira
+# Installing moira
 
-Public visé : l'opérateur d'un poste Windows qui veut brancher `moira` sur Claude Code. Le modèle de droit et les décisions sont dans [`docs/plan.md`](docs/plan.md) ; ce document ne les répète pas.
+Version française : [INSTALL.fr.md](INSTALL.fr.md)
 
-Ce guide décrit le câblage tel que le code l'accepte aujourd'hui. Relire le plan avant d'activer sur un poste de travail réel.
+Audience: the operator of a Windows machine who wants to wire `moira` to Claude Code. The right model and the decisions are in [`docs/plan.md`](docs/plan.md) (in French); this document does not repeat them.
 
-## 1. Compiler et installer
+This guide describes the wiring as the code accepts it today. Read the plan again before enabling it on a real workstation.
 
-Prérequis : une chaîne Rust (cargo) sous Windows.
+## 1. Build and install
+
+Prerequisite: a Rust toolchain (cargo) on Windows.
 
 ```bash
-cargo build --release          # produit target/release/moira.exe
-cargo install --path .         # copie moira.exe dans ~/.cargo/bin
+cargo build --release          # produces target/release/moira.exe
+cargo install --path .         # copies moira.exe to ~/.cargo/bin
 ```
 
-Vérifier que le binaire est sur le `PATH` :
+Check that the binary is on the `PATH`:
 
 ```bash
 moira paths
 ```
 
-La commande affiche `build=`, `hooks=`, `config=` et `db=`. Un binaire installé doit afficher `build=default` et `hooks=none`. N'installez jamais un binaire compilé avec la feature `test-hooks` : elle redirige dossier de données, horloge et corbeille, et sert aux tests seulement ([`CLAUDE.md`](CLAUDE.md)).
+The command prints `build=`, `hooks=`, `config=` and `db=`. An installed binary must print `build=default` and `hooks=none`. Never install a binary built with the `test-hooks` feature: it redirects the data folder, the clock and the trash, and is for tests only ([`CLAUDE.md`](CLAUDE.md), in French).
 
-### Dossiers de données
+### Data folders
 
-| Dossier | Contenu |
+| Folder | Content |
 |---|---|
-| `%APPDATA%\moira` | `config.toml` (votre configuration), `state` (fichier d'état, dont la ligne `policy=` de la configuration acceptée) |
-| `%LOCALAPPDATA%\moira` | `moira.db` (droits, révocations, journal des droits), `windows.db` (fenêtres Pre/Post, ouverte par `moira hook` seulement) |
+| `%APPDATA%\moira` | `config.toml` (your configuration), `state` (state file, including the `policy=` line of the accepted configuration) |
+| `%LOCALAPPDATA%\moira` | `moira.db` (rights, revocations, rights journal), `windows.db` (Pre/Post windows, opened by `moira hook` only) |
 
-`moira paths` donne les chemins réels de `config.toml` et de `moira.db`. `windows.db` est dans le même dossier que `moira.db` (déduit de `src/paths.rs` et `src/windows.rs`). Le rôle de `state` est décrit dans le plan § 5.1.
+`moira paths` gives the real paths of `config.toml` and `moira.db`. `windows.db` is in the same folder as `moira.db` (deduced from `src/paths.rs` and `src/windows.rs`). The role of `state` is described in the plan § 5.1.
 
-## 2. Premier démarrage et commandes réservées
+## 2. First start and reserved commands
 
-Sur un poste neuf, `moira config check` répond `MOIRA-E-DB: no moira database yet` : lancez `moira db init` une fois, depuis une console d'opérateur. Plus tard, `moira db init` recrée une base disparue et perd les droits, scopes et révocations qu'elle contenait.
+On a new machine, `moira config check` answers `MOIRA-E-DB: no moira database yet`: run `moira db init` once, from an operator console. Later, `moira db init` recreates a missing database and loses the rights, scopes and revocations it held.
 
-Commandes réservées à l'opérateur : `grant`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. Elles affichent un code aléatoire sur la console, n'agissent que si vous le retapez, et sont refusées depuis un appel d'outil de Claude Code.
+Commands reserved to the operator: `grant`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. They display a random code on the console, act only if you type it back, and are refused from a Claude Code tool call.
 
-Lancez-les depuis Windows Terminal. Sous Git Bash (mintty), un programme natif n'a pas de console Windows visible : préfixez par `winpty`. Ne les lancez jamais depuis un appel d'outil de Claude Code : la console y est cachée, la commande échoue au bout de 120 s (plan, « Limites connues », confirmation par code recopié).
+Run them from Windows Terminal. Under Git Bash (mintty), a native program has no visible Windows console: prefix with `winpty`. Never run them from a Claude Code tool call: the console is hidden there and the command fails after 120 s (plan, "Known limits", confirmation by retyped code).
 
-Autorisées depuis un appel d'outil : `ls`, `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, ainsi que `rm`, `mktemp` et `paths`.
+Allowed from a tool call: `ls`, `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, as well as `rm`, `mktemp` and `paths`.
 
 ## 3. `config.toml`
 
-Sans fichier, la table intégrée s'applique :
+Without a file, the built-in table applies:
 
 ```toml
 schema = 1
@@ -77,24 +79,24 @@ mode = "created"
 trash = "72h"
 ```
 
-Clés d'un `[[location]]` : `path`, `mode`, `applies`, `trash`. Une clé inconnue invalide la configuration.
+Keys of a `[[location]]`: `path`, `mode`, `applies`, `trash`. An unknown key makes the configuration invalid.
 
-- `mode` : `protected` (aucun droit, jamais supprimé), `touched` (droit accordé sur une création ou une modification constatée), `created` (droit accordé sur une création seulement). Détail : plan § 5.1.
-- `applies` : `self` ou `tree`. Pour `touched` et `created`, la portée est toujours le sous-arbre.
-- `trash` : `none` (suppression directe) ou une durée de conservation en corbeille, en heures ou en jours (`72h`, `3d`), de 365 jours au plus.
-- `[default]` : `mode` et `trash`, tous deux obligatoires.
+- `mode`: `protected` (no right, never deleted), `touched` (right granted on an observed creation or modification), `created` (right granted on a creation only). Detail: plan § 5.1.
+- `applies`: `self` or `tree`. For `touched` and `created`, the scope is always the subtree.
+- `trash`: `none` (direct delete) or a retention time in the trash, in hours or days (`72h`, `3d`), at most 365 days.
+- `[default]`: `mode` and `trash`, both required.
 
-Table `[rights]`, optionnelle :
+`[rights]` table, optional:
 
 ```toml
 [rights]
-duration = "24h"      # de 1h à 30d
-renew_grant = false   # true : une écriture constatée prolonge aussi les droits de `grant`
+duration = "24h"      # from 1h to 30d
+renew_grant = false   # true: an observed write also extends the rights of `grant`
 ```
 
-Ces deux réglages ne passent jamais par une variable d'environnement.
+These two settings never go through an environment variable.
 
-Exemple : protéger le dossier d'un outil personnel, lui et tout son contenu.
+Example: protect the folder of a personal tool, itself and all its content.
 
 ```toml
 [[location]]
@@ -103,26 +105,26 @@ mode = "protected"
 applies = "tree"
 ```
 
-Ajoutez-le à la suite des emplacements existants. L'ordre compte et fait partie du contenu verrouillé.
+Add it after the existing locations. The order matters and is part of the locked content.
 
-### Vérifier et accepter
+### Check and accept
 
 ```bash
-moira config check       # état du contenu : accepted, changed ou not yet recorded
-moira config ui          # page de configuration locale, temporaire
-moira config ui --stop   # arrête la page
-moira config accept      # réservé à l'opérateur
+moira config check       # content state: accepted, changed or not yet recorded
+moira config ui          # local, temporary configuration page
+moira config ui --stop   # stops the page
+moira config accept      # reserved to the operator
 ```
 
-Le contenu de la configuration est verrouillé : tout changement de mode, de `trash`, d'`applies`, des emplacements, de `[default]` ou de `[rights]` est refusé (`MOIRA-E-CONFIG`) tant que vous n'avez pas lancé `moira config accept` depuis un terminal d'opérateur. `config check` sort en code 1 pour un contenu modifié ou jamais accepté.
+The content of the configuration is locked: any change of mode, `trash`, `applies`, locations, `[default]` or `[rights]` is refused (`MOIRA-E-CONFIG`) until you run `moira config accept` from an operator terminal. `config check` exits with code 1 for content that is modified or was never accepted.
 
-Après un enregistrement dans `moira config ui`, moira refuse `rm` et `mktemp` et le hook n'accorde rien tant que `moira config accept` n'a pas été lancé sur une console : faites-le tout de suite après l'enregistrement.
+After a save in `moira config ui`, moira refuses `rm` and `mktemp` and the hook grants nothing until `moira config accept` has been run on a console: do it right after the save.
 
-## 4. Brancher les hooks dans `settings.json` de Claude Code
+## 4. Wire the hooks in Claude Code's `settings.json`
 
-Le code accepte huit événements (`EVENTS` dans `src/observe.rs`) : `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SubagentStop`, `UserPromptSubmit`, `SessionEnd`. Tout autre nom est rejeté.
+The code accepts eight events (`EVENTS` in `src/observe.rs`): `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SubagentStop`, `UserPromptSubmit`, `SessionEnd`. Any other name is rejected.
 
-Matcher des trois événements d'outil (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) : `Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell`. Les cinq autres portent un matcher vide (`""`).
+Matcher of the three tool events (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`): `Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell`. The other five have an empty matcher (`""`).
 
 ```json
 {
@@ -163,42 +165,44 @@ Matcher des trois événements d'outil (`PreToolUse`, `PostToolUse`, `PostToolUs
 }
 ```
 
-Points à savoir :
+Good to know:
 
-- **Ligne de commande courte.** L'agent voit la ligne de commande du hook devant chaque raison de refus (`PreToolUse:Bash hook error: [<commande>]: <raison>`, mesuré dans [`docs/probes.md`](docs/probes.md) § 11). Gardez `moira hook <événement>`, sans chemin absolu ni argument en plus.
-- **Forme de la commande.** Les `settings.json` de Claude Code acceptent la forme exec (`"command": "moira", "args": ["hook", "PreToolUse"]`), mesurée sur une installation en service ; c'est l'exemple ci-dessus. La forme chaîne `"command": "moira hook PreToolUse"` reste une alternative.
-- **`timeout`.** En secondes. 5 suffit : le hook travaille dans un budget de 500 ms par appel (`CALL_BUDGET`, `src/observe.rs`).
-- **Ce que `PreToolUse` refuse**, en code 2, raison sur stderr (plan § 11, lot 3a et § 7.2) : une suppression récursive (`rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` ou `/PURGE`), avec un message qui renvoie vers `moira rm` ; une sous-commande réservée tapée comme commande ; une écriture ou un déplacement sous le dossier de configuration ou de la base ; un déplacement annoncé dont la marque de révocation ne peut pas s'écrire, ou dont la destination est illisible alors qu'un droit pourrait être touché.
-- **Tout le reste sort en code 0 sans rien écrire sur stdout.** Un événement inconnu ou un payload illisible ne bloque jamais l'appel.
+- **Short command line.** The agent sees the hook's command line in front of every refusal reason (`PreToolUse:Bash hook error: [<command>]: <reason>`, measured in [`docs/probes.md`](docs/probes.md) § 11). Keep `moira hook <event>`, with no absolute path and no extra argument.
+- **Command form.** Claude Code's `settings.json` accepts the exec form (`"command": "moira", "args": ["hook", "PreToolUse"]`), measured on an installation in service; this is the example above. The string form `"command": "moira hook PreToolUse"` remains an alternative.
+- **`timeout`.** In seconds. 5 is enough: the hook works within a budget of 500 ms per call (`CALL_BUDGET`, `src/observe.rs`).
+- **What `PreToolUse` refuses**, with code 2, reason on stderr (plan § 11, lot 3a and § 7.2): a recursive delete (`rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` or `/PURGE`), with a message that points to `moira rm`; a reserved subcommand typed as a command; a write or a move under the configuration or database folder; an announced move whose revocation mark cannot be written, or whose destination is unreadable while a right could be touched.
+- **Everything else exits with code 0 and writes nothing on stdout.** An unknown event or an unreadable payload never blocks the call.
 
-## 5. Garde de suppression ou règles deny existantes
+## 5. Existing delete guard or deny rules
 
-Gardez-les. `moira hook` ne les remplace pas (plan § 4 : le garde ne peut être retiré qu'une fois ses refus repris par un autre composant). Faites pointer leur message de refus vers `moira rm <chemin>`, la seule voie de suppression récursive que moira autorise.
+Keep them. `moira hook` does not replace them (plan § 4: the guard can only be removed once its refusals are taken over by another component). Make their refusal message point to `moira rm <path>`, the only recursive delete route that moira allows.
 
-Mesuré (Claude Code 2.1.314, sonde en mode headless) : quand un hook `PreToolUse` refuse un appel (code 2, ou JSON `permissionDecision` à `deny`) et qu'une règle `permissions.deny` telle que `Bash(rm -rf:*)` vise le même appel, l'agent ne voit que la raison du hook, jamais le texte générique de la règle. Les règles deny existantes peuvent donc rester. Avec le code 2, la raison s'affiche après la ligne de commande du hook, entre crochets : d'où la ligne de commande courte (§ 4).
+Measured (Claude Code 2.1.314, probe in headless mode): when a `PreToolUse` hook refuses a call (code 2, or JSON `permissionDecision` set to `deny`) and a `permissions.deny` rule such as `Bash(rm -rf:*)` targets the same call, the agent sees only the hook's reason, never the generic text of the rule. Existing deny rules can therefore stay. With code 2, the reason is shown after the hook's command line, in square brackets: hence the short command line (§ 4).
 
-## 6. Paragraphe suggéré pour votre `CLAUDE.md`
+## 6. Suggested paragraph for your `CLAUDE.md`
 
 ```markdown
-## Suppression et dossiers temporaires
+## Deletion and scratch folders
 
-- Suppression récursive d'un dossier : uniquement `moira rm <dossier>`. Jamais `rm -rf`, `rmdir /s` ni `Remove-Item -Recurse`.
-- Dossier de travail temporaire : `moira mktemp` (sous Bash : `moira mktemp --format posix`). Le dossier est déjà enregistré et supprimable par `moira rm`.
-- Un dossier déplacé sous un droit existant bloque `moira rm` jusqu'à un `moira grant` de l'opérateur. Ne pas contourner : le signaler.
-- `moira grant`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur. Ne pas les tenter.
+- Delete a folder recursively only with `moira rm <dir>`, run by yourself. Never `rm -rf`, `rmdir /s` or `Remove-Item -Recurse`. If `moira rm` refuses, leave the folder and name it in your report; do not look for another way to delete it.
+- Scratch folder: `moira mktemp` (Bash: `TMP=$(moira mktemp --format posix)`). The folder is already registered and `moira rm` accepts it. A plain `mkdir` also gets a right.
+- A folder moved under an existing right blocks `moira rm` until the operator runs `moira grant`. Do not work around it: report it.
+- `moira grant`, `config accept`, `db init`, `clock reset`, `trash restore` and `trash adopt` are reserved to the operator. Never run them, nor `moira hook` by hand.
 ```
 
-## 7. Retour arrière
+The French guide gives the same paragraph in French.
 
-Retirez les huit entrées `moira hook` de `settings.json`. Rien d'autre ne change : `moira rm` et `moira mktemp` restent des commandes que personne n'appelle, et les dossiers de données peuvent rester. Si vous avez retiré des règles deny au moment de l'activation, restaurez-les d'abord (plan § 11, lot 4).
+## 7. Rollback
 
-## 8. Limites connues
+Remove the eight `moira hook` entries from `settings.json`. Nothing else changes: `moira rm` and `moira mktemp` stay commands that nobody calls, and the data folders can stay. If you removed deny rules at activation, restore them first (plan § 11, lot 4).
 
-Voir [`docs/plan.md`](docs/plan.md), section « Limites connues ». Celles qui concernent l'installation :
+## 8. Known limits
 
-- retour à la table par défaut et dossier de configuration supprimé en entier ;
-- détection d'appel d'outil contournable par construction, et confirmation par code recopié ;
-- payload de hook forgeable et `windows.db` modifiable par un agent ;
-- révocation au Pre (C2), copies et déplacements aveugles (C3) : ce que les hooks ne voient pas ;
-- garde du Pre (lot 3a) : résidus ;
-- cible de latence de `rm` non établie ([`docs/measures.md`](docs/measures.md)).
+See [`docs/plan.md`](docs/plan.md), section "Limites connues" (in French). Those that concern installation:
+
+- return to the default table and a configuration folder deleted entirely;
+- tool call detection that can be bypassed by construction, and confirmation by retyped code;
+- forgeable hook payload and `windows.db` modifiable by an agent;
+- revocation at the Pre (C2), blind copies and moves (C3): what the hooks do not see;
+- Pre guard (lot 3a): residues;
+- `rm` latency target not established ([`docs/measures.md`](docs/measures.md)).
