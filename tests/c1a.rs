@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 
 const S1: &str = "11111111-1111-4111-8111-111111111111";
 const DAY: i64 = 86_400;
+const COUNTED_BUDGET: &str = "hook_budget_spent:1000000";
+const REAL_CLOCK: &str = "incremental_unbounded";
 
 struct Rig {
     sb: Sandbox,
@@ -135,8 +137,17 @@ impl Rig {
         rx.recv_timeout(Duration::from_secs(120)).expect("the process ended").unwrap()
     }
 
+    /// A hook call whose budget only a count can spend; `extra` may replace the fault.
+    fn hook_command(&self, extra: &[(&str, String)]) -> Command {
+        let mut c = self.command(&[("MOIRA_FAULT", COUNTED_BUDGET.to_string())]);
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        c
+    }
+
     fn send_with(&self, extra: &[(&str, String)], event: &str, payload: &Value) -> Output {
-        let mut c = self.command(extra);
+        let mut c = self.hook_command(extra);
         c.args(["hook", event]);
         self.run(&mut c, serde_json::to_vec(payload).unwrap())
     }
@@ -473,10 +484,7 @@ fn more_than_sixty_four_candidates_keep_the_first_sixty_four() {
     let rig = Rig::new();
     let plain = rig.at("plain");
     let names: Vec<String> = (0..100).map(|n| format!("d{n:03}")).collect();
-    // A count far above what the call reads stands in for the clock, which a
-    // loaded machine spends before the 64 candidates are read.
-    let unbounded = [("MOIRA_FAULT", "hook_budget_spent:1000".to_string())];
-    rig.call_with(&unbounded, "Bash", "t1", &plain, &format!("mkdir {}", names.join(" ")), || {
+    rig.bash("t1", &plain, &format!("mkdir {}", names.join(" ")), || {
         for n in &names {
             mk(&plain.join(n));
         }
@@ -622,6 +630,17 @@ fn candidates_past_the_time_budget_are_uncertain_and_grant_nothing() {
         }
     });
     assert_eq!(rig.right_paths(), paths(&[plain.join("first")]));
+}
+
+#[test]
+fn hook_calls_run_with_a_counted_budget_unless_a_test_sets_its_own_fault() {
+    let rig = Rig::new();
+    let fault = |c: &Command| {
+        c.get_envs().find(|(k, _)| *k == "MOIRA_FAULT").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    };
+    assert_eq!(fault(&rig.hook_command(&[])).as_deref(), Some(COUNTED_BUDGET));
+    let own = [("MOIRA_FAULT", REAL_CLOCK.to_string())];
+    assert_eq!(fault(&rig.hook_command(&own)).as_deref(), Some(REAL_CLOCK));
 }
 
 // ------------------------------------------------------------------ renewals
@@ -856,10 +875,11 @@ fn blow_ups() -> Vec<(&'static str, String)> {
 fn commands_built_to_grow_without_bound_leave_the_hook_silent() {
     let rig = Rig::new();
     let plain = rig.at("plain");
+    let real_clock = [("MOIRA_FAULT", REAL_CLOCK.to_string())];
     for (n, (tool, command)) in blow_ups().into_iter().enumerate() {
         let id = format!("big{n}");
         let started = std::time::Instant::now();
-        rig.call(tool, &id, &plain, &command, || {
+        rig.call_with(&real_clock, tool, &id, &plain, &command, || {
             mk(&plain.join("out"));
         });
         assert!(started.elapsed() < Duration::from_secs(30), "{tool} input {n}: {:?}", started.elapsed());

@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 const S1: &str = "11111111-1111-4111-8111-111111111111";
 const S2: &str = "22222222-2222-4222-8222-222222222222";
 const DAY: i64 = 86_400;
+const COUNTED_BUDGET: &str = "hook_budget_spent:1000000";
 
 struct Rig {
     sb: Sandbox,
@@ -141,8 +142,17 @@ impl Rig {
         rx.recv_timeout(Duration::from_secs(120)).expect("the process ended").unwrap()
     }
 
+    /// A hook call whose budget only a count can spend; `extra` may replace the fault.
+    fn hook_command(&self, extra: &[(&str, String)]) -> Command {
+        let mut c = self.command(&[("MOIRA_FAULT", COUNTED_BUDGET.to_string())]);
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        c
+    }
+
     fn send_with(&self, extra: &[(&str, String)], event: &str, payload: &Value) -> Output {
-        let mut c = self.command(extra);
+        let mut c = self.hook_command(extra);
         c.args(["hook", event]);
         self.run(&mut c, serde_json::to_vec(payload).unwrap())
     }
@@ -857,6 +867,17 @@ fn the_working_folder_is_read_flat_and_never_below() {
 }
 
 // ------------------------------------------------------------ the budget
+
+#[test]
+fn hook_calls_run_with_a_counted_budget_unless_a_test_sets_its_own_fault() {
+    let rig = Rig::new();
+    let fault = |c: &Command| {
+        c.get_envs().find(|(k, _)| *k == "MOIRA_FAULT").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    };
+    assert_eq!(fault(&rig.hook_command(&[])).as_deref(), Some(COUNTED_BUDGET));
+    let own = [("MOIRA_FAULT", "hook_budget_spent:0".to_string())];
+    assert_eq!(fault(&rig.hook_command(&own)).as_deref(), Some("hook_budget_spent:0"));
+}
 
 #[test]
 fn folders_past_the_time_budget_are_not_read_and_grant_nothing() {

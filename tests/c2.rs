@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 const S1: &str = "11111111-1111-4111-8111-111111111111";
 const S2: &str = "22222222-2222-4222-8222-222222222222";
 const DAY: i64 = 86_400;
+const COUNTED_BUDGET: &str = "hook_budget_spent:1000000";
 
 static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -144,8 +145,17 @@ impl Rig {
         })
     }
 
+    /// A hook call whose budget only a count can spend; `extra` may replace the fault.
+    fn hook_command(&self, extra: &[(&str, String)]) -> Command {
+        let mut c = self.command(&[("MOIRA_FAULT", COUNTED_BUDGET.to_string())]);
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        c
+    }
+
     fn send(&self, extra: &[(&str, String)], payload: &Value) -> Output {
-        let mut c = self.command(extra);
+        let mut c = self.hook_command(extra);
         c.args(["hook", payload["hook_event_name"].as_str().unwrap()]);
         self.run(&mut c, serde_json::to_vec(payload).unwrap())
     }
@@ -578,6 +588,17 @@ fn a_registry_locked_beyond_the_busy_timeout_blocks_the_call() {
     blocked(&out);
     assert!(rig.marks().is_empty());
     assert_eq!(rig.window("t1"), None);
+}
+
+#[test]
+fn hook_calls_run_with_a_counted_budget_unless_a_test_sets_its_own_fault() {
+    let rig = Rig::new();
+    let fault = |c: &Command| {
+        c.get_envs().find(|(k, _)| *k == "MOIRA_FAULT").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    };
+    assert_eq!(fault(&rig.hook_command(&[])).as_deref(), Some(COUNTED_BUDGET));
+    let own = [("MOIRA_FAULT", "hook_budget_spent:0".to_string())];
+    assert_eq!(fault(&rig.hook_command(&own)).as_deref(), Some("hook_budget_spent:0"));
 }
 
 #[test]
