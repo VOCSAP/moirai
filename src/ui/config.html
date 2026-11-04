@@ -985,7 +985,9 @@ legend.lbl { float: none; }
     nothingTitle: 'Rien à accepter',
     nothingBody: 'La configuration et les identités sont déjà celles qui ont été acceptées.',
     doneTitle: 'Configuration acceptée',
-    doneBody: 'Le contenu et les identités affichés par le contrôle sont en vigueur.'
+    doneBody: 'Le contenu et les identités affichés par le contrôle sont en vigueur.',
+    savedTitle: 'Enregistré, à accepter',
+    savedBody: 'config.toml a été réécrit mais n\'est pas encore en vigueur : tant qu\'il n\'est pas accepté, moira rm refuse. Acceptez-le avec le code de la fenêtre moira (bouton « Accepter depuis cette page » si la fenêtre a été fermée), ou par moira config accept dans un terminal.'
   };
 
   var $ = function (id) { return document.getElementById(id); };
@@ -1745,7 +1747,8 @@ legend.lbl { float: none; }
         if (j.test_hooks === true) S.testHooks = true;
         render();
         if (j.status === 'saved' && S.check && S.check.content_changed) {
-          setResult('warn', 'Enregistré, à accepter', 'config.toml a été réécrit mais n\'est pas encore en vigueur. Dans un terminal, exécutez moira config accept ; tant que ce n\'est pas fait, moira rm refuse.', false);
+          setResult('warn', TA.savedTitle, TA.savedBody, false);
+          acceptOpen();
         } else if (j.status === 'saved') {
           setResult('ok', 'Enregistré', 'config.toml a été réécrit. Le contrôle ci-dessous reflète le nouveau fichier.', false);
         } else {
