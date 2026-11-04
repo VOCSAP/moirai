@@ -111,3 +111,9 @@ The content of `config.toml` is locked: a change of mode, `trash`, `applies`, lo
 - [`docs/measures.md`](docs/measures.md): launch measurements.
 - [`docs/probes.md`](docs/probes.md): the measurements that preceded the design (in French; junctions, trash, WSL, hook payloads).
 - [`probes/`](probes): the probe code.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

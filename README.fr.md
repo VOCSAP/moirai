@@ -111,3 +111,9 @@ Le contenu de `config.toml` est verrouillé : un changement de mode, de `trash`,
 - [`docs/measures.md`](docs/measures.md) : les mesures de lancement.
 - [`docs/probes.md`](docs/probes.md) : les mesures qui ont précédé la conception (jonctions, corbeille, WSL, payloads des hooks).
 - [`probes/`](probes) : le code des sondes.
+
+## Licence
+
+Au choix, sous licence [Apache 2.0](LICENSE-APACHE) ou [MIT](LICENSE-MIT).
+
+Sauf mention contraire de votre part, toute contribution que vous proposez d'inclure dans ce projet, au sens de la licence Apache 2.0, est placée sous la même double licence, sans condition supplémentaire.
