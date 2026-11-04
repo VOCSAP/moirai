@@ -674,15 +674,22 @@ impl Registry {
     }
 
     pub fn put_revocation(&mut self, v: &Revocation) -> Result<(), MoiraError> {
+        self.put_revocations(std::slice::from_ref(v))
+    }
+
+    /// Every mark in one transaction: all land or none does.
+    pub fn put_revocations(&mut self, marks: &[Revocation]) -> Result<(), MoiraError> {
         self.write(|tx| {
-            tx.execute(
-                "INSERT INTO revocations (identity, path, scope, reason, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (identity, scope) DO UPDATE SET
-                   path = excluded.path, reason = excluded.reason, created_at = excluded.created_at",
-                params![v.identity.to_bytes().as_slice(), v.path, v.scope, v.reason, v.created_at],
-            )
-            .map(|_| ())
+            for v in marks {
+                tx.execute(
+                    "INSERT INTO revocations (identity, path, scope, reason, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (identity, scope) DO UPDATE SET
+                       path = excluded.path, reason = excluded.reason, created_at = excluded.created_at",
+                    params![v.identity.to_bytes().as_slice(), v.path, v.scope, v.reason, v.created_at],
+                )?;
+            }
+            Ok(())
         })
     }
 

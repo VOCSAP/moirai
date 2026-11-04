@@ -193,6 +193,8 @@ const PAIR_BASH_NAMED: &str =
     "`hook` Pre + Post, Bash payload naming 1 candidate (`mkdir out`), working folder of 100 entries read flat";
 const PAIR_BASH_ZONE: &str =
     "`hook` Pre + Post, Bash `mktemp -d`, zone of 28 000 entries and working folder of 100 entries read flat";
+const PRE_MOVE_MARK: &str = "`hook PreToolUse`, Bash `mv` into a folder with a valid right (mark written)";
+const PRE_MOVE_FREE: &str = "`hook PreToolUse`, Bash `mv` into a folder under no right (nothing written)";
 const TARGET_BASH_MS: f64 = 40.0;
 const BUDGET_MS: f64 = 500.0;
 const ZONE_ENTRIES: usize = 28_000;
@@ -432,6 +434,23 @@ fn launch_times() {
     rows.push(sample(PAIR_BASH_NAMED, || bash_call_in(&rig, &next_id("pq"), "mkdir out", &cwd100, None, || {})));
     rows.push(sample(PAIR_BASH_ZONE, || bash_call_in(&rig, &next_id("pz"), "mktemp -d", &cwd100, Some(&zone), || {})));
 
+    let holder = PathBuf::from(mktemp_in(&rig, &rig.plain).to_str().unwrap().replace('/', "\\"));
+    let source = rig.plain.join("mv-source.txt");
+    std::fs::write(&source, "x").unwrap();
+    let free = rig.root.join("mv-free");
+    std::fs::create_dir_all(&free).unwrap();
+    let slashed = |p: &Path| p.to_str().unwrap().replace('\\', "/");
+    let into = |dest: &Path| format!("mv {} {}", slashed(&source), slashed(dest));
+    let pre_only = |rig: &Rig, id: &str, command: &str| {
+        launch_hook(rig, "PreToolUse", &bash_payload_in(rig, "PreToolUse", id, command, &rig.work))
+    };
+    rows.push(sample(PRE_MOVE_MARK, || pre_only(&rig, &next_id("pm"), &into(&holder))));
+    let db = rusqlite::Connection::open(rig.home.join("moira.db")).unwrap();
+    let marks: i64 = db.query_row("SELECT count(*) FROM revocations", [], |r| r.get(0)).unwrap();
+    assert!(marks >= 1, "the sampled Pre wrote its mark");
+    drop(db);
+    rows.push(sample(PRE_MOVE_FREE, || pre_only(&rig, &next_id("pf"), &into(&free))));
+
     let mut doc = String::from(
         "# Mesures de lancement\n\n\
          Produit par `tests/measures.rs` (test ignoré), sur le binaire de release compilé avec `test-hooks`. \
@@ -450,7 +469,11 @@ fn launch_times() {
          inscrit un droit. Trois lignes ajoutent la lecture à plat : un appel Bash qui peut écrire (`cargo build`) \
          depuis un dossier de travail de 100 entrées, un `mkdir out` depuis le même dossier, et un `mktemp -d` dont \
          le dossier temporaire (`TEMP` du hook) compte 28 000 entrées, en plus du dossier de 100 entrées ; rien n'est \
-         créé entre le Pre et le Post. Un appel qui ne fait que lire (`ls`) ne lit aucun dossier.\n\n\
+         créé entre le Pre et le Post. Un appel qui ne fait que lire (`ls`) ne lit aucun dossier. Deux lignes mesurent un \
+         seul `PreToolUse` Bash qui annonce un déplacement (`mv`) vers un dossier, le fichier source étant ailleurs, \
+         sans rien exécuter : l'une vers le dossier d'un droit valide, d'où une marque `revoked` écrite dans \
+         `moira.db` à chaque lancement, l'autre vers un dossier que nul droit ne couvre, où `moira.db` est lue \
+         sans être écrite.\n\n\
          Cible indicative, non vérifiée par le test : `rm` de 10 fichiers en moins de 60 ms (p95) avec la résolution \
          du scope, moins de 25 ms avec la table `sessions`.\n\n",
     );

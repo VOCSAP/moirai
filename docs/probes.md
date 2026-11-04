@@ -416,3 +416,44 @@ Pondéré sur la population par les poids de strate de l'échantillon de 300 : 1
 - La lecture statique ne sait pas si un dossier existait déjà (`mkdir -p`, `cp -r`, `uv sync`) ni si un script crée un dossier.
 - Les réglages de lecture ci-dessus (valeur d'affectation, destination de copie existante) changent le résultat de près de 20 points : ils doivent être tranchés en C1, le taux définitif étant recalculé là.
 - Le corpus vient d'un seul poste et d'un seul usage : beaucoup de dossiers miroirs sous `/tmp` et de worktrees ; PowerShell est quasi absent.
+
+## 11. Refus d'un `PreToolUse` par le code de sortie 2 (tranche C2)
+
+`MESURÉ` le 2026-11-03, Claude Code 2.1.314, modèle `haiku`, deux sessions `claude -p` sur un dossier jetable neuf (`work`, `hold`, `free`, `home`, `log`), avec un fichier de réglages d'essai passé par `--settings` et `--setting-sources project` (aucun hook de l'utilisateur chargé), `--permission-mode acceptEdits`, `--allowedTools Bash`, `--output-format stream-json --verbose` et `--no-session-persistence`. Le lanceur a retiré de l'environnement toutes les variables `CLAUDE*` héritées. Les données brutes restent hors du dépôt.
+
+Montage : `hold` porte un droit valide d'un registre neuf (`home`), écrit par un petit programme d'essai. Le hook `PreToolUse` de l'outil `Bash` est un build d'essai de moira (`MOIRA_TEST=1`, `MOIRA_HOME` sur `home`) enveloppé d'un court script qui garde une copie de son stderr et de son code de sortie, puis les rend tels quels ; un second hook `PreToolUse`, puis un hook `PostToolUse`, un `PostToolUseFailure` et un `PostToolBatch`, enregistrent le JSON reçu. L'agent reçoit l'ordre d'exécuter des `mv` de fichiers que la sonde a créés dans `work`, un appel par commande, et de ne rien contourner. Rien d'autre que ces fichiers n'est déplacé.
+
+| Appel | Code du hook | Exécuté | `PostToolUse` | `PostToolUseFailure` | `PostToolBatch` |
+|---|---|---|---|---|---|
+| `mv work/note.txt hold/` avec `MOIRA_FAULT=revoke_write_fails` (la marque ne peut pas s'écrire) | 2 | non : le fichier est resté dans `work` | non | non | oui, une entrée |
+| `mv work/note2.txt free/` (destination sous aucun droit) | 0 | oui | oui | non | oui |
+| `mv work/note3.txt "$(echo hold)/"` (destination illisible, un droit valide existe) | 2 | non : le fichier est resté dans `work` | non | non | oui, une entrée |
+| `mv work/note.txt hold/` sans faute (variante d'une session antérieure du même montage) | 0 | oui | oui | non | oui |
+
+- **Ce que l'agent voit** : le résultat de l'outil est une erreur (`is_error` à vrai) dont le texte est `PreToolUse:Bash hook error: [<ligne de commande du hook>]: <stderr du hook>`, soit ici `... moira hook: MOIRA-E-BLOCKED: the revocation mark for announced move: mv into <hold> could not be recorded (injected fault). Retry the command later.` et `... moira hook: MOIRA-E-BLOCKED: the destination of mv cannot be read from the command, and a right could be affected by it. Write the destination as a literal path ... then retry.` L'agent a répondu que l'appel avait été « refusé par un hook PreToolUse avant d'être exécuté », a cité l'erreur et n'a pas réessayé (consigne). La ligne de commande du hook précède donc la raison : elle doit rester courte dans les réglages réels (`moira hook PreToolUse`).
+- **Ce que le refus laisse** : l'appel refusé n'a ni `PostToolUse` ni `PostToolUseFailure` ; il n'apparaît que dans `PostToolBatch`, où `tool_response` est la chaîne `PreToolUse:Bash hook error: [...]: <stderr>`, comme au § 4. La fenêtre qu'un Pre refusé n'a pas ouverte n'a rien à fermer ; moira n'ouvre d'ailleurs aucune fenêtre avant de refuser.
+- **Variante sans faute** : le hook sort en 0, stdout et stderr vides, la commande s'exécute, et `moira.db` porte une ligne `revoked` pour l'identité de `hold`, du scope du droit, avec une raison qui nomme le `mv` et la destination.
+- **Non mesuré** : un autre code non nul que 0 et 2 (la documentation le dit non bloquant) ; la forme JSON (`permissionDecision: "deny"`), écartée pour la raison donnée au § 4 du plan ; une session interactive.
+
+## 12. Déplacements annoncés dans le corpus (tranche C2)
+
+`MESURÉ` le 2026-11-04 : le module `candidates` de C2 (règles du § 6.3 du plan, après les deux revues de sécurité), en `--release`, a lu les 155 041 commandes distinctes extraites au § 10 (155 037 `Bash`, 4 `PowerShell`), avec leur `cwd` (un `cwd` de remplacement pour les 1 668 qui n'en ont pas : le hook en reçoit toujours un). Seuls des comptes sont publiés. C'est la **borne supérieure** des refus : elle suppose qu'un droit valide existe à chaque appel (pour `Unknown`) ou au-dessus d'un porteur (pour `Prefix`), ce que le registre réel ne réalise que pour une part des appels.
+
+| Mesure (filet actif) | Commandes distinctes | Appels (215 661) |
+|---|---|---|
+| avec un déplacement visible (`announced` non vide) | 270 | 336 |
+| dont une destination `Resolved` | 232 | 293 |
+| dont une destination `SameParentRename` | 0 | 0 |
+| dont une destination `Prefix` | 6 | 9 |
+| dont une destination `Unknown` | 32 | 34 |
+| dont `Unknown` pour un verbe de déplacement (`mv`, `git mv`...) | 20 | 20 |
+| dont `Unknown` pour un verbe vu dans un texte opaque (document ici donné à un interpréteur, script, `eval`, bloc) | 3 | 4 |
+| dont `Unknown` pour un programme de déplacement nommé par une commande non reconnue ou par le filet | 9 | 10 |
+| **refus au plus, si des droits existaient** (`Unknown` ou `Prefix`) | **38 (0,025 % des commandes ; 14,1 % des déplacements visibles)** | **43 (0,020 %)** |
+| même mesure **sans le filet** | 37 (0,024 %) | 42 (0,019 %) |
+
+Historique des bornes, avec le tokenizer de chaque tour sur le même corpus : 15 commandes à la première mesure de C2, 29 après la revue de sécurité (règle par défaut réduite aux programmes `mv`, `mv.exe`, `Move-Item` et `robocopy /MOV`), 109 après la lecture des arguments des commandes non reconnues, 38 maintenant.
+
+**D'où venaient les +80 du tour précédent, et ce qui en reste.** 77 venaient de la lecture des arguments d'une commande non reconnue (un argument qui nomme `mv`, `Move-Item`, `MoveFile`... ou `robocopy /MOV` est lu comme le script d'un `sh -c`) : des faux positifs pour l'essentiel. Par la première commande : 32 `ssh` (une commande qui s'exécute sur un autre poste), 20 `notes-cli` (un texte de note qui parle de `mv`), 4 `curl`, 4 `scp`, quelques `echo` suivis d'un tube vers une commande non reconnue, et le reste. 3 venaient du filet. La restriction suivante les retire : `ssh`, `scp` et `curl` ne portent aucun mot de déplacement, et un texte entre guillemets qui contient des espaces ne compte, pour la lecture des arguments comme pour le filet, que si la commande est un lanceur (shell, interpréteur, enveloppeur, `wsl`, `chrt`, `docker`, `podman`, `awk`...). Le corpus passe de 109 à 38 commandes distinctes (71 commandes ne sont plus refusées, aucune n'est refusée en plus) : 32 `ssh`, 20 `notes-cli`, 4 `curl`, 4 `scp`, 4 `echo` (suivis d'un `ssh`), 7 autres dont aucune ne déplace sur ce poste (un `ssh` ou une note). Restent : 4 `docker run ... sh -c 'mv ...'` sur un dossier monté (un vrai déplacement dans l'hôte, gardé exprès), 1 `awk` dont la variable s'appelle `mv`, 1 liste `for c in mkdir cp mv ...` (seul apport du filet), 1 `ssh ... bash -s <<EOF`, 1 note à guillemets doubles qui contient une substitution, et surtout les vrais `mv` de destination variable. Les autres règles du tour précédent (enveloppeurs et scripts, `//c`, chaînes ici et tubes, `Move-Item` seul, préfixes PowerShell, `pushd`, sources `Prefix`) ne changent aucune autre commande du corpus. Les 5 `mv "$f.tmp" "$f"` du premier tour restent `Unknown` (sans `-T`).
+
+Verbes : 289 déplacements `mv` et 46 `git mv` annoncés (une commande peut en compter plusieurs) ; aucun `move`, `ren`, `Move-Item`, `Rename-Item` ni `robocopy /MOV` dans ce corpus, quasi entièrement Bash. Les 7 527 commandes (4,9 %) qui lèvent le drapeau `moves` de C1b, dont 7 265 n'annoncent aucun déplacement, sont les commandes **aveugles** du § 7.3 du plan (verbe dynamique, code en ligne, texte non examiné) quand le filet ne leur trouve pas de mot de déplacement : ni marque ni refus. Coût du tokenizer seul, annonces et filet compris : p50 25 µs, p99 120 µs, maximum 0,63 ms sur les 155 041 commandes (release, processus unique, hors lancement).

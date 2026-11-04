@@ -20,6 +20,14 @@ _À éviter_ : dossier deviné
 Lecture, par un seul handle, des enfants directs d'un dossier (identité, attributs, dates, taille, nom), faite avant et après l'appel pour une zone nommée et pour le dossier de travail. Jamais récursive. Celui du dossier de travail ne fait que renouveler des droits existants ; il n'en accorde jamais.
 _À éviter_ : scan, parcours
 
+**Déplacement annoncé** :
+Déplacement (`mv`, `git mv`, `move`, `ren`, `Move-Item`, `Rename-Item`, `robocopy /MOV`) que le texte d'une commande Bash ou PowerShell montre, avec ses sources et sa destination, lues au Pre. Un déplacement que le texte ne montre pas (script, programme, `eval`, commande dynamique, Explorateur) n'est pas annoncé : c'est la limite acceptée, sans marque ni refus. Une destination que le texte ne permet pas de lire n'est refusée que si un droit valide pourrait être touché.
+_À éviter_ : move détecté, déplacement deviné
+
+**Marque** :
+Ligne `revoked` de `moira.db` écrite au Pre, par identité et scope, pour chaque dossier porteur d'un droit valide sous lequel un déplacement annoncé fait entrer ce que sa source n'avait pas déjà sous le même porteur. Elle s'ajoute à ce que `rm` et les octrois lisent, elle persiste et seul `grant` la lève. Une marque qui ne peut pas être écrite fait refuser la commande.
+_À éviter_ : révocation (la révocation est l'effet, la marque est la ligne), blocage
+
 **Journal des droits** :
 Trace, par session déclarée, des droits obtenus ou renouvelés et des écritures observées qui les ont causés. Il renseigne l'opérateur et ne décide d'aucune suppression.
 _À éviter_ : historique, log

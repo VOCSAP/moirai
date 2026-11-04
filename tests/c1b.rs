@@ -1122,15 +1122,24 @@ fn a_powershell_move_idiom_in_a_script_block_renews_nothing_through_the_working_
     let rig = Rig::new();
     let zone = rig.at("plain").join("zone");
     let seeded = rig.seed(&zone, Origin::Hook, real_now() + 3_600);
+    // A move verb in a script block is an unknown move: with a right at hand the call is blocked.
     for (n, command) in [
         "gci D:\\x | % { mi $_.FullName $env:TEMP }",
         "gci D:\\x | ForEach-Object { Move-Item $_ $env:TEMP }",
+        "[IO.Directory]::Move($a, $b)",
+        "[System.IO.File]::Move($a, $b)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = rig.send_with(&[], "PreToolUse", &rig.payload("PreToolUse", "PowerShell", &format!("b{n}"), &zone, command));
+        assert_eq!(out.status.code(), Some(2), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    for (n, command) in [
         "& { Get-Item x } | % { $_ }",
         "iex $c",
         "Invoke-Expression $c",
         "& $cmd a b",
-        "[IO.Directory]::Move($a, $b)",
-        "[System.IO.File]::Move($a, $b)",
     ]
     .iter()
     .enumerate()

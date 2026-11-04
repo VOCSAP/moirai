@@ -25,6 +25,7 @@ pub mod purge;
 pub mod random;
 pub mod registry;
 pub mod render;
+pub mod revoke;
 pub mod rm;
 pub mod scope;
 pub mod startup;

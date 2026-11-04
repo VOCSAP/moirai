@@ -25,6 +25,7 @@ pub enum Code {
     NoEntry,
     Occupied,
     Elevated,
+    Blocked,
 }
 
 impl Code {
@@ -53,6 +54,7 @@ impl Code {
             Code::NoEntry => "MOIRA-E-NO-ENTRY",
             Code::Occupied => "MOIRA-E-OCCUPIED",
             Code::Elevated => "MOIRA-E-ELEVATED",
+            Code::Blocked => "MOIRA-E-BLOCKED",
         }
     }
 }

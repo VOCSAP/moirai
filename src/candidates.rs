@@ -47,6 +47,8 @@ pub struct Expansions {
     pub tmp: Option<String>,
     pub tmpdir: Option<String>,
     pub userprofile: Option<String>,
+    /// `CDPATH` is set in the hook environment: a relative `cd` may go elsewhere.
+    pub cdpath: bool,
 }
 
 /// What the command that names a path does with it, as far as the text says.
@@ -95,6 +97,32 @@ impl NamePattern {
     }
 }
 
+/// One end of a move the command text announces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// A path the text names in full, canonical.
+    Resolved(String),
+    /// Somewhere at or below `folder`: the static part of a dynamic word, or
+    /// the static folder of a glob.
+    Prefix { folder: String },
+    /// A new name for the source, which stays in its folder: `ren`, `rename`
+    /// of cmd, `Rename-Item` and `mv -T`.
+    SameParentRename,
+    /// The text does not say where.
+    Unknown,
+}
+
+/// A move verb the command runs, with what it moves and where to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncedMove {
+    pub verb: String,
+    pub sources: Vec<Endpoint>,
+    pub destination: Endpoint,
+}
+
+/// Announced moves kept per command; one more stands for those past the bound.
+const MAX_ANNOUNCED: usize = 64;
+
 /// What a command selects to look at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -110,6 +138,9 @@ pub struct Selection {
     /// command, whatever its arguments: what arrives in a folder may then have
     /// been renamed or copied there, with a fresh identity and creation date.
     pub moves: bool,
+    /// The moves a visible verb announces. A verb seen only inside the text of
+    /// a script, or text left unread, gives a move with an unknown destination.
+    pub announced: Vec<AnnouncedMove>,
 }
 
 /// A zone as the parser saw it, with whether only inert verbs name it so far.
@@ -203,10 +234,20 @@ pub fn select_within(
         .map(|p| p.to_ascii_lowercase())
         .collect();
     let subs_left = Cell::new(MAX_SUB_BYTES);
-    let mut parser = Parser::new(text, shell, exp, resolve(cwd, None, shell, exp), Vars::default(), deadline, roots, 0, &subs_left);
+    // A function may change the folder, or `TMPDIR`, where the text shows nothing.
+    let functions = shell == ShellKind::Bash && defines_function(text);
+    let vars = Vars { tmpdir_unsafe: shell == ShellKind::Bash && (functions || tmpdir_assigned(text)), ..Vars::default() };
+    let mut parser = Parser::new(text, shell, exp, resolve(cwd, None, shell, exp), vars, deadline, roots, 0, &subs_left);
+    parser.poisoned = functions;
     parser.run();
     // A library call that moves shows in no word; a text cut at the bound is unread.
     parser.moves |= mentions_library_move(text) || text.len() < command.len();
+    if text.len() < command.len() && mentions_move(&command[text.len()..]) {
+        parser.unknown_move("unread text");
+    }
+    if BACKSTOP && move_words(text) > parser.announced.len() {
+        parser.unknown_move("unlisted move word");
+    }
     Selection {
         candidates: parser.out,
         zones: parser
@@ -217,7 +258,20 @@ pub fn select_within(
             .collect(),
         read_only: !parser.non_read,
         moves: parser.moves,
+        announced: parser.announced,
     }
+}
+
+/// `TMPDIR` written other than as a read (`$TMPDIR`, `${TMPDIR}`, `${TMPDIR:-/tmp}`).
+fn tmpdir_assigned(text: &str) -> bool {
+    text.replace("${TMPDIR:-/tmp}", "").replace("${TMPDIR}", "").replace("$TMPDIR", "").contains("TMPDIR")
+}
+
+/// The text defines a shell function (`name() {`, `function name`).
+fn defines_function(text: &str) -> bool {
+    text.match_indices("()").any(|(at, _)| {
+        text[..at].trim_end_matches([' ', '\t']).chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    }) || text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == "function")
 }
 
 /// Variables a command assigned, bounded: a value that does not fit, or a
@@ -228,6 +282,11 @@ struct Vars {
     bytes: usize,
     /// A variable was refused: a name that is not in `map` may still have a value.
     full: bool,
+    /// `CDPATH` was assigned: a relative `cd` may go elsewhere.
+    cdpath: bool,
+    /// `TMPDIR` is assigned in the command, or a function may assign it: the
+    /// folder `mktemp -d` uses is unknown.
+    tmpdir_unsafe: bool,
 }
 
 impl Vars {
@@ -240,6 +299,7 @@ impl Vars {
     }
 
     fn set(&mut self, name: String, value: Option<String>) {
+        self.cdpath |= name == "CDPATH";
         let old = self.map.get(&name).map_or(0, |v| Self::size(&name, v));
         let base = self.bytes - old;
         let value = if base + Self::size(&name, &value) > MAX_VARS_BYTES { None } else { value };
@@ -269,6 +329,10 @@ struct Word {
     prefix: Option<String>,
     /// PowerShell `( ... )` the word holds: the text between the parentheses.
     sub: Option<String>,
+    /// The word as written, for a dynamic word.
+    src: Option<String>,
+    /// The commands a process substitution `<( ... )` runs.
+    process: Option<String>,
 }
 
 /// Notes the static prefix of a word once an unknown part has made it dynamic.
@@ -300,6 +364,8 @@ enum Redir {
     Out,
     /// The next word is read or a descriptor.
     Skip,
+    /// The next word is the text of a here-string.
+    Text,
 }
 
 enum Tok {
@@ -327,6 +393,12 @@ struct Lexer<'a> {
     unexamined: bool,
     /// A here-document was opened.
     heredoc_seen: bool,
+    /// The bodies of the here-documents, bounded.
+    heredoc_text: String,
+    /// Where the text stopped being read, when it did.
+    cut: Option<usize>,
+    /// A command substitution left unread names a move verb.
+    overflow_move: bool,
 }
 
 fn is_name(s: &str) -> bool {
@@ -368,6 +440,7 @@ impl Lexer<'_> {
             }
             self.steps += 1;
             if self.exhausted() {
+                self.cut.get_or_insert(self.i);
                 self.i = self.c.len();
                 return None;
             }
@@ -459,9 +532,11 @@ impl Lexer<'_> {
         }
         if self.at(1) == Some('(') && self.bash() {
             self.i += 1;
+            let from = self.i;
             self.skip_balanced('(', ')');
             self.unexamined = true;
-            self.queue.push_back(Tok::Word(Word { dynamic: true, ..Word::default() }));
+            let inner: String = self.c[from + 1..self.i.saturating_sub(1).max(from + 1)].iter().collect();
+            self.queue.push_back(Tok::Word(Word { dynamic: true, process: Some(inner), ..Word::default() }));
             return None;
         }
         self.i += 1;
@@ -486,7 +561,7 @@ impl Lexer<'_> {
                 self.i += 1;
                 if self.peek() == Some('<') {
                     self.i += 1;
-                    return Some(Tok::Redir(Redir::Skip));
+                    return Some(Tok::Redir(Redir::Text));
                 }
                 let strip = self.peek() == Some('-');
                 if strip {
@@ -556,6 +631,10 @@ impl Lexer<'_> {
                 if line == delim {
                     break;
                 }
+                if self.heredoc_text.len() < MAX_SUB_TEXT {
+                    self.heredoc_text.push_str(line);
+                    self.heredoc_text.push('\n');
+                }
             }
         }
     }
@@ -609,6 +688,7 @@ impl Lexer<'_> {
         }
         if self.subs.len() >= MAX_SUBS || end - from > MAX_SUB_TEXT {
             self.unexamined = true;
+            self.overflow_move |= mentions_move(&self.c[from + 1..end].iter().collect::<String>());
             return;
         }
         let inner = &self.c[from + 1..end];
@@ -728,7 +808,7 @@ impl Lexer<'_> {
                 '~' if !quoted
                     && (raw.is_empty() || w.assign.as_ref().is_some_and(|(_, off)| *off == raw.len())) =>
                 {
-                    self.tilde(&mut raw, &mut w);
+                    self.tilde(&mut raw, &mut w, vars);
                 }
                 '*' | '?' | '[' => {
                     w.glob = true;
@@ -740,6 +820,7 @@ impl Lexer<'_> {
                     self.skip_balanced(c, if c == '{' { '}' } else { ')' });
                     if c == '{' {
                         self.unexamined = true;
+                        self.overflow_move |= mentions_move(&self.c[from..self.i].iter().collect::<String>());
                     }
                     if c == '(' && w.sub.is_none() && self.i - from <= MAX_WORD {
                         let inner: String = self.c[from + 1..self.i].iter().collect();
@@ -754,6 +835,14 @@ impl Lexer<'_> {
                     w.dynamic = true;
                 }
                 '@' if ps && matches!(self.at(1), Some('\'' | '"')) && self.here_string() => quoted = true,
+                '@' if ps && raw.is_empty() && self.at(1).is_some_and(|n| n.is_ascii_alphabetic() || n == '_') => {
+                    // A splatted `@name` stands for parameters the text does not show.
+                    self.i += 1;
+                    while self.peek().is_some_and(|n| n.is_ascii_alphanumeric() || n == '_') {
+                        self.i += 1;
+                    }
+                    w.dynamic = true;
+                }
                 '{' | '}' | ',' => {
                     let stand_in = match c {
                         '{' => OPEN,
@@ -782,6 +871,9 @@ impl Lexer<'_> {
         if self.i == start {
             self.i += 1;
             return;
+        }
+        if w.dynamic && self.i - start <= MAX_WORD {
+            w.src = Some(self.c[start..self.i].iter().collect());
         }
         let next = self.peek();
         let digits = raw.chars().all(|c| c.is_ascii_digit());
@@ -868,13 +960,14 @@ impl Lexer<'_> {
         true
     }
 
-    fn tilde(&mut self, raw: &mut String, w: &mut Word) {
+    fn tilde(&mut self, raw: &mut String, w: &mut Word, vars: &Vars) {
         self.i += 1;
         let plain = match self.peek() {
             None => true,
             Some(c) => c == '/' || self.ends_word(c),
         };
-        match (&self.exp.home, plain && self.bash()) {
+        // A `HOME` the command assigned is what `~` expands to.
+        match (&self.exp.home, plain && self.bash() && vars.get("HOME").is_none()) {
             (Some(home), true) => raw.push_str(home),
             _ => w.dynamic = true,
         }
@@ -961,9 +1054,9 @@ impl Lexer<'_> {
                 }
                 if !ps && name == "TMPDIR:-/tmp" {
                     // The usual way of writing the temporary folder of a script.
-                    match self.exp.tmpdir {
-                        Some(_) => self.substitute("TMPDIR", raw, w, vars, quoted),
-                        None => raw.push_str("/tmp"),
+                    match (&self.exp.tmpdir, vars.get("TMPDIR")) {
+                        (None, None) => raw.push_str("/tmp"),
+                        _ => self.substitute("TMPDIR", raw, w, vars, quoted),
                     }
                 } else if ps || is_name(&name) {
                     self.substitute(&name, raw, w, vars, quoted);
@@ -1249,6 +1342,164 @@ fn wrapped_command<'a>(name: &str, args: &'a [Word]) -> Option<&'a Word> {
     }
 }
 
+/// What a wrapper runs, as the announcement reads it.
+enum Found {
+    /// The command word is `args[i]`.
+    At(usize),
+    /// The wrapper runs nothing the text shows.
+    Nothing,
+    /// An option the reader does not know hides where the command starts.
+    Unreadable,
+}
+
+struct Wrapped {
+    found: Found,
+    /// `env -C` or `find -execdir`: the command runs in a folder the text does not give.
+    origin_lost: bool,
+    /// Indices of words that are an opaque script (`env -S`).
+    scripts: Vec<usize>,
+}
+
+/// The wrappers the announcement looks through.
+const WRAPPERS: [&str; 16] = [
+    "env", "sudo", "doas", "nohup", "time", "timeout", "nice", "xargs", "command", "builtin", "exec", "stdbuf", "winpty",
+    "find", "start-process", "saps",
+];
+
+/// Reads the options of a wrapper up to its command word. `None` when `name` is no wrapper.
+fn wrapper_parse(name: &str, args: &[Word]) -> Option<Wrapped> {
+    if !WRAPPERS.contains(&name) && name != "start" {
+        return None;
+    }
+    let mut out = Wrapped { found: Found::Nothing, origin_lost: false, scripts: Vec::new() };
+    if matches!(name, "start-process" | "saps" | "start") {
+        if let Some(w) = wrapped_command(name, args) {
+            if let Some(i) = args.iter().position(|a| std::ptr::eq(a, w)) {
+                out.found = Found::At(i);
+            }
+        }
+        return Some(out);
+    }
+    if name == "find" {
+        if let Some(i) = args.iter().position(|w| !w.dynamic && matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")) {
+            out.origin_lost = matches!(args[i].text.as_str(), "-execdir" | "-okdir");
+            if i + 1 < args.len() {
+                out.found = Found::At(i + 1);
+            }
+        }
+        return Some(out);
+    }
+    let valued: &[&str] = match name {
+        "sudo" | "doas" => &["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R"],
+        "nice" => &["-n"],
+        "env" => &["-u", "-C", "-S", "-a"],
+        "timeout" => &["-s", "-k"],
+        "xargs" => &["-I", "-n", "-L", "-P", "-E", "-d", "-s", "-a", "-l"],
+        "exec" => &["-a"],
+        "stdbuf" => &["-i", "-o", "-e"],
+        _ => &[],
+    };
+    let plain_long: &[&str] = match name {
+        "timeout" => &["foreground", "preserve-status", "verbose"],
+        "env" => &["ignore-environment", "null", "debug"],
+        "xargs" => &["null", "verbose", "interactive", "open-tty", "no-run-if-empty", "exit", "show-limits"],
+        _ => &[],
+    };
+    let mut skip_duration = name == "timeout";
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        if w.assign.is_some() && !w.dynamic {
+            i += 1;
+        } else if !w.dynamic && w.text.len() > 1 && w.text.starts_with('-') {
+            let t = w.text.as_str();
+            if let Some(long) = t.strip_prefix("--") {
+                let (opt, attached) = match long.split_once('=') {
+                    Some((o, _)) => (o, true),
+                    None => (long, false),
+                };
+                if name == "env" && opt == "chdir" {
+                    out.origin_lost = true;
+                    i += 1 + usize::from(!attached);
+                } else if name == "env" && opt == "split-string" {
+                    out.scripts.push(if attached { i } else { i + 1 });
+                    i += 1 + usize::from(!attached);
+                } else if name == "env" && matches!(opt, "unset" | "argv0") {
+                    i += 1 + usize::from(!attached);
+                } else if attached || plain_long.contains(&opt) {
+                    i += 1;
+                } else {
+                    out.found = Found::Unreadable;
+                    return Some(out);
+                }
+            } else {
+                if name == "env" && t.starts_with("-C") {
+                    out.origin_lost = true;
+                }
+                if name == "env" && t.starts_with("-S") {
+                    out.scripts.push(if t == "-S" { i + 1 } else { i });
+                }
+                i += 1 + usize::from(valued.contains(&t));
+            }
+        } else if skip_duration {
+            skip_duration = false;
+            i += 1;
+        } else {
+            out.found = Found::At(i);
+            break;
+        }
+    }
+    out.scripts.retain(|&k| k < args.len());
+    Some(out)
+}
+
+/// Where the script of a shell starts in its arguments, and whether it is an
+/// encoded PowerShell command. PowerShell takes any unambiguous prefix of its
+/// parameters, and a path-style `cmd //c` (MSYS) reaches `cmd` as `/c`.
+fn script_start(name: &str, args: &[Word]) -> (usize, bool) {
+    let mut encoded = false;
+    let at = args.iter().position(|w| {
+        if w.dynamic {
+            return false;
+        }
+        let t = w.text.to_ascii_lowercase();
+        match name {
+            "cmd" => matches!(t.as_str(), "/c" | "/k" | "/r" | "//c" | "//k" | "//r"),
+            "powershell" | "pwsh" => {
+                let prefix = |full: &str| t.len() >= 2 && full.starts_with(t.as_str());
+                if prefix("-encodedcommand") {
+                    encoded = true;
+                    true
+                } else {
+                    prefix("-command") || prefix("-commandwithargs") || prefix("-file")
+                }
+            }
+            _ => t.starts_with('-') && !t.starts_with("--") && t.contains('c'),
+        }
+    });
+    (at.unwrap_or(args.len()), encoded)
+}
+
+/// A command that is known not to run a word it is given.
+fn recognised(name: &str) -> bool {
+    READ_VERBS.contains(&name)
+        || WRITE_VERBS.contains(&name)
+        || name.starts_with("format-")
+        || WRAPPERS.contains(&name)
+        || matches!(
+            name,
+            "git" | "gh" | "cp" | "xcopy" | "robocopy" | "copy" | "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "powershell"
+                | "pwsh" | "cmd" | "[" | "[[" | "test" | "case" | ":" | "true" | "false" | "eval" | "mktemp" | "rm" | "rmdir"
+                | "del" | "erase" | "ri" | "rd" | "cd" | "pushd" | "popd" | "chdir" | "export" | "declare" | "local"
+                | "readonly" | "typeset" | "unset" | "read" | "for" | "select" | "mv" | "move" | "ren" | "rename" | "mi"
+                | "rni" | "move-item" | "rename-item" | "iex" | "invoke-expression" | "invoke-command" | "icm" | "alias"
+        )
+}
+
+/// A `..` segment.
+fn climbs(t: &str) -> bool {
+    t.split(['/', '\\']).any(|s| s == "..")
+}
+
 /// Interpreters whose `-c` or `-e` argument is a program.
 const INTERPRETERS: [&str; 11] = ["python", "python3", "py", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua"];
 
@@ -1270,7 +1521,7 @@ fn mentions_interpreter(t: &str) -> bool {
 /// shell word shows it.
 fn mentions_library_move(t: &str) -> bool {
     let lower = t.to_ascii_lowercase();
-    ["shutil.move", "os.rename", "os.replace", "movedirectory", "movefile"].iter().any(|p| lower.contains(p))
+    ["shutil.move", "os.rename", "os.replace", "movedirectory", "movefile", "::move(", ".moveto("].iter().any(|p| lower.contains(p))
 }
 
 /// The words of a command include `robocopy` and a `/MOV` or `/MOVE` switch.
@@ -1289,6 +1540,199 @@ fn mentions_move(t: &str) -> bool {
         || lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).any(|tok| {
             MOVE_WORDS.contains(&tok) || matches!(tok, "movedirectory" | "movefile" | "movefileex")
         })
+}
+
+/// Whether the raw text of a command is checked for a move word the reading
+/// found no announcement for.
+const BACKSTOP: bool = true;
+
+/// How many times the raw text names a move program: `mv`, `mv.exe`,
+/// `Move-Item`, `MoveFile`, `MoveDirectory` and `MoveFileEx` as whole words
+/// (case ignored), `::Move(`, `.MoveTo(`, and `robocopy` when `/MOV` or `/MOVE`
+/// is written. Here-document bodies, comment lines and the segments of commands
+/// known to take free text (`echo`, `printf`, `grep`, `rg`, `gh`, `git commit`
+/// and `git tag`) do not count.
+fn move_words(text: &str) -> usize {
+    let clean = without_bodies(text);
+    let lower = clean.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut exempt = free_text_spans(&clean);
+    exempt.extend(data_quote_spans(&clean));
+    let counts = |at: usize| !exempt.iter().any(|&(s, e)| at >= s && at < e);
+    let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
+    let mut n = 0;
+    for name in ["mv.exe", "mv", "move-item", "movefile", "movefileex", "movedirectory", "robocopy", "::move(", ".moveto("] {
+        if name == "robocopy" && (!lower.contains("/mov") || lower.contains("/mir") || lower.contains("/purge")) {
+            continue;
+        }
+        let whole = !name.starts_with(['.', ':']);
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(name) {
+            let at = from + i;
+            from = at + name.len();
+            let before = at == 0 || !word(b[at - 1]);
+            let after = at + name.len() >= b.len() || !word(b[at + name.len()]);
+            if (!whole || (before && after)) && counts(at) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// The text without the bodies of its here-documents and without the lines that are a comment.
+fn without_bodies(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        if let Some(delim) = pending.first() {
+            if line.trim_end_matches('\r').trim_start_matches('\t') == delim {
+                pending.remove(0);
+            }
+            continue;
+        }
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find("<<") {
+            rest = &rest[at + 2..];
+            if rest.starts_with('<') {
+                rest = &rest[1..];
+                continue;
+            }
+            let rest_name = rest.trim_start_matches('-').trim_start();
+            let name: String = rest_name.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if !name.is_empty() {
+                pending.push(name);
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// The commands that run a quoted argument that has spaces as a script, on
+/// this machine: shells, interpreters, wrappers and the launchers below (a
+/// container reaches the host through its bind mounts). Any other command's
+/// quoted text is data.
+const SCRIPT_LAUNCHERS: [&str; 14] =
+    ["wsl", "chrt", "ionice", "setsid", "taskset", "flock", "su", "watch", "parallel", "busybox", "awk", "gawk", "docker", "podman"];
+
+/// The commands whose arguments run on another machine, or are sent as data:
+/// no word of theirs is a move here.
+const REMOTE_OR_DATA: [&str; 3] = ["ssh", "scp", "curl"];
+
+fn runs_quoted_script(name: &str) -> bool {
+    INTERPRETERS.contains(&name)
+        || WRAPPERS.contains(&name)
+        || SCRIPT_LAUNCHERS.contains(&name)
+        || matches!(
+            name,
+            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell" | "cmd" | "start" | "eval" | "iex" | "invoke-command" | "icm"
+        )
+}
+
+/// The byte spans of the commands (between `;`, `|`, `&` and line ends outside quotes).
+fn command_segments(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let mut spans = Vec::new();
+    let (mut start, mut quote, mut i) = (0usize, 0u8, 0usize);
+    while i <= b.len() {
+        if i == b.len() || (quote == 0 && matches!(b[i], b';' | b'|' | b'&' | b'\n')) {
+            spans.push((start, i));
+            start = i + 1;
+        } else if matches!(b[i], b'\'' | b'"') {
+            if quote == 0 {
+                quote = b[i];
+            } else if quote == b[i] {
+                quote = 0;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// The byte spans of the commands that take free text.
+fn free_text_spans(text: &str) -> Vec<(usize, usize)> {
+    command_segments(text).into_iter().filter(|&(s, e)| free_text_command(&text[s..e])).collect()
+}
+
+/// The first word of a segment that is not an assignment.
+fn segment_command(segment: &str) -> Option<&str> {
+    segment
+        .split_whitespace()
+        .map(|w| w.trim_start_matches(['(', '{', '!']))
+        .find(|w| !w.is_empty() && (!w.contains('=') || w.starts_with(['"', '\''])))
+}
+
+/// The byte spans of the quoted texts with spaces that a command which is no
+/// script launcher is given: single-quoted, or double-quoted without a
+/// substitution. A command word that is not a plain name counts as a launcher.
+fn data_quote_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for (start, end) in command_segments(text) {
+        let segment = &text[start..end];
+        let launcher = segment_command(segment).is_none_or(|first| {
+            first.contains(['$', '`', '\'', '"', '(']) || runs_quoted_script(&stem(first))
+        });
+        if launcher {
+            continue;
+        }
+        let b = segment.as_bytes();
+        let mut open: Option<usize> = None;
+        for (i, &c) in b.iter().enumerate() {
+            if !matches!(c, b'\'' | b'"') {
+                continue;
+            }
+            match open {
+                None => open = Some(i),
+                Some(o) if b[o] == c => {
+                    let body = &segment[o..=i];
+                    let substituting = c == b'"' && (body.contains("$(") || body.contains('`'));
+                    if body.contains(char::is_whitespace) && !substituting {
+                        spans.push((start + o, start + i + 1));
+                    }
+                    open = None;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    spans
+}
+
+fn free_text_command(segment: &str) -> bool {
+    let Some(first) = segment_command(segment) else { return false };
+    let name = stem(first);
+    match name.as_str() {
+        "gh" => true,
+        n if REMOTE_OR_DATA.contains(&n) => true,
+        // Commands that name files or print text, and never run an argument.
+        n if (READ_VERBS.contains(&n) && n != "find") || WRITE_VERBS.contains(&n) => true,
+        "command" | "builtin" => segment.split_whitespace().any(|w| matches!(w, "-v" | "-V")),
+        "git" => segment.split_whitespace().any(|w| {
+            matches!(
+                w,
+                "commit" | "tag" | "log" | "show" | "grep" | "diff" | "status" | "add" | "branch" | "checkout" | "switch" | "push"
+                    | "pull" | "fetch" | "stash" | "blame" | "notes"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// The text names a move program as a word (`mv`, `Move-Item`, `MoveFile`,
+/// `robocopy` with `/MOV` or `/MOVE`) and no ordinary English word: a script
+/// handed to a command the reader does not know.
+fn mentions_program(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    (lower.contains("robocopy") && (lower.contains("/mov")))
+        || lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .any(|tok| matches!(tok, "mv" | "move-item" | "movefile" | "movedirectory" | "movefileex"))
 }
 
 /// A command that renames or moves what it names.
@@ -1313,6 +1757,138 @@ fn is_option(w: &Word, name: &str) -> bool {
         && t.starts_with('/')
         && !t[1..].contains(['/', '\\'])
         && (t.len() <= 3 || t.contains(':') || t[1..].chars().all(|c| c.is_ascii_uppercase()))
+}
+
+/// A double-quoted word as written that is a static prefix, one variable and a
+/// tail with no separator: `"$f.tmp"` is (`""`, `f`, `.tmp`). Quotes are
+/// required, since an unquoted variable may split into several operands. Any
+/// other unknown part, quote or substitution makes it `None`.
+fn leaf_shape(src: &str) -> Option<(&str, &str, &str)> {
+    let src = src.strip_prefix('"')?.strip_suffix('"')?;
+    if src.contains(['"', '\'', '`']) {
+        return None;
+    }
+    let (prefix, rest) = src.split_at(src.find('$')?);
+    let body = &rest[1..];
+    let (name, tail) = match body.strip_prefix('{') {
+        Some(inner) => {
+            let close = inner.find('}')?;
+            (&inner[..close], &inner[close + 1..])
+        }
+        None => {
+            let end = body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len());
+            (&body[..end], &body[end..])
+        }
+    };
+    (is_name(name) && !tail.contains(['$', '/', '\\', ':']) && !tail.contains("..")).then_some((prefix, name, tail))
+}
+
+/// Both words are the same prefix and variable with tails that name no
+/// folder: moving one to the other renames it where it stands.
+fn same_leaf(a: &Word, b: &Word) -> bool {
+    match (a.src.as_deref().and_then(leaf_shape), b.src.as_deref().and_then(leaf_shape)) {
+        (Some((p1, n1, _)), Some((p2, n2, _))) => p1 == p2 && n1 == n2,
+        _ => false,
+    }
+}
+
+/// A literal name with no folder in it.
+fn plain_name(w: &Word) -> bool {
+    !w.dynamic && !w.glob && !w.text.contains(['/', '\\', ':']) && !matches!(w.text.as_str(), "" | "." | "..")
+}
+
+/// A `move` switch (`/Y`, `/-Y`).
+fn is_move_switch(t: &str) -> bool {
+    t.starts_with('/') && !t[1..].contains(['/', '\\']) && (t.len() == 2 || t.starts_with("/-"))
+}
+
+/// The operands of `mv`, `git mv`, `move` or `ren`: `-t DIR` and
+/// `--target-directory` (or any prefix of it) name the destination folder.
+struct MvArgs<'a> {
+    operands: Vec<&'a Word>,
+    target: Option<Word>,
+    /// A target option with no value after it.
+    missing: bool,
+    /// `-T` or `--no-target-directory`: the last operand is never a folder to move into.
+    no_target_dir: bool,
+    /// A long option this reader does not know: it may change what the operands mean.
+    unknown: bool,
+}
+
+/// Long options of GNU `mv` and of `git mv`, which getopt accepts in any unambiguous prefix.
+const MV_LONG: [&str; 14] = [
+    "backup", "force", "interactive", "no-clobber", "no-copy", "strip-trailing-slashes", "update", "verbose", "debug",
+    "exchange", "context", "help", "version", "suffix",
+];
+const GIT_MV_LONG: [&str; 4] = ["dry-run", "force", "verbose", "sparse"];
+
+fn mv_args<'a>(name: &str, args: &'a [Word]) -> MvArgs<'a> {
+    let mut out = MvArgs { operands: Vec::new(), target: None, missing: false, no_target_dir: false, unknown: false };
+    let dos = matches!(name, "move" | "ren" | "rename");
+    let mut ended = false;
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        i += 1;
+        if ended || w.dynamic {
+            out.operands.push(w);
+            continue;
+        }
+        let t = w.text.as_str();
+        if t == "--" {
+            ended = true;
+        } else if name == "move" && is_move_switch(t) {
+        } else if dos {
+            out.operands.push(w);
+        } else if let Some(long) = t.strip_prefix("--") {
+            let (opt, attached) = match long.split_once('=') {
+                Some((o, v)) => (o, Some(v)),
+                None => (long, None),
+            };
+            if name != "git" && !opt.is_empty() && "target-directory".starts_with(opt) {
+                out.target = match attached {
+                    Some(v) => Some(Word { text: v.to_string(), glob: w.glob, ..Word::default() }),
+                    None => next_value(args, &mut i),
+                };
+                out.missing |= out.target.is_none();
+            } else if name != "git" && opt.len() >= 4 && "no-target-directory".starts_with(opt) {
+                out.no_target_dir = true;
+            } else if name != "git" && opt.len() >= 2 && "suffix".starts_with(opt) {
+                i += usize::from(attached.is_none());
+            } else {
+                let known: &[&str] = if name == "git" { &GIT_MV_LONG } else { &MV_LONG };
+                out.unknown |= opt.is_empty() || !known.iter().any(|k| k.starts_with(opt));
+            }
+        } else if t.len() > 1 && t.starts_with('-') {
+            // The first of `t` and `S` in a cluster takes the rest of it, or the next word, as its value.
+            for (k, c) in t.char_indices().skip(1) {
+                if c == 'T' {
+                    out.no_target_dir = true;
+                } else if matches!(c, 't' | 'S') {
+                    let rest = &t[k + 1..];
+                    let v = if rest.is_empty() {
+                        next_value(args, &mut i)
+                    } else {
+                        Some(Word { text: rest.to_string(), glob: w.glob, ..Word::default() })
+                    };
+                    if c == 't' {
+                        out.missing |= v.is_none();
+                        out.target = v;
+                    }
+                    break;
+                }
+            }
+        } else {
+            out.operands.push(w);
+        }
+    }
+    out
+}
+
+fn next_value(args: &[Word], i: &mut usize) -> Option<Word> {
+    let v = args.get(*i).cloned();
+    *i += usize::from(v.is_some());
+    v
 }
 
 /// Where a relative token of one command resolves: the shell's current
@@ -1347,6 +1923,19 @@ struct Parser<'a> {
     non_read: bool,
     /// A move verb was seen, whatever its arguments.
     moves: bool,
+    announced: Vec<AnnouncedMove>,
+    /// How much of the here-document text the commands finished so far have consumed.
+    heredoc_taken: usize,
+    /// The text of the here-strings (`<<<`) the command being read was given.
+    input_text: String,
+    /// The words of the pipeline stages read so far, while the pipeline goes on.
+    pipe_text: String,
+    /// What the stages before the one being read wrote into its input.
+    upstream: String,
+    /// The last command ended with `|`.
+    prev_pipe: bool,
+    /// The command being read is a pipeline stage after the first.
+    after_pipe: bool,
     /// Depth of the command substitution this text comes from.
     level: usize,
     /// What may still be spent looking into command substitutions, for the whole command.
@@ -1382,6 +1971,9 @@ impl<'a> Parser<'a> {
                 subs: Vec::new(),
                 unexamined: false,
                 heredoc_seen: false,
+                heredoc_text: String::new(),
+                cut: None,
+                overflow_move: false,
             },
             cwd,
             vars,
@@ -1397,17 +1989,28 @@ impl<'a> Parser<'a> {
             roots,
             non_read: false,
             moves: false,
+            announced: Vec::new(),
+            heredoc_taken: 0,
+            input_text: String::new(),
+            pipe_text: String::new(),
+            upstream: String::new(),
+            prev_pipe: false,
+            after_pipe: false,
             level,
             subs_left,
         }
     }
 
     /// Looks into the commands a `$(...)` or a backtick runs, for the folders
-    /// they make: their zones count, their candidates do not.
+    /// they make and the moves they announce: their zones count, their
+    /// candidates do not.
     fn scan_sub(&mut self, text: &str) {
         let cost = text.len() + SUB_COST;
         if self.level >= MAX_SUB_LEVEL || self.subs_left.get() < cost {
             self.moves = true;
+            if mentions_move(text) {
+                self.unknown_move("opaque text");
+            }
             return;
         }
         self.subs_left.set(self.subs_left.get() - cost);
@@ -1425,8 +2028,37 @@ impl<'a> Parser<'a> {
         child.run();
         self.non_read |= child.non_read;
         self.moves |= child.moves;
+        for m in child.announced {
+            self.push_move(m);
+        }
         for z in child.zones {
             self.merge_zone(z);
+        }
+    }
+
+    fn push_move(&mut self, m: AnnouncedMove) {
+        match self.announced.len().cmp(&MAX_ANNOUNCED) {
+            std::cmp::Ordering::Less => self.announced.push(m),
+            std::cmp::Ordering::Equal => self.announced.push(AnnouncedMove {
+                verb: "moves past the bound".to_string(),
+                sources: Vec::new(),
+                destination: Endpoint::Unknown,
+            }),
+            std::cmp::Ordering::Greater => {}
+        }
+    }
+
+    fn unknown_move(&mut self, verb: &str) {
+        self.push_move(AnnouncedMove { verb: verb.to_string(), sources: Vec::new(), destination: Endpoint::Unknown });
+    }
+
+    /// Text the reader did not get to, from `at` on, plus the words of the
+    /// command it was assembling: a move verb in it is announced with no
+    /// destination.
+    fn unread(&mut self, at: usize, words: &[Word]) {
+        let rest: String = self.lexer.c[at.min(self.lexer.c.len())..].iter().collect();
+        if words.iter().any(|w| !w.dynamic && is_move_word(&w.text)) || mentions_move(&rest) {
+            self.unknown_move("unread text");
         }
     }
 
@@ -1456,6 +2088,12 @@ impl<'a> Parser<'a> {
     /// false alarm costs coverage, a miss lets a moved folder pass for a new one.
     fn run(&mut self) {
         self.run_inner();
+        if let Some(at) = self.lexer.cut {
+            self.unread(at, &[]);
+        }
+        if self.lexer.overflow_move {
+            self.unknown_move("opaque text");
+        }
         self.moves |= self.lexer.unexamined;
         if self.lexer.heredoc_seen {
             let text: String = self.lexer.c.iter().collect();
@@ -1470,6 +2108,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.full() {
                 self.moves = true;
+                self.unread(self.lexer.i, &words);
                 return;
             }
             let tok = self.lexer.next(&self.vars);
@@ -1483,6 +2122,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(Tok::Word(w)) => match pending.take() {
                     Some(Redir::Out) if redirs.len() < MAX_ATTEMPTS => redirs.push(w),
+                    Some(Redir::Text) => self.input_text.push_str(&format!("{}\n", w.text)),
                     None if words.len() < MAX_ATTEMPTS => words.push(w),
                     None => self.moves = true,
                     _ => {}
@@ -1523,11 +2163,32 @@ impl<'a> Parser<'a> {
     fn finish(&mut self, words: &[Word], redirs: &[Word], term: Op) {
         self.moves |= words.iter().any(|w| !w.dynamic && (is_move_word(&w.text) || is_opaque_word(&w.text)))
             || is_robocopy_move(words);
+        // The body of a here-document the command was given is a program when the command is an interpreter.
+        if self.lexer.heredoc_text.len() > self.heredoc_taken {
+            let body = self.lexer.heredoc_text[self.heredoc_taken..].to_string();
+            self.heredoc_taken = self.lexer.heredoc_text.len();
+            let fed = words.iter().any(|w| {
+                let s = stem(&w.text);
+                !w.dynamic
+                    && (INTERPRETERS.contains(&s.as_str()) || matches!(s.as_str(), "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell" | "cmd"))
+            });
+            if fed && mentions_move(&body) {
+                self.unknown_move("here-document");
+            }
+        }
+        self.after_pipe = std::mem::replace(&mut self.prev_pipe, term == Op::Pipe);
+        self.upstream = std::mem::take(&mut self.pipe_text);
         let after_or = self.pending_or.take();
         match self.shell {
             ShellKind::Bash => self.finish_bash(words, term),
             ShellKind::PowerShell => self.finish_ps(words, term),
         }
+        if term == Op::Pipe {
+            let own: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+            self.pipe_text = format!("{}\n{}\n{}", self.upstream, own.join(" "), self.input_text);
+        }
+        self.upstream.clear();
+        self.input_text.clear();
         for r in redirs {
             self.non_read |= r.dynamic || !matches!(r.text.to_ascii_lowercase().as_str(), "/dev/null" | "nul");
             self.emit_written(r, &None);
@@ -1576,13 +2237,17 @@ impl<'a> Parser<'a> {
         if w.glob {
             return;
         }
-        let dir = match (&w.sub, &w.prefix) {
+        if let Some(dir) = self.dynamic_dir(w, origin) {
+            self.add_zone(dir, None);
+        }
+    }
+
+    /// The folder the known part of a dynamic word puts it in.
+    fn dynamic_dir(&self, w: &Word, origin: Option<&str>) -> Option<String> {
+        match (&w.sub, &w.prefix) {
             (Some(inner), _) => self.joined_base(inner, origin),
             (None, Some(prefix)) => self.dir_of(prefix, origin),
             (None, None) => None,
-        };
-        if let Some(dir) = dir {
-            self.add_zone(dir, None);
         }
     }
 
@@ -1601,6 +2266,9 @@ impl<'a> Parser<'a> {
             subs: Vec::new(),
             unexamined: false,
             heredoc_seen: false,
+            heredoc_text: String::new(),
+            cut: None,
+            overflow_move: false,
         };
         let mut words = Vec::new();
         while words.len() < 4 {
@@ -1629,8 +2297,10 @@ impl<'a> Parser<'a> {
         resolve(&base.text, origin, self.shell, self.exp)
     }
 
-    /// `mktemp -d` makes a folder in the folder of its template, in `-p DIR`
-    /// or `--tmpdir=DIR`, else in `$TMPDIR`, else in `/tmp`.
+    /// `mktemp -d` makes a folder in `-p DIR` or `--tmpdir=DIR`; with `-t`, or
+    /// with no template, in `$TMPDIR`, else in `/tmp`; otherwise the template
+    /// is relative to the current folder (GNU `mktemp -d dXXXXXX` makes it
+    /// there). A `TMPDIR` the command may have changed names no zone.
     ///
     /// The name it gives the folder is the template's last segment with its
     /// trailing `X` run replaced by letters and digits, or `tmp.` and ten of
@@ -1641,6 +2311,7 @@ impl<'a> Parser<'a> {
         let mut dry = false;
         let mut dir: Option<Word> = None;
         let mut template: Option<&Word> = None;
+        let mut under_tmpdir = false;
         let mut i = 0;
         while i < args.len() {
             let w = &args[i];
@@ -1652,6 +2323,8 @@ impl<'a> Parser<'a> {
             let t = w.text.as_str();
             if let Some(v) = t.strip_prefix("--tmpdir=") {
                 dir = Some(Word::plain(v.to_string()));
+            } else if t == "--tmpdir" {
+                under_tmpdir = true;
             } else if t == "--directory" {
                 directory = true;
             } else if t == "--dry-run" {
@@ -1665,6 +2338,7 @@ impl<'a> Parser<'a> {
                     match c {
                         'd' => directory = true,
                         'u' => dry = true,
+                        't' => under_tmpdir = true,
                         'p' => {
                             let rest = &t[k + 1..];
                             if rest.is_empty() {
@@ -1706,13 +2380,18 @@ impl<'a> Parser<'a> {
                 return;
             }
             resolve(&d.text, origin.as_deref(), self.shell, self.exp)
-        } else if separator {
-            self.dir_of(&template.map(|t| t.text.clone()).unwrap_or_default(), origin.as_deref())
-        } else {
+        } else if under_tmpdir || template.is_none() {
+            if separator || self.vars.tmpdir_unsafe {
+                return;
+            }
             match &self.exp.tmpdir {
                 Some(d) => resolve(d, None, self.shell, self.exp),
                 None => resolve("/tmp", None, self.shell, self.exp),
             }
+        } else if separator {
+            self.dir_of(&template.map(|t| t.text.clone()).unwrap_or_default(), origin.as_deref())
+        } else {
+            origin.as_deref().and_then(|o| resolve(".", Some(o), self.shell, self.exp))
         };
         if let Some(zone) = zone {
             self.add_zone(zone, Some(pattern));
@@ -1781,6 +2460,213 @@ impl<'a> Parser<'a> {
         self.emit_written(&joined, base);
     }
 
+    /// Where the word `w` points, as one end of a move.
+    fn endpoint(&self, w: &Word, origin: Option<&str>) -> Endpoint {
+        if w.dynamic {
+            if w.glob {
+                return Endpoint::Unknown;
+            }
+            let tail = w.prefix.as_deref().and_then(|p| w.text.get(p.len()..)).unwrap_or(&w.text);
+            if climbs(tail) {
+                return Endpoint::Unknown;
+            }
+            return match self.dynamic_dir(w, origin) {
+                Some(folder) => Endpoint::Prefix { folder },
+                None => Endpoint::Unknown,
+            };
+        }
+        if w.text.is_empty() {
+            return Endpoint::Unknown;
+        }
+        if w.glob {
+            let at = w.text.find(['*', '?', '[']).unwrap_or(0);
+            if climbs(&w.text[at..]) {
+                return Endpoint::Unknown;
+            }
+            let head = &w.text[..at];
+            let folder = if head.contains(['/', '\\']) {
+                self.dir_of(head, origin)
+            } else {
+                origin.and_then(|o| resolve(".", Some(o), self.shell, self.exp))
+            };
+            return match folder {
+                Some(folder) => Endpoint::Prefix { folder },
+                None => Endpoint::Unknown,
+            };
+        }
+        resolve(&w.text, origin, self.shell, self.exp).map_or(Endpoint::Unknown, Endpoint::Resolved)
+    }
+
+    /// `mv`, `git mv`, `move`, `ren` and `rename` with the operands `args`.
+    fn announce_mv(&mut self, verb: &str, args: &[Word], base: &Base) {
+        let origin = self.origin(base);
+        let a = mv_args(verb, args);
+        let n = a.operands.len();
+        let (sources, dest): (&[&Word], Option<&Word>) = match &a.target {
+            Some(t) => (&a.operands[..], Some(t)),
+            None if !a.missing && n >= 2 => (&a.operands[..n - 1], Some(a.operands[n - 1])),
+            None => (&a.operands[..], None),
+        };
+        let destination = match dest {
+            None => Endpoint::Unknown,
+            _ if a.unknown => Endpoint::Unknown,
+            Some(d) if verb == "ren" && a.target.is_none() => {
+                if plain_name(d) {
+                    Endpoint::SameParentRename
+                } else {
+                    Endpoint::Unknown
+                }
+            }
+            Some(d) if a.no_target_dir && a.target.is_none() && n == 2 && same_leaf(sources[0], d) => {
+                Endpoint::SameParentRename
+            }
+            Some(d) => self.endpoint(d, origin.as_deref()),
+        };
+        let sources = sources.iter().map(|w| self.endpoint(w, origin.as_deref())).collect();
+        let verb = if verb == "git" { "git mv" } else { verb };
+        self.push_move(AnnouncedMove { verb: verb.to_string(), sources, destination });
+    }
+
+    /// `robocopy SRC DST ... /MOV` or `/MOVE`; with `/MIR` or `/PURGE` it deletes, which is another rule.
+    fn announce_robocopy(&mut self, args: &[Word], base: &Base) {
+        let switch = |w: &Word| !w.dynamic && w.text.len() > 1 && w.text.starts_with('/') && !w.text[1..].contains(['/', '\\']);
+        if args.iter().any(|w| switch(w) && matches!(w.text.to_ascii_lowercase().as_str(), "/mir" | "/purge")) {
+            return;
+        }
+        let origin = self.origin(base);
+        // robocopy takes its source and destination first; a switch there is a syntax error it reports.
+        let (sources, destination) = match args {
+            [src, dst, ..] if !switch(src) && !switch(dst) => {
+                (vec![self.endpoint(src, origin.as_deref())], self.endpoint(dst, origin.as_deref()))
+            }
+            _ => (Vec::new(), Endpoint::Unknown),
+        };
+        self.push_move(AnnouncedMove { verb: "robocopy".to_string(), sources, destination });
+    }
+
+    /// A move verb a wrapper (`find -exec`, `xargs`, `env`, `Start-Process`)
+    /// runs. False when `name` is no wrapper. A wrapper option this reader does
+    /// not know, or an opaque script it is given, makes a move verb among its
+    /// words an unknown move.
+    fn announce_wrapped(&mut self, name: &str, args: &[Word], base: &Base) -> bool {
+        let Some(wr) = wrapper_parse(name, args) else { return false };
+        let has_verb = |words: &[Word]| words.iter().any(|w| !w.dynamic && (is_move_word(&w.text) || mentions_move(&w.text)));
+        if wr.scripts.iter().any(|&k| !args[k].dynamic && mentions_move(&args[k].text)) {
+            self.unknown_move(name);
+        }
+        match wr.found {
+            Found::Nothing => {}
+            Found::Unreadable => {
+                if has_verb(args) {
+                    self.unknown_move(name);
+                }
+            }
+            Found::At(i) => {
+                let verb = &args[i];
+                if verb.dynamic {
+                    return true;
+                }
+                let lost: Base = Some(None);
+                let base = if wr.origin_lost { &lost } else { base };
+                let mut rest = &args[i + 1..];
+                if name == "find" {
+                    let end = rest.iter().rposition(|w| w.dynamic || !matches!(w.text.as_str(), ";" | "+")).map_or(0, |p| p + 1);
+                    rest = &rest[..end];
+                }
+                let inner = stem(&verb.text);
+                match inner.as_str() {
+                    v @ ("mv" | "move" | "ren") if !matches!(name, "start-process" | "saps" | "start") => {
+                        self.announce_mv(v, rest, base);
+                    }
+                    _ if is_move_word(&verb.text) => self.unknown_move(&inner),
+                    "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "powershell" | "pwsh" | "cmd" => {
+                        self.announce_script(&inner, rest);
+                        if matches!(name, "start-process" | "saps" | "start") && rest.iter().any(|w| !w.dynamic && mentions_move(&w.text)) {
+                            self.unknown_move(&inner);
+                        }
+                    }
+                    _ if !self.announce_wrapped(&inner, rest, base) && !recognised(&inner) && has_verb(rest) => {
+                        self.unknown_move(&inner);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// A command this reader does not know that is given a move program as a
+    /// word may run it. Only words that are no ordinary English (`mv`,
+    /// `Move-Item`, `robocopy` with `/MOV` or `/MOVE`) count: `move`, `rename`
+    /// are arguments of other tools.
+    fn announce_unrecognised(&mut self, name: &str, args: &[Word]) {
+        if recognised(name) || REMOTE_OR_DATA.contains(&name) {
+            return;
+        }
+        let launcher = runs_quoted_script(name);
+        let program = |w: &Word| {
+            !w.dynamic
+                && (launcher || !w.text.contains(char::is_whitespace))
+                && (matches!(stem(&w.text).as_str(), "mv" | "move-item") || mentions_program(&w.text))
+        };
+        if args.iter().any(program) || is_robocopy_move(args) {
+            self.unknown_move(name);
+        }
+    }
+
+    /// `Move-Item` and `Rename-Item` and their aliases.
+    fn announce_ps(&mut self, name: &str, args: &[Word]) {
+        let rename = matches!(name, "rename-item" | "ren" | "rni");
+        if !rename && !matches!(name, "move-item" | "mv" | "move" | "mi") {
+            return;
+        }
+        let origin = self.origin(&None);
+        let p = self.ps_params(args);
+        let ordered: Vec<&Word> = p.ordered.iter().collect();
+        let (sources, destination): (Vec<&Word>, Endpoint) = if rename {
+            let (src, new_name) = match p.path.first() {
+                Some(path) => (Some(path), p.name.as_ref().or(ordered.first().copied())),
+                None => (ordered.first().copied(), p.name.as_ref().or(ordered.get(1).copied())),
+            };
+            (src.into_iter().collect(), if new_name.is_some() { Endpoint::SameParentRename } else { Endpoint::Unknown })
+        } else if p.dest.is_none() && p.path.len() + ordered.len() == 1 && !p.path.iter().chain(&p.ordered).any(|w| w.dynamic) {
+            // Alone, the argument is the source and the item goes to the current folder.
+            let source = p.path.first().or(ordered.first().copied());
+            let here = origin.as_deref().map_or(Endpoint::Unknown, |o| Endpoint::Resolved(o.to_string()));
+            (source.into_iter().collect(), here)
+        } else {
+            let (sources, dest): (Vec<&Word>, Option<&Word>) = if !p.path.is_empty() {
+                let mut sources: Vec<&Word> = p.path.iter().collect();
+                match (&p.dest, ordered.split_last()) {
+                    (Some(d), _) => {
+                        sources.extend(&ordered);
+                        (sources, Some(d))
+                    }
+                    (None, Some((d, init))) => {
+                        sources.extend(init);
+                        (sources, Some(*d))
+                    }
+                    (None, None) => (sources, None),
+                }
+            } else if let Some(d) = &p.dest {
+                (ordered, Some(d))
+            } else if let Some((last, init)) = ordered.split_last() {
+                (init.to_vec(), Some(*last))
+            } else {
+                (ordered, None)
+            };
+            let destination = match dest {
+                None => Endpoint::Unknown,
+                Some(d) => self.endpoint(d, origin.as_deref()),
+            };
+            (sources, destination)
+        };
+        // After the first stage of a pipeline, `-Destination` can bind from the input by property name.
+        let destination = if !rename && self.after_pipe && p.dest.is_none() { Endpoint::Unknown } else { destination };
+        let sources = sources.iter().map(|w| self.endpoint(w, origin.as_deref())).collect();
+        self.push_move(AnnouncedMove { verb: name.to_string(), sources, destination });
+    }
+
     fn set_var(&mut self, w: &Word) {
         if let Some((name, off)) = &w.assign {
             let value = if w.dynamic { None } else { w.text.get(*off..).map(str::to_string) };
@@ -1791,6 +2677,7 @@ impl<'a> Parser<'a> {
     fn finish_bash(&mut self, words: &[Word], term: Op) {
         let mut i = 0;
         let mut assigns: Vec<&Word> = Vec::new();
+        let mut cmd_base: Base = None;
         loop {
             while i < words.len() && words[i].assign.is_some() {
                 assigns.push(&words[i]);
@@ -1801,16 +2688,44 @@ impl<'a> Parser<'a> {
                 break;
             }
             match w.text.as_str() {
-                "if" | "then" | "else" | "elif" | "fi" | "while" | "until" | "do" | "done" | "{" | "}" | "!" | "time"
-                | "nohup" | "exec" | "command" | "builtin" | "sudo" | "esac" | "coproc" => i += 1,
-                "env" => {
+                "if" | "then" | "else" | "elif" | "fi" | "while" | "until" | "do" | "done" | "{" | "}" | "!" | "esac"
+                | "coproc" => i += 1,
+                "time" | "nohup" | "exec" | "command" | "builtin" | "sudo" => {
+                    let name = w.text.as_str();
+                    let valued: &[&str] = match name {
+                        "sudo" => &["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R"],
+                        "exec" => &["-a"],
+                        _ => &[],
+                    };
                     i += 1;
-                    while i < words.len() && (words[i].assign.is_some() || (!words[i].dynamic && words[i].text.starts_with('-'))) {
-                        i += 1 + usize::from(!words[i].dynamic && matches!(words[i].text.as_str(), "-u" | "-C" | "-S"));
+                    while let Some(o) = words.get(i).filter(|o| !o.dynamic && o.text.len() > 1 && o.text.starts_with('-')) {
+                        if matches!(name, "command" | "builtin") && o.text.contains(['v', 'V']) {
+                            return;
+                        }
+                        i += 1 + usize::from(valued.contains(&o.text.as_str()));
+                    }
+                }
+                "env" => {
+                    let rest = &words[i + 1..];
+                    match wrapper_parse("env", rest) {
+                        Some(Wrapped { found: Found::At(k), origin_lost, scripts }) if scripts.is_empty() => {
+                            if origin_lost {
+                                cmd_base = Some(None);
+                            }
+                            i += 1 + k;
+                        }
+                        _ => {
+                            self.announce_wrapped("env", rest, &None);
+                            self.moves = true;
+                            i = words.len();
+                        }
                     }
                 }
                 _ => break,
             }
+        }
+        if assigns.iter().any(|a| a.assign.as_ref().is_some_and(|(n, _)| n == "CDPATH")) {
+            self.vars.cdpath = true;
         }
         let Some(cmd) = words.get(i) else {
             for a in assigns {
@@ -1825,7 +2740,21 @@ impl<'a> Parser<'a> {
         let name = if cmd.dynamic { String::new() } else { stem(&cmd.text) };
         let args = &words[i + 1..];
         match name.as_str() {
-            "cd" | "pushd" | "chdir" => self.cd(args.iter().find(|w| w.dynamic || !(w.text.len() > 1 && w.text.starts_with('-'))), term),
+            "cd" | "pushd" | "chdir" => {
+                let target = args.iter().find(|w| w.dynamic || !(w.text.len() > 1 && w.text.starts_with('-')));
+                // `pushd` with no folder, `+N` or `-N` swaps or rotates the stack: the folder is where it was left.
+                let rotates = name == "pushd" && target.is_none_or(|w| !w.dynamic && w.text.starts_with('+'));
+                if rotates {
+                    self.poisoned = true;
+                    self.cwd = None;
+                } else {
+                    self.cd(target, term);
+                }
+            }
+            "popd" => {
+                self.poisoned = true;
+                self.cwd = None;
+            }
             "export" | "declare" | "local" | "readonly" | "typeset" => {
                 for a in args {
                     self.set_var(a);
@@ -1841,7 +2770,7 @@ impl<'a> Parser<'a> {
                     self.vars.set(a.text.clone(), None);
                 }
             }
-            _ => self.native(&name, args, &None),
+            _ => self.native(&name, args, &cmd_base),
         }
     }
 
@@ -1853,6 +2782,17 @@ impl<'a> Parser<'a> {
         self.moves |= wrapped_command(name, args).is_some_and(|w| w.dynamic)
             || (INTERPRETERS.contains(&name) && args.iter().any(|w| is_inline_flag(&w.text)))
             || (name == "deno" && args.iter().any(|w| !w.dynamic && w.text == "eval"));
+        match name {
+            "mv" | "move" | "ren" => self.announce_mv(name, args, base),
+            "rename" => self.unknown_move(name),
+            "robocopy" if is_move(name, args) => self.announce_robocopy(args, base),
+            _ => {
+                if !self.announce_wrapped(name, args, base) {
+                    self.announce_unrecognised(name, args);
+                }
+            }
+        }
+        self.announce_fed(name, args);
         self.native_inner(name, args, base);
         self.role = Role::default();
     }
@@ -1862,30 +2802,62 @@ impl<'a> Parser<'a> {
             "git" => self.git(args),
             "cp" | "xcopy" | "robocopy" | "copy" => self.copy(name, args, base),
             "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "powershell" | "pwsh" | "cmd" => {
-                let stop = args.iter().position(|w| {
-                    if w.dynamic {
-                        return false;
-                    }
-                    let t = w.text.to_ascii_lowercase();
-                    match name {
-                        "cmd" => matches!(t.as_str(), "/c" | "/k" | "/r"),
-                        "powershell" | "pwsh" => {
-                            matches!(t.as_str(), "-command" | "-c" | "-encodedcommand" | "-ec" | "-file" | "-f" | "-commandwithargs")
-                        }
-                        _ => t.starts_with('-') && !t.starts_with("--") && t.contains('c'),
-                    }
-                });
-                let script = &args[stop.unwrap_or(args.len())..];
-                self.moves |= script.iter().any(|w| w.dynamic || mentions_move(&w.text));
-                self.generic(name, &args[..stop.unwrap_or(args.len())], base);
+                let stop = self.announce_script(name, args);
+                self.generic(name, &args[..stop], base);
             }
             "[" | "[[" | "test" | "case" | ":" | "true" | "false" => {}
             "mktemp" => {
                 self.mktemp(args, base);
                 self.generic(name, args, base);
             }
-            "eval" => self.poisoned = true,
+            "eval" | "iex" | "invoke-command" | "icm" => {
+                self.poisoned |= name == "eval";
+                self.opaque_arguments(name, args);
+            }
             _ => self.generic(name, args, base),
+        }
+    }
+
+    /// The script a shell is given on its command line (`sh -c`, `cmd /c`,
+    /// `powershell -Command`): a move verb in it is an unknown move. Returns
+    /// where the script starts. An encoded PowerShell command cannot be read: it
+    /// is a blind spot, and an unknown move only when a move word shows elsewhere.
+    fn announce_script(&mut self, name: &str, args: &[Word]) -> usize {
+        let (stop, encoded) = script_start(name, args);
+        let script = &args[stop..];
+        self.moves |= script.iter().any(|w| w.dynamic || mentions_move(&w.text));
+        if script.iter().any(|w| !w.dynamic && mentions_move(&w.text)) {
+            self.unknown_move(name);
+        }
+        if encoded {
+            self.moves = true;
+            let all: String = self.lexer.c.iter().collect();
+            if mentions_move(&all) {
+                self.unknown_move(name);
+            }
+        }
+        stop
+    }
+
+    /// Arguments, or the text piped in, that are a program text: a move verb in them is an unknown move.
+    fn opaque_arguments(&mut self, name: &str, args: &[Word]) {
+        if args.iter().any(|w| !w.dynamic && mentions_move(&w.text)) || mentions_move(&self.upstream) {
+            self.unknown_move(name);
+        }
+    }
+
+    /// A shell or interpreter with no script file of its own reads its program
+    /// from its input (a here-string, the stages before it in a pipeline) or
+    /// from a process substitution; `source` and `.` read a file, which may be one.
+    fn announce_fed(&mut self, name: &str, args: &[Word]) {
+        let shell = matches!(name, "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell");
+        if !(shell || INTERPRETERS.contains(&name) || matches!(name, "source" | ".")) {
+            return;
+        }
+        let process = args.iter().any(|w| w.process.as_deref().is_some_and(mentions_move));
+        let bare = (shell || INTERPRETERS.contains(&name)) && args.iter().all(|w| !w.dynamic && w.text.starts_with('-'));
+        if process || (bare && (mentions_move(&self.upstream) || mentions_move(&self.input_text))) {
+            self.unknown_move(name);
         }
     }
 
@@ -1985,6 +2957,9 @@ impl<'a> Parser<'a> {
             };
             self.non_read |= !self.role.read;
             self.moves |= self.role.moved;
+            if self.role.moved {
+                self.announce_mv("git", rest, &base);
+            }
             self.generic("git", rest, &base);
             self.role = Role::default();
             return;
@@ -2051,8 +3026,17 @@ impl<'a> Parser<'a> {
             }
             Some(w) if w.glob => None,
             Some(w) => {
-                let origin = if self.poisoned { None } else { self.cwd.as_deref() };
-                resolve(&w.text, origin, self.shell, self.exp)
+                // With CDPATH set, a relative name that does not start with `.` is searched in its folders.
+                let searched = !w.text.starts_with(['/', '\\', '.', '~'])
+                    && w.text.as_bytes().get(1) != Some(&b':')
+                    && (self.exp.cdpath || self.vars.cdpath);
+                if searched {
+                    self.poisoned = true;
+                    None
+                } else {
+                    let origin = if self.poisoned { None } else { self.cwd.as_deref() };
+                    resolve(&w.text, origin, self.shell, self.exp)
+                }
             }
         };
         match term {
@@ -2089,6 +3073,10 @@ impl<'a> Parser<'a> {
                 let target = p.path.first().or(p.positional.first());
                 self.cd(target, term);
             }
+            "popd" | "pop-location" => {
+                self.poisoned = true;
+                self.cwd = None;
+            }
             n if n.contains('-') || PS_ALIASES.contains(&n) => self.ps_cmdlet(n, args),
             n => self.native(n, args, &None),
         }
@@ -2103,11 +3091,13 @@ impl<'a> Parser<'a> {
             if w.dynamic {
                 self.poisoned = true;
                 p.unknown.push(w.clone());
+                p.ordered.push(w.clone());
                 continue;
             }
             let t = w.text.as_str();
             if t.len() < 2 || !t.starts_with('-') || !t.as_bytes()[1].is_ascii_alphabetic() {
                 p.positional.push(w.clone());
+                p.ordered.push(w.clone());
                 continue;
             }
             let (pname, inline) = match t[1..].split_once(':') {
@@ -2165,6 +3155,12 @@ impl<'a> Parser<'a> {
         self.non_read |= !self.role.read;
         self.moves |= self.role.moved;
         self.moves |= wrapped_command(name, args).is_some_and(|w| w.dynamic);
+        self.announce_ps(name, args);
+        if matches!(name, "invoke-expression" | "invoke-command") {
+            self.opaque_arguments(name, args);
+        } else if !self.announce_wrapped(name, args, &None) {
+            self.announce_unrecognised(name, args);
+        }
         self.ps_cmdlet_inner(name, args);
         self.role = Role::default();
     }
@@ -2240,6 +3236,8 @@ struct PsArgs {
     positional: Vec<Word>,
     /// Arguments with an unknown part, which name no path of their own.
     unknown: Vec<Word>,
+    /// Every word that is not a parameter or its value, unknown ones included, in order.
+    ordered: Vec<Word>,
     recurse: bool,
 }
 
@@ -2263,6 +3261,7 @@ mod tests {
             tmp: Some(r"C:\Users\u\AppData\Local\Temp".into()),
             tmpdir: None,
             userprofile: Some(r"C:\Users\u".into()),
+            cdpath: false,
         }
     }
 
@@ -2990,11 +3989,38 @@ mod tests {
         assert_eq!(zones("mktemp -d"), zone(TEMP, true));
         assert_eq!(zones("mktemp --directory"), zone(TEMP, true));
         assert_eq!(zones("mktemp -d -t"), zone(TEMP, true));
-        assert_eq!(zones("mktemp -d name.XXXX"), zone(TEMP, true));
+        assert_eq!(zones("mktemp -d -t name.XXXX"), zone(TEMP, true));
         assert_eq!(zones("mktemp -dq"), zone(TEMP, true));
         let with = Expansions { tmpdir: Some(r"C:\scratch".into()), ..exp() };
         assert_eq!(zones_in("mktemp -d", ShellKind::Bash, &with), zone(r"C:\scratch", true));
+        assert_eq!(zones_in("mktemp -d -t x.XXXX", ShellKind::Bash, &with), zone(r"C:\scratch", true));
         assert_eq!(zones_in("mktemp -d -p /tmp", ShellKind::Bash, &with), zone(TEMP, true));
+    }
+
+    #[test]
+    fn mktemp_d_with_a_template_and_no_dash_p_or_dash_t_makes_it_in_the_current_folder() {
+        assert_eq!(zones("mktemp -d name.XXXX"), zone(CWD, true));
+        assert_eq!(zones("cd /c/data && mktemp -d name.XXXX"), zone(r"C:\data", true));
+        assert_eq!(zones("mktemp -d out/name.XXXX"), zone(r"C:\work\out", true));
+        assert!(zones("cd $UNKNOWN && mktemp -d name.XXXX").is_empty());
+    }
+
+    #[test]
+    fn a_tmpdir_the_command_may_have_changed_names_no_generator_zone() {
+        for command in [
+            "TMPDIR=/c/hold mktemp -d",
+            "export TMPDIR=/c/hold; mktemp -d",
+            "TMPDIR+=/x; mktemp -d",
+            "read TMPDIR; mktemp -d",
+            "f() { TMPDIR=/c/hold; }; f; mktemp -d",
+            "printf -v TMPDIR %s /c/hold; mktemp -d",
+            "mktemp -d -t x.XXXX; TMPDIR=/c/hold",
+            "f() { :; }; mktemp -d",
+        ] {
+            assert!(zones(command).is_empty(), "{command}");
+        }
+        assert_eq!(zones("echo $TMPDIR; mktemp -d"), zone(TEMP, true));
+        assert_eq!(zones("mktemp -d \"${TMPDIR:-/tmp}/x.XXXX\""), zone(TEMP, true));
     }
 
     #[test]
@@ -3279,6 +4305,7 @@ mod tests {
         assert_eq!(zones("mktemp -d --tmpdir"), zone(TEMP, true));
         assert_eq!(zones("mktemp -d /c/data/x.XXXX"), zone(r"C:\data", true));
         assert_eq!(zones("mktemp -d -p out"), zone(r"C:\work\out", true));
+        assert_eq!(zones("mktemp -d -p /c/data x.XXXX"), zone(r"C:\data", true));
         assert!(zones("mktemp -d -p $UNKNOWN").is_empty());
         assert!(zones("mktemp -d $UNKNOWN").is_empty());
     }
@@ -3406,5 +4433,585 @@ mod tests {
             let sel = select_within(command, ShellKind::Bash, CWD, &exp(), None);
             assert_eq!(sel.candidates, candidates_within(command, ShellKind::Bash, CWD, &exp(), None), "{command}");
         }
+    }
+
+    fn announced(command: &str, shell: ShellKind) -> Vec<AnnouncedMove> {
+        select_within(command, shell, CWD, &exp(), None).announced
+    }
+
+    fn one(command: &str, shell: ShellKind) -> AnnouncedMove {
+        let mut all = announced(command, shell);
+        assert_eq!(all.len(), 1, "{command}: {all:?}");
+        all.remove(0)
+    }
+
+    fn at(p: &str) -> Endpoint {
+        Endpoint::Resolved(p.to_string())
+    }
+
+    fn below(folder: &str) -> Endpoint {
+        Endpoint::Prefix { folder: folder.to_string() }
+    }
+
+    fn unknown(command: &str, shell: ShellKind) {
+        let all = announced(command, shell);
+        assert!(!all.is_empty() && all.iter().all(|m| m.destination == Endpoint::Unknown), "{command}: {all:?}");
+    }
+
+    #[test]
+    fn mv_announces_its_sources_and_takes_the_last_operand_as_the_destination() {
+        let m = one("mv a b /c/dest", ShellKind::Bash);
+        assert_eq!(m.verb, "mv");
+        assert_eq!(m.sources, vec![at(r"C:\work\a"), at(r"C:\work\b")]);
+        assert_eq!(m.destination, at(r"C:\dest"));
+    }
+
+    #[test]
+    fn mv_with_a_target_directory_takes_every_operand_as_a_source() {
+        for command in ["mv -t /c/dest a b", "mv --target-directory=/c/dest a b", "mv --target-directory /c/dest a b", "mv -vt /c/dest a b", "mv a b -t/c/dest"] {
+            let m = one(command, ShellKind::Bash);
+            assert_eq!(m.sources, vec![at(r"C:\work\a"), at(r"C:\work\b")], "{command}");
+            assert_eq!(m.destination, at(r"C:\dest"), "{command}");
+        }
+    }
+
+    #[test]
+    fn mv_with_no_target_directory_and_options_keeps_the_last_operand_as_destination() {
+        let m = one("mv -fT -- -a /c/dest", ShellKind::Bash);
+        assert_eq!(m.sources, vec![at(r"C:\work\-a")]);
+        assert_eq!(m.destination, at(r"C:\dest"));
+    }
+
+    #[test]
+    fn a_move_with_a_single_operand_or_a_target_option_without_value_has_an_unknown_destination() {
+        for command in ["mv a", "mv a -t"] {
+            assert_eq!(one(command, ShellKind::Bash).destination, Endpoint::Unknown, "{command}");
+        }
+    }
+
+    #[test]
+    fn git_mv_resolves_against_the_folder_dash_c_names() {
+        let m = one("git -C /c/repo mv a b", ShellKind::Bash);
+        assert_eq!(m.verb, "git mv");
+        assert_eq!(m.sources, vec![at(r"C:\repo\a")]);
+        assert_eq!(m.destination, at(r"C:\repo\b"));
+        assert!(announced("git status", ShellKind::Bash).is_empty());
+    }
+
+    #[test]
+    fn windows_move_ignores_its_switches() {
+        let m = one("move /Y /-Y C:/a/f.txt D:/b", ShellKind::Bash);
+        assert_eq!(m.sources, vec![at(r"C:\a\f.txt")]);
+        assert_eq!(m.destination, at(r"D:\b"));
+    }
+
+    #[test]
+    fn ren_stays_in_the_folder_of_its_source_when_given_a_plain_name() {
+        let m = one("ren a b", ShellKind::Bash);
+        assert_eq!(m.sources, vec![at(r"C:\work\a")]);
+        assert_eq!(m.destination, Endpoint::SameParentRename);
+        assert_eq!(one("ren a ../b", ShellKind::Bash).destination, Endpoint::Unknown);
+        assert_eq!(one("ren a $n", ShellKind::Bash).destination, Endpoint::Unknown);
+    }
+
+    #[test]
+    fn the_util_linux_rename_is_an_unknown_move() {
+        unknown("rename a b", ShellKind::Bash);
+        unknown("rename 's/a/b/' *.txt", ShellKind::Bash);
+    }
+
+    #[test]
+    fn move_item_names_its_path_and_destination_whatever_the_form() {
+        for command in [
+            r"Move-Item -Path a -Destination C:\dest",
+            r"Move-Item -LiteralPath a -Destination C:\dest",
+            r"Move-Item a C:\dest",
+            r"mv -Destination C:\dest a",
+            r"mi -Path a C:\dest",
+            r"move a C:\dest",
+        ] {
+            let m = one(command, ShellKind::PowerShell);
+            assert_eq!(m.sources, vec![at(r"C:\work\a")], "{command}");
+            assert_eq!(m.destination, at(r"C:\dest"), "{command}");
+        }
+        let m = one(r"Move-Item a,b C:\dest", ShellKind::PowerShell);
+        assert_eq!(m.sources, vec![at(r"C:\work\a"), at(r"C:\work\b")]);
+    }
+
+    #[test]
+    fn rename_item_with_a_new_name_stays_in_the_folder_of_its_source() {
+        for command in ["Rename-Item -Path a -NewName b", "Rename-Item a b", "ren a b", "rni -Path a -NewName $n", "Rename-Item $f ($f.Name + 'x')"] {
+            let m = one(command, ShellKind::PowerShell);
+            assert_eq!(m.destination, Endpoint::SameParentRename, "{command}");
+        }
+        assert_eq!(one("Rename-Item -Path a -NewName b", ShellKind::PowerShell).sources, vec![at(r"C:\work\a")]);
+        assert_eq!(one("Rename-Item -Path a", ShellKind::PowerShell).destination, Endpoint::Unknown);
+    }
+
+    #[test]
+    fn robocopy_announces_a_move_only_with_mov_or_move_and_not_with_a_deletion_switch() {
+        for command in [r"robocopy C:\a C:\b /MOV", r"robocopy C:\a C:\b *.txt /move /E"] {
+            let m = one(command, ShellKind::PowerShell);
+            assert_eq!(m.sources, vec![at(r"C:\a")], "{command}");
+            assert_eq!(m.destination, at(r"C:\b"), "{command}");
+        }
+        for command in [r"robocopy C:\a C:\b", r"robocopy C:\a C:\b /MIR /MOV", r"robocopy C:\a C:\b /PURGE /MOVE"] {
+            assert!(announced(command, ShellKind::PowerShell).is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_glob_is_its_static_folder_and_lies_below_it() {
+        let m = one("mv /c/src/*.tmp /c/dest/x*", ShellKind::Bash);
+        assert_eq!(m.sources, vec![below(r"C:\src")]);
+        assert_eq!(m.destination, below(r"C:\dest"));
+        assert_eq!(one("mv *.tmp /c/dest", ShellKind::Bash).sources, vec![below(CWD)]);
+    }
+
+    #[test]
+    fn a_dotdot_after_a_glob_or_a_dynamic_part_makes_the_word_unknown() {
+        for command in [
+            "mv /c/hold/*/../../x /c/dest",
+            "mv a /c/free/*/../../hold/",
+            "mv a \"/c/free/$(echo s)/../../hold/\"",
+            "mv a /c/free/$s/../hold",
+            "mv a /c/free/x*/..",
+        ] {
+            let m = one(command, ShellKind::Bash);
+            assert!(m.sources.contains(&Endpoint::Unknown) || m.destination == Endpoint::Unknown, "{command}: {m:?}");
+        }
+        assert_eq!(one("mv a /c/free/../hold/$s", ShellKind::Bash).destination, below(r"C:\hold"));
+    }
+
+    #[test]
+    fn a_dynamic_word_is_known_down_to_its_static_folder() {
+        let m = one("mv a /c/dest/$name", ShellKind::Bash);
+        assert_eq!(m.destination, below(r"C:\dest"));
+        assert_eq!(one("mv a $dest", ShellKind::Bash).destination, Endpoint::Unknown);
+        assert_eq!(one("mv $src /c/dest", ShellKind::Bash).sources, vec![Endpoint::Unknown]);
+        let ps = one(r"Move-Item a -Destination (Join-Path C:\dest $n)", ShellKind::PowerShell);
+        assert_eq!(ps.destination, below(r"C:\dest"));
+    }
+
+    #[test]
+    fn a_paths_of_a_form_moira_does_not_resolve_is_unknown() {
+        for command in ["mv a /usr/local/bin", r"mv a \\server\share\x", "mv a ../../../../x"] {
+            assert_eq!(one(command, ShellKind::Bash).destination, Endpoint::Unknown, "{command}");
+        }
+    }
+
+    #[test]
+    fn only_mv_dash_t_reads_a_rename_through_the_same_variable_as_staying_in_its_folder() {
+        for command in [r#"mv -T "$f.tmp" "$f""#, r#"mv -T "$f" "$f.bak""#, r#"mv --no-t "${f}.tmp" "${f}""#] {
+            assert_eq!(one(command, ShellKind::Bash).destination, Endpoint::SameParentRename, "{command}");
+        }
+    }
+
+    #[test]
+    fn without_dash_t_the_destination_may_be_a_folder_the_source_goes_into() {
+        for command in [r#"mv "$f.tmp" "$f""#, r#"mv "$f" "$f.bak""#, r#"mv "${f}.tmp" "${f}""#, r#"git mv "$f.tmp" "$f""#, r#"mv "$f.tmp" "$g""#, r#"mv "$f/x" "$f""#, r#"mv "$f.." "$f""#] {
+            assert_eq!(one(command, ShellKind::Bash).destination, Endpoint::Unknown, "{command}");
+        }
+        assert_eq!(one(r#"mv "/c/o/$f.tmp" "/c/o/$f""#, ShellKind::Bash).destination, below(r"C:\o"));
+        for command in [r#"Move-Item "$f.tmp" "$f""#, r#"mv "$f.tmp" "$f""#] {
+            assert_eq!(one(command, ShellKind::PowerShell).destination, Endpoint::Unknown, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_mv_option_that_abbreviates_the_target_directory_names_it() {
+        for command in ["mv --target /c/dest a b", "mv --t /c/dest a b", "mv --target=/c/dest a b", "mv --target-dir /c/dest a b"] {
+            let m = one(command, ShellKind::Bash);
+            assert_eq!(m.destination, at(r"C:\dest"), "{command}");
+            assert_eq!(m.sources, vec![at(r"C:\work\a"), at(r"C:\work\b")], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_mv_option_the_reader_does_not_know_makes_the_destination_unknown() {
+        for command in ["mv --nonsense a /c/dest", "mv --zz=1 a /c/dest"] {
+            assert_eq!(one(command, ShellKind::Bash).destination, Endpoint::Unknown, "{command}");
+        }
+        for command in ["mv --verbose a /c/dest", "mv --force --backup=numbered a /c/dest", "mv --suffix .bak a /c/dest", "mv --no-clobber a /c/dest"] {
+            assert_eq!(one(command, ShellKind::Bash).destination, at(r"C:\dest"), "{command}");
+        }
+        assert_eq!(one("git mv --dry-run a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("git mv --odd a /c/dest", ShellKind::Bash).destination, Endpoint::Unknown);
+    }
+
+    #[test]
+    fn a_destination_behind_a_mktemp_variable_or_substitution_is_unknown() {
+        for command in [
+            r#"d=$(mktemp -d -p /c/z); mv x "$d/y""#,
+            r#"d=`mktemp -d -p /c/z`; mv x "$d/y""#,
+            r#"export d=$(mktemp -d -p /c/z) && mv x ${d}/y"#,
+            r#"mv x "$(mktemp -d -p /c/z)/y""#,
+            r#"d=$(mktemp -d); mv x "$d""#,
+            r#"d=$(mktemp -d); printf -v d %s /c/hold; mv x "$d/""#,
+            r#"d=$(mktemp -d -p /c/z); d+=/../held; mv x "$d/""#,
+        ] {
+            unknown(command, ShellKind::Bash);
+        }
+    }
+
+    #[test]
+    fn a_move_verb_inside_a_script_text_is_announced_with_an_unknown_destination() {
+        for (command, shell) in [
+            ("sh -c 'mv a b'", ShellKind::Bash),
+            ("bash -lc \"cd x && mv a b\"", ShellKind::Bash),
+            ("cmd /c move a b", ShellKind::Bash),
+            ("powershell -Command \"Move-Item a b\"", ShellKind::PowerShell),
+        ] {
+            let m = one(command, shell);
+            assert_eq!((m.sources, m.destination), (Vec::new(), Endpoint::Unknown), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_blind_command_announces_nothing() {
+        for command in [
+            "$cmd a b",
+            "python -c 'import shutil; shutil.move(1, 2)'",
+            "bash script.sh",
+            "echo mv a b",
+            "git commit -m 'mv a b'",
+            "cat <<EOF\nmv a b\nEOF",
+            "mkdir out",
+            "command -v mv",
+            "which mv",
+            "grep mv notes.txt",
+        ] {
+            assert!(announced(command, ShellKind::Bash).is_empty(), "{command}");
+        }
+        assert!(moves("[IO.Directory]::Move('a', 'b')", ShellKind::PowerShell));
+        assert!(moves("([IO.FileInfo]'a').MoveTo('b')", ShellKind::PowerShell));
+        // The backstop gives a move word nothing else announced an unknown destination.
+        unknown("[IO.Directory]::Move('a', 'b')", ShellKind::PowerShell);
+        unknown("python -c \"import os; os.system('mv a b')\"", ShellKind::Bash);
+    }
+
+    #[test]
+    fn a_move_word_in_the_raw_text_that_nothing_announced_is_an_unknown_move() {
+        for (command, shell) in [
+            ("wsl --script \"MOVE-ITEM x y\"", ShellKind::Bash),
+            ("true && [IO.File]::MoveFile('a', 'b')", ShellKind::PowerShell),
+            ("tool 'x'.MoveTo('y')", ShellKind::PowerShell),
+            ("FOO=1 wsl -e 'mv.exe a b' h", ShellKind::Bash),
+            ("echo ok; wsl \"robocopy a b /MOVE\"", ShellKind::Bash),
+        ] {
+            let all = announced(command, shell);
+            assert!(all.iter().any(|m| m.destination == Endpoint::Unknown), "{command}: {all:?}");
+        }
+    }
+
+    #[test]
+    fn a_move_word_in_free_text_a_comment_or_a_document_for_a_command_that_runs_nothing_is_no_move() {
+        for command in [
+            "notes-cli store \"a note that says mv a b\"",
+            "tool --script \"MOVE-ITEM x y\"",
+            "FOO=1 curl -d 'mv.exe a b' h",
+            "echo ok; tool \"robocopy a b /MOVE\"",
+            "git commit -m \"mv a b\"",
+            "git tag -a v1 -m 'mv x'",
+            "git log --oneline mv",
+            "echo \"mv a b\"; echo mv",
+            "printf '%s' 'mv a b'",
+            "grep -rn \"MoveFile|mv\" src",
+            "rg 'Move-Item' docs",
+            "gh pr create --title 'mv' --body 'we use mv here'",
+            "# mv a b\nls",
+            "cat <<EOF\nmv a b\nEOF",
+            "mkdir mv && touch mv/mv",
+            "command -v mv",
+            "robocopy a b /MIR /MOV",
+            "ls mv-notes mv.sh x.mv",
+            "ls /c/mvp /c/summary",
+        ] {
+            assert!(announced(command, ShellKind::Bash).iter().all(|m| m.destination != Endpoint::Unknown || m.verb != "unlisted move word"), "{command}");
+        }
+        assert!(announced("mv a /c/d", ShellKind::Bash).iter().all(|m| m.verb == "mv"));
+        assert!(announced("mv a /c/d && mv b /c/d", ShellKind::Bash).iter().all(|m| m.verb == "mv"));
+        assert!(announced("git mv a b; /usr/bin/mv c d; mv.exe e f", ShellKind::Bash).iter().all(|m| m.verb != "unlisted move word"));
+        assert!(announced("Move-Item a b; mi c d", ShellKind::PowerShell).iter().all(|m| m.verb != "unlisted move word"));
+    }
+
+    #[test]
+    fn a_move_verb_in_any_opaque_text_is_an_unknown_move_like_sh_dash_c() {
+        for (command, shell) in [
+            ("eval \"mv a b\"", ShellKind::Bash),
+            ("eval 'git mv a b'", ShellKind::Bash),
+            ("bash <<EOF\nmv a b\nEOF", ShellKind::Bash),
+            ("python <<EOF\nos.system('mv a b')\nEOF", ShellKind::Bash),
+            ("iex 'mv a b'", ShellKind::PowerShell),
+            ("Invoke-Expression 'Move-Item a b'", ShellKind::PowerShell),
+            ("& { Move-Item a b }", ShellKind::PowerShell),
+            ("Get-ChildItem | % { Move-Item $_ b }", ShellKind::PowerShell),
+            ("Measure-Command { Move-Item a b }", ShellKind::PowerShell),
+            ("foreach ($f in @('a')) { Move-Item \"${f}put\" \"$f\" }", ShellKind::PowerShell),
+        ] {
+            unknown(command, shell);
+        }
+        assert!(announced("eval \"echo hi\"", ShellKind::Bash).is_empty());
+        assert!(announced("Measure-Command { Get-Date }", ShellKind::PowerShell).is_empty());
+    }
+
+    #[test]
+    fn a_move_run_by_a_wrapper_is_announced_with_the_wrapper_operands() {
+        let m = one("find . -name '*.tmp' -exec mv {} /c/dest \\;", ShellKind::Bash);
+        assert_eq!(m.destination, at(r"C:\dest"));
+        let m = one("ls | xargs mv -t /c/dest", ShellKind::Bash);
+        assert_eq!(m.destination, at(r"C:\dest"));
+        assert_eq!(one("timeout 5 mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("sudo mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("stdbuf -o0 mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("winpty mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("nice -n5 mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("nice timeout 5 mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("xargs mv", ShellKind::Bash).destination, Endpoint::Unknown);
+        assert_eq!(one("Start-Process mv", ShellKind::PowerShell).destination, Endpoint::Unknown);
+    }
+
+    #[test]
+    fn a_wrapper_option_the_reader_does_not_know_makes_the_move_unknown() {
+        for command in [
+            "nice --adjustment 5 mv a /c/dest",
+            "timeout --signal KILL 5 mv a /c/dest",
+            "timeout --kill-after 1 5 mv a /c/dest",
+            "env --unset X --zz mv a /c/dest",
+            "xargs --max-args 1 mv -t /c/dest",
+            "nice --zz mv a /c/dest",
+        ] {
+            unknown(command, ShellKind::Bash);
+        }
+        assert_eq!(one("exec -a foo mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("env --unset X mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("timeout --signal=KILL 5 mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+        assert_eq!(one("timeout --foreground 5 mv a /c/dest", ShellKind::Bash).destination, at(r"C:\dest"));
+    }
+
+    #[test]
+    fn env_dash_c_and_find_execdir_run_the_move_from_a_folder_the_text_does_not_give() {
+        for command in [
+            "env -C /c/hold mv /c/data .",
+            "env --chdir=/c/hold mv /c/data .",
+            "find /c/p -name data -execdir mv {} ../../area/hold/ \\;",
+            "find /c/p -name data -okdir mv {} ../held \\;",
+        ] {
+            unknown(command, ShellKind::Bash);
+        }
+        let m = one("env -C /c/hold mv /c/data /c/dest", ShellKind::Bash);
+        assert_eq!(m.destination, at(r"C:\dest"));
+        assert_eq!(m.sources, vec![at(r"C:\data")]);
+    }
+
+    #[test]
+    fn env_dash_s_is_an_opaque_script_like_sh_dash_c() {
+        unknown("env -S 'mv /c/data /c/hold/'", ShellKind::Bash);
+        unknown("env --split-string='mv /c/data /c/hold/'", ShellKind::Bash);
+        assert!(announced("env -S 'echo hi'", ShellKind::Bash).is_empty());
+    }
+
+    #[test]
+    fn a_move_verb_given_to_a_command_the_reader_does_not_know_is_an_unknown_move() {
+        for command in [
+            "busybox mv /c/data /c/hold/",
+            "parallel mv ::: /c/data ::: /c/hold/",
+            "docker run img mv a b",
+            "foo mv a /c/hold/",
+            "foo mv.exe a /c/hold/",
+            "foo Move-Item a /c/hold/",
+            "foo robocopy a /c/hold/ /MOV",
+        ] {
+            unknown(command, ShellKind::Bash);
+        }
+        for command in [
+            "cat mv",
+            "ls mv",
+            "echo mv",
+            "git log mv",
+            "mkdir mv",
+            "cargo build",
+            "bun x.ts move a b",
+            "ssh host mv a b",
+            "gh repo rename x",
+            "foo ren a b",
+            "foo rename a b",
+            "foo mi a b",
+            "foo rni a b",
+            "foo robocopy a b",
+        ] {
+            assert!(announced(command, ShellKind::Bash).is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn popd_cdpath_and_home_make_what_follows_unknown() {
+        for command in [
+            "pushd /c/h && pushd /c/p && popd && mv /c/data .",
+            "CDPATH=/c/area; cd hold && mv /c/data .",
+            "export CDPATH=/c/area; cd hold; mv /c/data .",
+            "HOME=/c/hold; mv /c/data ~/",
+        ] {
+            unknown(command, ShellKind::Bash);
+        }
+        assert_eq!(one("CDPATH=/c/area; cd ./hold && mv /c/data .", ShellKind::Bash).destination, at(r"C:\work\hold"));
+        assert_eq!(one("HOME=/c/hold; mv /c/data \"$HOME/\"", ShellKind::Bash).destination, at(r"C:\hold"));
+        let mut e = exp();
+        e.cdpath = true;
+        let sel = select_within("cd hold && mv /c/data .", ShellKind::Bash, CWD, &e, None);
+        assert_eq!(sel.announced[0].destination, Endpoint::Unknown);
+        let sel = select_within("cd /c/hold && mv /c/data .", ShellKind::Bash, CWD, &e, None);
+        assert_eq!(sel.announced[0].destination, at(r"C:\hold"));
+    }
+
+    #[test]
+    fn a_shell_script_behind_a_wrapper_or_an_unknown_command_is_an_unknown_move() {
+        for command in [
+            "timeout 5 sh -c 'mv a /c/hold/'",
+            "echo a | xargs -I@ sh -c 'mv @ /c/hold/'",
+            "find . -name x -exec sh -c 'mv \"$1\" /c/hold/' _ {} \\;",
+            "sudo -u x bash -lc 'mv a /c/hold/'",
+            "chrt 5 bash -c 'mv a /c/hold/'",
+            "wsl sh -c 'mv a /c/hold/'",
+            "cmd //c \"move a /c/hold\"",
+            "cmd //k \"move a b\"",
+            "cmd //r \"move a b\"",
+        ] {
+            unknown(command, ShellKind::Bash);
+        }
+        assert!(announced("wsl sh -c 'echo hi'", ShellKind::Bash).is_empty());
+        assert!(announced("gh pr create --body 'we use mv here'", ShellKind::Bash).is_empty());
+        assert!(announced("foo --title 'move the files'", ShellKind::Bash).is_empty());
+    }
+
+    #[test]
+    fn a_program_read_from_a_here_string_a_pipeline_or_a_process_substitution_is_an_unknown_move() {
+        for command in [
+            "bash <<< \"mv a /c/hold/\"",
+            "echo \"mv a /c/hold/\" | bash",
+            "printf '%s' 'mv a b' | sh -s",
+            "echo 'mv a b' | cat | python -",
+            "cat <<EOF | bash\nmv a b\nEOF",
+            "source <(echo \"mv a b\")",
+            ". <(echo \"mv a b\")",
+            "bash <(echo \"mv a b\")",
+        ] {
+            unknown(command, ShellKind::Bash);
+        }
+        for command in ["echo \"mv a b\" | cat", "echo \"mv a b\" | bash script.sh", "bash <<< \"echo hi\"", "diff <(ls) <(ls -a)", "echo mv > notes.txt"] {
+            assert!(announced(command, ShellKind::Bash).is_empty(), "{command}");
+        }
+        unknown("'Move-Item a b' | iex", ShellKind::PowerShell);
+        unknown("\"Move-Item a b\" | Invoke-Expression", ShellKind::PowerShell);
+    }
+
+    #[test]
+    fn move_item_alone_goes_to_the_current_folder_and_after_a_pipe_it_may_take_its_destination_from_the_input() {
+        let m = one(r"Move-Item C:\d\data", ShellKind::PowerShell);
+        assert_eq!((m.sources, m.destination), (vec![at(r"C:\d\data")], at(CWD)));
+        assert_eq!(one(r"Move-Item -Path C:\d\data", ShellKind::PowerShell).destination, at(CWD));
+        assert_eq!(one(r"cd C:\hold; mi C:\d\data", ShellKind::PowerShell).destination, at(r"C:\hold"));
+        assert_eq!(one(r"cd $x; Move-Item C:\d\data", ShellKind::PowerShell).destination, Endpoint::Unknown);
+        assert_eq!(one(r"Get-Item C:\d\data | Move-Item", ShellKind::PowerShell).destination, Endpoint::Unknown);
+        assert_eq!(one(r"Get-Item x | Move-Item C:\d\data", ShellKind::PowerShell).destination, Endpoint::Unknown);
+        assert_eq!(one(r"Move-Item C:\d\data | Out-Null", ShellKind::PowerShell).destination, at(CWD));
+        assert_eq!(one(r"Get-Item x | Move-Item -Destination C:\hold", ShellKind::PowerShell).destination, at(r"C:\hold"));
+        assert_eq!(one(r"Move-Item C:\d\data C:\hold", ShellKind::PowerShell).destination, at(r"C:\hold"));
+        assert_eq!(one(r"Rename-Item C:\d\data -NewName x", ShellKind::PowerShell).destination, Endpoint::SameParentRename);
+        assert_eq!(one(r"Move-Item @p", ShellKind::PowerShell).destination, Endpoint::Unknown);
+    }
+
+    #[test]
+    fn powershell_takes_any_unambiguous_prefix_of_its_script_parameters() {
+        for command in [
+            "powershell -Comm \"Move-Item a b\"",
+            "pwsh -c \"Move-Item a b\"",
+            "pwsh -CommandWithArgs \"Move-Item a b\"",
+            "pwsh -fi x.ps1 -Command \"Move-Item a b\"",
+            "Start-Process pwsh -ArgumentList '-Command', 'Move-Item a b' -Wait",
+            "Start-Process cmd -ArgumentList '/c move a b'",
+        ] {
+            unknown(command, ShellKind::PowerShell);
+        }
+        assert!(announced("pwsh -enc QQBCAEMA", ShellKind::PowerShell).is_empty());
+        assert!(moves("pwsh -enc QQBCAEMA", ShellKind::PowerShell));
+        assert!(moves("powershell -e QQBCAEMA", ShellKind::PowerShell));
+        let all = announced("Move-Item a b; pwsh -enc QQBCAEMA", ShellKind::PowerShell);
+        assert!(all.iter().any(|m| m.verb == "pwsh" && m.destination == Endpoint::Unknown), "{all:?}");
+        assert!(announced("pwsh -ExecutionPolicy Bypass -File x.ps1", ShellKind::PowerShell).is_empty());
+    }
+
+    #[test]
+    fn pushd_without_a_folder_or_with_a_stack_index_and_the_pops_leave_the_folder_unknown() {
+        for command in [
+            "pushd /c/a && pushd /c/b && pushd +1 && mv /c/data .",
+            "pushd /c/a && pushd /c/b && pushd && mv /c/data .",
+            "pushd /c/a && pushd -1 && mv /c/data .",
+        ] {
+            assert_eq!(announced(command, ShellKind::Bash).last().unwrap().destination, Endpoint::Unknown, "{command}");
+        }
+        assert_eq!(one("pushd /c/a && mv /c/data .", ShellKind::Bash).destination, at(r"C:\a"));
+        for command in ["Push-Location C:\\a; Pop-Location; Move-Item C:\\data .", "pushd C:\\a; popd; Move-Item C:\\data ."] {
+            assert_eq!(one(command, ShellKind::PowerShell).destination, Endpoint::Unknown, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_splatted_argument_makes_a_powershell_move_unknown() {
+        unknown("$p = @{Path='C:\\d'; Destination='C:\\h'}; Move-Item @p", ShellKind::PowerShell);
+        unknown(r"Move-Item C:\data @p", ShellKind::PowerShell);
+    }
+
+    #[test]
+    fn a_relative_path_with_no_known_working_folder_is_unknown() {
+        let sel = select_within("mv a /c/dest; mv /c/x b", ShellKind::Bash, "C:\\work\\w\u{200b}", &exp(), None);
+        assert_eq!(sel.announced[0].sources, vec![Endpoint::Unknown]);
+        assert_eq!(sel.announced[0].destination, at(r"C:\dest"));
+        assert_eq!(sel.announced[1].destination, Endpoint::Unknown);
+    }
+
+    #[test]
+    fn a_function_definition_makes_relative_paths_and_the_temporary_folder_unknown() {
+        let sel = select_within("f() { cd /c/hold; }; f; mv /c/data .", ShellKind::Bash, CWD, &exp(), None);
+        assert_eq!(sel.announced[0].destination, Endpoint::Unknown);
+        let sel = select_within("f() { cd /c/hold; }; f; mktemp -d", ShellKind::Bash, CWD, &exp(), None);
+        assert!(sel.zones.is_empty());
+    }
+
+    #[test]
+    fn every_move_of_a_chain_or_a_substitution_is_announced_in_order() {
+        let all = announced("mv a /c/d1 && (cd x; mv b /c/d2) ; echo $(mv c /c/d3)", ShellKind::Bash);
+        let dests: Vec<Endpoint> = all.iter().map(|m| m.destination.clone()).collect();
+        assert_eq!(dests, vec![at(r"C:\d1"), at(r"C:\d2"), at(r"C:\d3")]);
+        assert_eq!(all[1].sources, vec![at(r"C:\work\x\b")]);
+    }
+
+    #[test]
+    fn moves_past_the_bound_are_one_more_announced_move_with_an_unknown_destination() {
+        let command = "mv a /c/d;".repeat(MAX_ANNOUNCED + 6);
+        let all = announced(&command, ShellKind::Bash);
+        assert_eq!(all.len(), MAX_ANNOUNCED + 1);
+        assert_eq!(all[MAX_ANNOUNCED].destination, Endpoint::Unknown);
+        assert_eq!(all[0].destination, at(r"C:\d"));
+    }
+
+    #[test]
+    fn a_move_in_text_the_reader_did_not_reach_is_announced_with_an_unknown_destination() {
+        let files: String = (0..80).map(|n| format!("touch f{n}; ")).collect();
+        let blind = announced(&format!("{files} echo done"), ShellKind::Bash);
+        assert!(blind.is_empty(), "{blind:?}");
+        let cut = announced(&format!("{files} mv a /c/dest"), ShellKind::Bash);
+        assert_eq!(cut.len(), 1, "{cut:?}");
+        assert_eq!(cut[0].destination, Endpoint::Unknown);
+        let long = format!("echo {}; mv a /c/dest", "x".repeat(MAX_COMMAND));
+        assert_eq!(announced(&long, ShellKind::Bash).len(), 1);
+    }
+
+    #[test]
+    fn a_move_in_a_substitution_too_long_to_be_read_is_announced_with_an_unknown_destination() {
+        let command = format!("echo $(echo {}; mv a b)", "x".repeat(MAX_SUB_TEXT + 10));
+        let all = announced(&command, ShellKind::Bash);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].destination, Endpoint::Unknown);
     }
 }

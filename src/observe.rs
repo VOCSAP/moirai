@@ -1,11 +1,14 @@
 //! `moira hook <event>`: the observer. It reads the hook payload on stdin and
 //! keeps the windows of the file-writing tools and of the shell tools in the
-//! windows database. It
-//! never refuses a call and writes nothing on stdout: Claude Code reads a
-//! non-zero exit code or output as a decision, so a failure is one line on
-//! stderr and the exit code stays 0. The main database is written only by a
-//! Post that closed its window and measured a change on the disk itself: the
-//! payload is forgeable from a tool call, so an event never stands for a change.
+//! windows database. It writes nothing on stdout and refuses a call in one
+//! case only: a PreToolUse of a shell call that announces a move whose rights
+//! it cannot revoke, because a mark cannot be written or because the
+//! destination cannot be read while a right could be affected (exit code 2,
+//! the reason on stderr). Claude Code reads any other non-zero exit
+//! code or output as a decision, so every other failure is one line on stderr
+//! and the exit code stays 0. The main database is written by a Post that
+//! closed its window and measured a change on the disk itself, the payload
+//! being forgeable from a tool call, and by that Pre for its marks.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -26,6 +29,7 @@ use crate::paths::Dirs;
 use crate::protect::ProtectSet;
 use crate::guards;
 use crate::registry::{Journal, Observation, Origin, Registry, Renewal, Right};
+use crate::revoke::{self, Plan};
 use crate::scope::{self, GitProgram};
 use crate::windows::{self, Inventory, NewWindow, Post, State, Window, WindowStore};
 
@@ -41,6 +45,9 @@ const EVENTS: [&str; 8] = [
 ];
 
 const WRITE_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// The exit code with which a PreToolUse hook blocks the tool call.
+const BLOCK_EXIT: u8 = 2;
 
 /// What the Pre and the Post of one shell call may spend together on candidates
 /// and folder readings.
@@ -151,7 +158,8 @@ pub fn run(ctx: &Context, event: &str) -> Result<String, Failure> {
     match read_stdin().and_then(|input| handle(ctx, event, &input)) {
         Ok(()) => Ok(String::new()),
         Err(e) => Err(Failure {
-            code: 0,
+            // Exit code 2 with the reason on stderr is how a PreToolUse hook blocks the call.
+            code: if e.code() == Code::Blocked { BLOCK_EXIT } else { 0 },
             stdout: String::new(),
             stderr: format!("moira hook: {}\n", escape(&e.to_string())),
         }),
@@ -185,10 +193,12 @@ pub fn handle(ctx: &Context, event: &str, input: &[u8]) -> Result<(), MoiraError
     if p.hook_event_name.as_deref().is_some_and(|name| name != event) {
         return Err(rejected("the payload names another event than the command line"));
     }
+    // Revocation comes first: nothing the payload gets wrong may let a move through unmarked.
+    let selection = if event == "PreToolUse" { revoke_before(ctx, &p, started)? } else { None };
     let session = scope::payload_session(bounded("session_id", p.session_id.as_deref().unwrap_or_default())?)?;
     let now = ctx.now;
     match event {
-        "PreToolUse" => open(ctx, &p, &session, started),
+        "PreToolUse" => open(ctx, &p, &session, started, selection),
         "PostToolUse" | "PostToolUseFailure" => {
             let (true, Some(id)) = (writes(&p) || shell_of(&p).is_some(), p.tool_use_id.as_deref()) else { return Ok(()) };
             let id = bounded("tool_use_id", id)?;
@@ -312,10 +322,17 @@ fn expansions(env: &Env) -> Expansions {
         tmp: get("TMP"),
         tmpdir: get("TMPDIR"),
         userprofile: get("USERPROFILE"),
+        cdpath: env.get("CDPATH").is_some(),
     }
 }
 
-fn open(ctx: &Context, p: &Payload, session: &str, started: Instant) -> Result<(), MoiraError> {
+fn open(
+    ctx: &Context,
+    p: &Payload,
+    session: &str,
+    started: Instant,
+    selection: Option<candidates::Selection>,
+) -> Result<(), MoiraError> {
     let shell = shell_of(p);
     if !writes(p) && shell.is_none() {
         return Ok(());
@@ -329,10 +346,15 @@ fn open(ctx: &Context, p: &Payload, session: &str, started: Instant) -> Result<(
     if !dirs.db_dir.is_dir() {
         return Err(MoiraError::new(Code::Db, "no moira data folder yet: nothing is recorded"));
     }
+    let budget = Budget::new(ctx.fault.as_deref(), started, 0);
+    let base = path::normalize(cwd, Path::new(r"C:\")).ok();
     let (snapshot, inventories) = match shell {
-        Some(kind) => match shell_snapshot(ctx, p, kind, cwd, started)? {
-            Some(pre) => (Some(pre.snapshot), pre.inventories),
-            None => (None, Vec::new()),
+        Some(_) => match (&selection, &base) {
+            (Some(selection), Some(base)) => match shell_snapshot(ctx, p, selection, base, &budget, started)? {
+                Some(pre) => (Some(pre.snapshot), pre.inventories),
+                None => (None, Vec::new()),
+            },
+            _ => (None, Vec::new()),
         },
         None => (
             Some(
@@ -364,6 +386,56 @@ struct ShellPre {
     inventories: Vec<Inventory>,
 }
 
+/// The first thing a PreToolUse does with a shell call: reads its command,
+/// whatever the working folder, and revokes what a move it announces would
+/// reach. Returns what the command selects, for the window.
+fn revoke_before(ctx: &Context, p: &Payload, started: Instant) -> Result<Option<candidates::Selection>, MoiraError> {
+    let Some(kind) = shell_of(p) else { return Ok(None) };
+    let budget = Budget::new(ctx.fault.as_deref(), started, 0);
+    let Some(selection) = select(ctx, p, kind, p.cwd.as_deref().unwrap_or_default(), &budget) else { return Ok(None) };
+    revoke_announced(ctx, &selection, &budget)?;
+    Ok(Some(selection))
+}
+
+/// Marks, before the call runs, the rights a move the command announces would
+/// reach, and refuses the call when that cannot be done: when a mark cannot be
+/// written, when the destination of a visible move cannot be read while a
+/// right could be affected, or when the registry cannot be read to know.
+/// Nothing is written when no right is reached, or when there is no database,
+/// and the window is opened only after this.
+fn revoke_announced(ctx: &Context, selection: &candidates::Selection, budget: &Budget) -> Result<(), MoiraError> {
+    let Some(first) = selection.announced.first() else { return Ok(()) };
+    let blocked = |why: String| MoiraError::new(Code::Blocked, why);
+    let dirs = ctx.dirs().map_err(|e| blocked(revoke::not_recorded(&first.verb, &e.to_string())))?;
+    if !dirs.db_dir.is_dir() || !dirs.db_file().is_file() {
+        return Ok(());
+    }
+    let unreadable = |e: MoiraError| blocked(revoke::not_recorded(&first.verb, &e.to_string()));
+    let seen = Registry::open_read_only(&dirs.db_dir).map_err(unreadable)?;
+    let plan = revoke::decide(&seen, &selection.announced, ctx.now, budget.deadline()).map_err(unreadable)?;
+    drop(seen);
+    let marks = match plan {
+        Plan::Pass => return Ok(()),
+        Plan::Refuse(why) => return Err(blocked(why)),
+        Plan::Marks(marks) => marks,
+    };
+    let subject = marks.first().map_or(first.verb.as_str(), |m| m.reason.as_str());
+    let written = if budget.spent(0) {
+        Err("the time budget of the call is spent".to_string())
+    } else if crate::fault_is!(ctx.fault.as_deref(), "revoke_write_fails") {
+        Err("injected fault".to_string())
+    } else {
+        Registry::open(&dirs.db_dir).and_then(|mut registry| registry.put_revocations(&marks)).map_err(|e| e.to_string())
+    };
+    written.map_err(|why| blocked(revoke::not_recorded(subject, &why)))
+}
+
+/// What the command of a shell call selects, read within the budget of the call.
+fn select(ctx: &Context, p: &Payload, kind: ShellKind, cwd: &str, budget: &Budget) -> Option<candidates::Selection> {
+    let command = p.tool_input.as_ref()?.get("command")?.as_str()?;
+    Some(candidates::select_within(command, kind, cwd, &expansions(&ctx.env), Some(budget.deadline())))
+}
+
 /// The Pre reading of a shell call: the candidates its command names, each
 /// noted as a write tool's target is, and, unless every verb only reads, the
 /// working folder and the zones it names, read flat. `None` when there is
@@ -373,20 +445,15 @@ struct ShellPre {
 fn shell_snapshot(
     ctx: &Context,
     p: &Payload,
-    kind: ShellKind,
-    cwd: &str,
+    selection: &candidates::Selection,
+    base: &WinPath,
+    budget: &Budget,
     started: Instant,
 ) -> Result<Option<ShellPre>, MoiraError> {
     if background(p) {
         return Ok(None);
     }
-    let Some(command) = p.tool_input.as_ref().and_then(|i| i.get("command")).and_then(serde_json::Value::as_str) else {
-        return Ok(None);
-    };
-    let Ok(base) = path::normalize(cwd, Path::new(r"C:\")) else { return Ok(None) };
-    let budget = Budget::new(ctx.fault.as_deref(), started, 0);
     let fault = ctx.fault.as_deref();
-    let selection = candidates::select_within(command, kind, base.as_str(), &expansions(&ctx.env), Some(budget.deadline()));
     let opened = acquire::now_filetime();
     let mut read = Vec::new();
     for (n, c) in selection.candidates.iter().enumerate() {
