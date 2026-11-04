@@ -243,8 +243,7 @@ impl Srv {
 impl Drop for Srv {
     fn drop(&mut self) {
         if let Some(join) = self.join.take() {
-            let _ = exchange(self.port, &self.rq("POST", "/api/stop").bytes());
-            let _ = join.join();
+            stop_server_quietly(self.port, &self.rq("POST", "/api/stop").bytes(), join);
         }
     }
 }
@@ -279,6 +278,18 @@ fn configured() -> (World, std::path::PathBuf) {
 }
 
 // -------------------------------------------------------------------- the tests
+
+#[test]
+#[should_panic(expected = "the failure of the test itself")]
+fn a_test_that_fails_after_its_server_stopped_reports_its_failure_instead_of_aborting_the_binary() {
+    let srv = Srv::start_idle(World::new(), Duration::from_millis(200));
+    let until = Instant::now() + Duration::from_secs(5);
+    while !srv.join.as_ref().unwrap().is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(srv.join.as_ref().unwrap().is_finished(), "the idle server stopped");
+    panic!("the failure of the test itself");
+}
 
 #[test]
 fn the_page_shows_the_effective_rights_policy_defaults_included() {

@@ -110,8 +110,7 @@ impl Drop for Srv {
                 self.host(),
                 self.token
             );
-            let _ = exchange(self.port, &rq);
-            let _ = join.join();
+            stop_server_quietly(self.port, rq.as_bytes(), join);
         }
     }
 }

@@ -43,6 +43,31 @@ pub fn listing(p: &Path) -> Option<Vec<String>> {
     })
 }
 
+/// Stops an in-process configuration server from a `Drop`, without ever
+/// panicking: a panic there while a failed test unwinds aborts the whole test
+/// binary (0xc0000409) and hides the first failure. `stop` is a complete
+/// `POST /api/stop` request; it is sent again until the server thread ends, since
+/// a server at its connection limit closes a new connection unread. A server
+/// still running after the deadline is left to the end of the process.
+pub fn stop_server_quietly<T>(port: u16, stop: &[u8], join: std::thread::JoinHandle<T>) {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let until = Instant::now() + Duration::from_secs(10);
+    while !join.is_finished() && Instant::now() < until {
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port)).and_then(|mut s| {
+            s.set_read_timeout(Some(Duration::from_secs(2)))?;
+            s.write_all(stop)?;
+            s.read_to_end(&mut Vec::new())
+        });
+        if !join.is_finished() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if join.is_finished() {
+        let _ = join.join();
+    }
+}
+
 /// The trash a test must never reach: the one at the root of its volume.
 pub struct RealTrash {
     path: PathBuf,

@@ -200,8 +200,12 @@ impl Srv {
 impl Drop for Srv {
     fn drop(&mut self) {
         if let Some(join) = self.join.take() {
-            let _ = request(self.port, &self.token, "POST", "/api/stop", "");
-            let _ = join.join();
+            let port = self.port;
+            let stop = format!(
+                "POST /api/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: 0\r\nX-Moira-Token: {}\r\n\r\n",
+                self.token
+            );
+            stop_server_quietly(port, stop.as_bytes(), join);
         }
     }
 }
