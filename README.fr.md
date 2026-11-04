@@ -12,7 +12,7 @@ Principes : un binaire one-shot lancé à chaque appel d'outil, sans démon ni r
 
 ## Statut
 
-Livrés : tranche A (résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`), tranches B1 à B3 (`moira hook` pour les outils d'écriture : droits d'origine `hook` et renouvellement, d'après ce que le disque montre entre le Pre et le Post), tranches C1a, C1b, C2 et C3 (observation de Bash et PowerShell, révocation avant un déplacement, copies) et lot 3a (garde de suppression au Pre du hook). Un droit expiré n'est jamais réactivé. Suite : lot d'activation (voir le plan, § Lots). Détail par tranche : `CLAUDE.md`.
+Livrés : tranche A (résolveur et identité physique, registre, configuration, corbeille, `rm`, `mktemp`, `grant`, `ls`), tranches B1 à B3 (`moira hook` pour les outils d'écriture : droits d'origine `hook` et renouvellement, d'après ce que le disque montre entre le Pre et le Post), tranches C1a, C1b, C2 et C3 (observation de Bash et PowerShell, révocation avant un déplacement, copies) et lot 3a (garde de suppression au Pre du hook). Un droit expiré n'est jamais réactivé. Le lot d'activation est fait sur le poste de l'auteur, selon [INSTALL.fr.md](INSTALL.fr.md). Détail par tranche : `CLAUDE.md`.
 
 Mesures de lancement : [`docs/measures.md`](docs/measures.md). Elles varient avec la charge du poste : selon les générations, la cible de latence de `rm` sur 10 fichiers est tenue ou dépassée.
 

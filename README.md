@@ -12,7 +12,7 @@ Principles: a one-shot binary started on every tool call, with no daemon and no 
 
 ## Status
 
-Delivered: slice A (resolver and physical identity, registry, configuration, trash, `rm`, `mktemp`, `grant`, `ls`), slices B1 to B3 (`moira hook` for the write tools: rights of origin `hook` and renewal, based on what the disk shows between the Pre and the Post), slices C1a, C1b, C2 and C3 (observation of Bash and PowerShell, revocation before a move, copies) and lot 3a (delete guard at the Pre of the hook). An expired right is never reactivated. Next: activation lot (see the plan, § Lots, in French). Detail per slice: `CLAUDE.md`.
+Delivered: slice A (resolver and physical identity, registry, configuration, trash, `rm`, `mktemp`, `grant`, `ls`), slices B1 to B3 (`moira hook` for the write tools: rights of origin `hook` and renewal, based on what the disk shows between the Pre and the Post), slices C1a, C1b, C2 and C3 (observation of Bash and PowerShell, revocation before a move, copies) and lot 3a (delete guard at the Pre of the hook). An expired right is never reactivated. The activation lot is done on the author's workstation, following [INSTALL.md](INSTALL.md). Detail per slice: `CLAUDE.md`.
 
 Launch measurements: [`docs/measures.md`](docs/measures.md). They vary with the load of the machine: depending on the generation, the latency target of `rm` on 10 files is met or exceeded.
 
