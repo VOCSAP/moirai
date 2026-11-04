@@ -36,7 +36,7 @@ The command prints `build=`, `hooks=`, `config=` and `db=`. An installed binary 
 
 On a new machine, `moira config check` answers `MOIRA-E-DB: no moira database yet`: run `moira db init` once, from an operator console. Later, `moira db init` recreates a missing database and loses the rights, scopes and revocations it held.
 
-Commands reserved to the operator: `grant`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. They display a random code on the console, act only if you type it back, and are refused from a Claude Code tool call.
+Commands reserved to the operator: `grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. They display a random code on the console, act only if you type it back, and are refused from a Claude Code tool call.
 
 Run them from Windows Terminal. Under Git Bash (mintty), a native program has no visible Windows console: prefix with `winpty`. Never run them from a Claude Code tool call: the console is hidden there and the command fails after 120 s (plan, "Known limits", confirmation by retyped code).
 
@@ -191,7 +191,7 @@ Measured (Claude Code 2.1.314, probe in headless mode): when a `PreToolUse` hook
 - Delete a folder recursively only with `moira rm <dir>`, run by yourself. Never `rm -rf`, `rmdir /s` or `Remove-Item -Recurse`. If `moira rm` refuses, leave the folder and name it in your report; do not look for another way to delete it.
 - Scratch folder: `moira mktemp` (Bash: `TMP=$(moira mktemp --format posix)`). The folder is already registered and `moira rm` accepts it. A plain `mkdir` also gets a right.
 - A folder moved under an existing right blocks `moira rm` until the operator runs `moira grant`. Do not work around it: report it.
-- `moira grant`, `config accept`, `db init`, `clock reset`, `trash restore` and `trash adopt` are reserved to the operator. Never run them, nor `moira hook` by hand.
+- `moira grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore` and `trash adopt` are reserved to the operator. Never run them, nor `moira hook` by hand.
 ```
 
 The French guide gives the same paragraph in French.

@@ -13,7 +13,7 @@ use crate::paths::Dirs;
 use crate::purge::Carry;
 use crate::registry::Registry;
 use crate::render::{self, PathFormat};
-use crate::{grant, ls, mktemp, observe, purge, rm, startup, trash, ui};
+use crate::{grant, ls, mktemp, observe, purge, rm, scope, startup, trash, ui};
 
 pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|wsl]\n\
        moira rm [--] <path>...\n\
@@ -22,6 +22,7 @@ pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|ws
        moira trash adopt <letter>:\n\
        moira purge\n\
        moira grant <dir> [--session <uuid>]\n\
+       moira forget <scope>\n\
        moira ls [--all] [--json]\n\
        moira config check | config accept | config ui [--stop]\n\
        moira db init | clock reset\n\
@@ -96,6 +97,9 @@ pub enum Command {
     Mktemp { in_dir: Option<String>, format: PathFormat },
     Rm { operands: Vec<String> },
     Grant { dir: String, session: Option<String> },
+    /// The key is checked when the command runs, so a malformed one is a
+    /// refusal (exit 1), not a usage error.
+    Forget { scope: String },
     Ls { all: bool, json: bool },
     TrashLs { all: bool, json: bool },
     TrashRestore { id: String },
@@ -147,6 +151,7 @@ impl Command {
     fn operator_label(&self) -> Option<&str> {
         match self {
             Command::Grant { dir, .. } => Some(dir),
+            Command::Forget { scope } => Some(scope),
             Command::TrashRestore { id } => Some(id),
             Command::TrashAdopt { drive } => Some(drive),
             Command::ConfigAccept => Some("config accept"),
@@ -212,6 +217,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 session,
             })
         }
+        "forget" => match rest {
+            [scope] => Ok(Command::Forget { scope: scope.clone() }),
+            _ => Err("forget takes one scope key".into()),
+        },
         "ls" => {
             let (mut all, mut json) = (false, false);
             for a in rest {
@@ -320,6 +329,7 @@ fn dispatch(args: &[String], ctx: &Context, carry: &mut Option<Carry>) -> Result
             result
         }
         Command::Grant { dir, session } => grant::run(ctx, &dir, session.as_deref()),
+        Command::Forget { scope } => forget(ctx, &scope),
         Command::Ls { all, json } => ls::run(ctx, all, json),
         Command::TrashLs { all, json } => trash::ls(ctx, all, json),
         Command::TrashRestore { id } => trash::restore(ctx, &id),
@@ -408,6 +418,55 @@ fn db_init(ctx: &Context) -> Result<String, Failure> {
     Ok(format!(
         "recreated the database {}; rights, scopes and revocations it held are gone\n",
         escape(&dirs.db_file().display().to_string())
+    ))
+}
+
+/// Shows the operator the scope as the registry holds it, so the key is
+/// confirmed only once it is known to name something.
+fn forget(ctx: &Context, key: &str) -> Result<String, Failure> {
+    let refuse = |e: MoiraError| Failure::refused(key, &e);
+    if !scope::is_key(key) {
+        return Err(refuse(MoiraError::new(
+            Code::Scope,
+            "not a scope key; give it as `moira ls --all` shows it: repo:<48 hex digits> or session:<uuid>, in lower case",
+        )));
+    }
+    let dirs = ctx.dirs().map_err(refuse)?;
+    let mut registry = Registry::open(&dirs.db_dir).map_err(refuse)?;
+    let held = registry.scope_holdings(key).map_err(refuse)?;
+    if held.is_empty() {
+        return Err(refuse(MoiraError::new(
+            Code::Scope,
+            format!("{} is not a scope the registry holds", escape(key)),
+        )));
+    }
+    let row = registry.scopes().map_err(refuse)?.into_iter().find(|s| s.scope == key);
+    let root = row.as_ref().and_then(|s| s.main_root.as_ref()).map(|(_, p)| p.clone());
+    let common = row.as_ref().and_then(|s| s.common_dir.as_ref()).map(|(_, p)| p.clone());
+    let mut effect = format!(
+        "retires the scope and deletes its {} right(s), {} revocation(s) and {} session(s)",
+        held.rights, held.revocations, held.sessions
+    );
+    if let Some(p) = &common {
+        effect.push_str(&format!("; the protection of its git common dir {p}"));
+        effect.push_str(if root.is_some() { " and of its main repository root ends" } else { " ends" });
+    }
+    let shown = Action {
+        command: "forget".into(),
+        target: root,
+        scope: Some(key.to_string()),
+        effect,
+    };
+    ctx.confirmer.confirm(&shown).map_err(refuse)?;
+
+    let gone = registry.forget_scope(key).map_err(refuse)?;
+    Ok(format!(
+        "forgot {}: {} scope row(s), {} session(s), {} right(s), {} revocation(s)\n",
+        escape(key),
+        gone.scope_rows,
+        gone.sessions,
+        gone.rights,
+        gone.revocations
     ))
 }
 
@@ -517,6 +576,14 @@ mod tests {
         for c in [&["mktemp"][..], &["ls"], &["config", "check"]] {
             assert!(p(c).unwrap().operator_label().is_none(), "{c:?}");
         }
+    }
+
+    #[test]
+    fn forget_takes_one_operand_as_typed_and_is_an_operator_command() {
+        assert_eq!(p(&["forget", "Repo:X"]).unwrap(), Command::Forget { scope: "Repo:X".into() });
+        assert_eq!(p(&["forget", "session:x"]).unwrap().operator_label(), Some("session:x"));
+        assert!(p(&["forget"]).is_err() && p(&["forget", "a", "b"]).is_err());
+        assert!(USAGE.contains("moira forget <scope>"));
     }
 
     #[test]

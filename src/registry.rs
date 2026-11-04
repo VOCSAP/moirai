@@ -302,6 +302,22 @@ pub struct Session {
     pub resolved_at: i64,
 }
 
+/// What the registry holds for one scope key, outside the journal and the
+/// trash rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeHoldings {
+    pub scope_rows: usize,
+    pub sessions: usize,
+    pub rights: usize,
+    pub revocations: usize,
+}
+
+impl ScopeHoldings {
+    pub fn is_empty(&self) -> bool {
+        self.scope_rows + self.sessions + self.rights + self.revocations == 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrashState {
     Intent,
@@ -910,6 +926,42 @@ impl Registry {
             })
             .map_err(db)?;
         rows.collect::<Result<_, _>>().map_err(db)
+    }
+
+    pub fn scope_holdings(&self, key: &str) -> Result<ScopeHoldings, MoiraError> {
+        let count = |table: &str| -> rusqlite::Result<usize> {
+            let n: i64 =
+                self.conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE scope = ?1"), [key], |r| r.get(0))?;
+            Ok(n as usize)
+        };
+        let held: rusqlite::Result<ScopeHoldings> = (|| {
+            Ok(ScopeHoldings {
+                scope_rows: count("scopes")?,
+                sessions: count("sessions")?,
+                rights: count("rights")?,
+                revocations: count("revocations")?,
+            })
+        })();
+        held.map_err(db)
+    }
+
+    /// Deletes the scope row, its sessions, its rights and its revocation
+    /// marks in one transaction; journal rows stay until their retention ends.
+    /// A key that holds nothing is `MOIRA-E-SCOPE` and nothing is written.
+    pub fn forget_scope(&mut self, key: &str) -> Result<ScopeHoldings, MoiraError> {
+        let gone = self.write(|tx| {
+            let delete = |table: &str| tx.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [key]);
+            Ok(ScopeHoldings {
+                scope_rows: delete("scopes")?,
+                sessions: delete("sessions")?,
+                rights: delete("rights")?,
+                revocations: delete("revocations")?,
+            })
+        })?;
+        if gone.is_empty() {
+            return Err(MoiraError::new(Code::Scope, format!("{} is not a scope the registry holds", escape(key))));
+        }
+        Ok(gone)
     }
 
     pub fn put_session(&mut self, s: &Session) -> Result<(), MoiraError> {

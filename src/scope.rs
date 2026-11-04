@@ -65,6 +65,21 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The scope key of a repository: its common git directory, by identity.
+pub fn repo_key(common_dir: &Identity) -> String {
+    format!("repo:{}", hex(&common_dir.to_bytes()))
+}
+
+/// Whether `s` is a scope key in the exact form the registry stores: no
+/// case folding, no surrounding spaces.
+pub fn is_key(s: &str) -> bool {
+    match s.split_once(':') {
+        Some(("repo", h)) => h.len() == 48 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        Some(("session", id)) => parse_uuid(id).as_deref() == Some(id),
+        _ => false,
+    }
+}
+
 /// Reads only; `commit` writes. With a session id (`CLAUDE_CODE_SESSION_ID`) a
 /// recorded scope is returned without touching git or the file system, so
 /// a `cd` into another repository keeps the scope of the first call. Without
@@ -256,7 +271,7 @@ fn from_cwd(
         }
     }
 
-    let key = format!("repo:{}", hex(&common.0.to_bytes()));
+    let key = repo_key(&common.0);
     let row = ScopeRow {
         scope: key.clone(),
         main_root,

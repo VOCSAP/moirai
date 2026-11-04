@@ -36,7 +36,7 @@ La commande affiche `build=`, `hooks=`, `config=` et `db=`. Un binaire installé
 
 Sur un poste neuf, `moira config check` répond `MOIRA-E-DB: no moira database yet` : lancez `moira db init` une fois, depuis une console d'opérateur. Plus tard, `moira db init` recrée une base disparue et perd les droits, scopes et révocations qu'elle contenait.
 
-Commandes réservées à l'opérateur : `grant`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. Elles affichent un code aléatoire sur la console, n'agissent que si vous le retapez, et sont refusées depuis un appel d'outil de Claude Code.
+Commandes réservées à l'opérateur : `grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. Elles affichent un code aléatoire sur la console, n'agissent que si vous le retapez, et sont refusées depuis un appel d'outil de Claude Code.
 
 Lancez-les depuis Windows Terminal. Sous Git Bash (mintty), un programme natif n'a pas de console Windows visible : préfixez par `winpty`. Ne les lancez jamais depuis un appel d'outil de Claude Code : la console y est cachée, la commande échoue au bout de 120 s (plan, « Limites connues », confirmation par code recopié).
 
@@ -191,7 +191,7 @@ Mesuré (Claude Code 2.1.314, sonde en mode headless) : quand un hook `PreToolUs
 - Suppression récursive d'un dossier : uniquement `moira rm <dossier>`, lancé par l'agent lui-même. Jamais `rm -rf`, `rmdir /s` ni `Remove-Item -Recurse`. Si `moira rm` refuse, laisser le dossier et le nommer dans le rapport, sans chercher d'autre voie de suppression.
 - Dossier de travail temporaire : `moira mktemp` (sous Bash : `TMP=$(moira mktemp --format posix)`). Le dossier est déjà enregistré et supprimable par `moira rm`. Un `mkdir` ordinaire donne aussi un droit.
 - Un dossier déplacé sous un droit existant bloque `moira rm` jusqu'à un `moira grant` de l'opérateur. Ne pas contourner : le signaler.
-- `moira grant`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur. Ne jamais les lancer, ni `moira hook` à la main.
+- `moira grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur. Ne jamais les lancer, ni `moira hook` à la main.
 ```
 
 ## 7. Retour arrière
