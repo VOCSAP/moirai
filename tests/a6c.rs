@@ -2,6 +2,8 @@
 //! policy blocks what these look for; the guards keep it from being written.
 //! Each guard is shown to fail on a trapped sample before it is trusted.
 
+use std::collections::BTreeSet;
+
 const PAGE: &str = include_str!("../src/ui/config.html");
 
 fn find_all(text: &str, needle: &str) -> Vec<usize> {
@@ -313,9 +315,15 @@ fn each_panel_holds_its_own_sections_and_the_two_banners_stay_outside() {
 
 #[test]
 fn the_tab_labels_come_from_the_string_table_and_the_keys_are_handled() {
-    assert!(PAGE.contains("tabConfig: 'Configuration'") && PAGE.contains("tabJournal: 'Journal des droits'"));
-    for empty in ["<span id=\"tab-config-label\"></span>", "<span id=\"tab-journal-label\"></span>", "<span id=\"btn-journal-refresh-label\"></span>"] {
-        assert!(PAGE.contains(empty), "{empty}");
+    for (lang, config, journal) in [("fr", "Configuration", "Journal des droits"), ("en", "Configuration", "Rights journal")] {
+        let entries = entries(table(PAGE, lang).unwrap());
+        let value = |key: &str| entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        assert_eq!(value("tabConfig"), Some(format!("\"{config}\"")), "{lang}");
+        assert_eq!(value("tabJournal"), Some(format!("\"{journal}\"")), "{lang}");
+    }
+    for (id, key) in [("tab-config-label", "tabConfig"), ("tab-journal-label", "tabJournal"), ("btn-journal-refresh-label", "journalRefresh")] {
+        let tag = tag_of(id);
+        assert_eq!(attr_value(&tag, "data-i18n").as_deref(), Some(key), "{tag}");
     }
     for key in ["'ArrowRight'", "'ArrowLeft'", "'Home'", "'End'"] {
         assert!(PAGE.contains(key), "{key}");
@@ -333,5 +341,304 @@ fn the_journal_is_fetched_on_demand_and_the_panel_never_reaches_the_address() {
     for forbidden in ["location.hash =", "location.hash=", "location.search", "pushState", "location.assign", "location.replace"] {
         assert!(!PAGE.contains(forbidden), "{forbidden}");
     }
-    assert_eq!(find_all(PAGE, "sessionStorage.setItem").len(), 1, "only the token is stored");
+    assert_eq!(find_all(PAGE, "sessionStorage.setItem").len(), 2, "only the token and the language are stored");
+    assert!(PAGE.contains("sessionStorage.setItem('moira-ui-token', t)"));
+    assert!(PAGE.contains("var LANG_KEY = 'moira-ui-lang'") && PAGE.contains("sessionStorage.setItem(LANG_KEY, lang)"));
+}
+
+// ---------- languages ----------
+
+/// The lines of one language table: between `    <lang>: {` and the closing brace at the same depth.
+fn table<'a>(text: &'a str, lang: &str) -> Option<&'a str> {
+    let open = format!("\n    {lang}: {{\n");
+    let from = text.find(&open)? + open.len();
+    let to = from + text[from..].find("\n    }")?;
+    Some(&text[from..to])
+}
+
+/// One entry per line, six spaces in: `key: value`.
+fn entries(table: &str) -> Vec<(String, String)> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let body = line.strip_prefix("      ").filter(|b| !b.starts_with(' '))?;
+            let (key, value) = body.split_once(": ")?;
+            key.chars().all(is_ident).then(|| (key.to_string(), value.trim_end_matches(',').to_string()))
+        })
+        .collect()
+}
+
+fn arity(value: &str) -> Option<usize> {
+    let params = value.strip_prefix("function (")?.split_once(')')?.0;
+    Some(params.split(',').filter(|p| !p.trim().is_empty()).count())
+}
+
+fn is_empty_value(value: &str) -> bool {
+    if value.starts_with("function (") {
+        return !value.contains("return ") || value.contains("return \"\"");
+    }
+    value.len() < 3 || !value.starts_with('"') || !value.ends_with('"') || value[1..value.len() - 1].trim().is_empty()
+}
+
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    let needle = format!(" {name}=\"");
+    let from = tag.find(&needle)? + needle.len();
+    Some(tag[from..].split('"').next()?.to_string())
+}
+
+/// Problems that keep the two tables from being the same table in two languages.
+fn table_problems(text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut all = Vec::new();
+    for lang in ["fr", "en"] {
+        let Some(raw) = table(text, lang) else {
+            problems.push(format!("{lang}: no table"));
+            continue;
+        };
+        let list = entries(raw);
+        if raw.lines().count() != list.len() {
+            problems.push(format!("{lang}: a line is not one `key: value` entry"));
+        }
+        let mut seen = BTreeSet::new();
+        for (key, value) in &list {
+            if !seen.insert(key.clone()) {
+                problems.push(format!("{lang}: {key} twice"));
+            }
+            if is_empty_value(value) {
+                problems.push(format!("{lang}: {key} is empty"));
+            }
+        }
+        all.push(list);
+    }
+    if let [fr, en] = &all[..] {
+        for (key, value) in fr {
+            match en.iter().find(|(k, _)| k == key) {
+                None => problems.push(format!("{key}: not in en")),
+                Some((_, other)) if arity(value) != arity(other) => {
+                    problems.push(format!("{key}: arity {:?} in fr, {:?} in en", arity(value), arity(other)));
+                }
+                Some(_) => {}
+            }
+        }
+        for (key, _) in en {
+            if !fr.iter().any(|(k, _)| k == key) {
+                problems.push(format!("{key}: not in fr"));
+            }
+        }
+    }
+    problems
+}
+
+/// Keys named by `data-i18n` and `data-i18n-attr` in the markup.
+fn markup_keys(text: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for tag in tags(text) {
+        keys.extend(attr_value(&tag, "data-i18n"));
+        if let Some(list) = attr_value(&tag, "data-i18n-attr") {
+            keys.extend(list.split(';').filter_map(|pair| pair.split_once(':')).map(|(_, key)| key.to_string()));
+        }
+    }
+    keys
+}
+
+/// Keys the script asks for with `t('key')` or `K('key')`, and the prefixes of `t('prefix_' + x)`.
+fn script_keys(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut exact, mut prefixes) = (Vec::new(), Vec::new());
+    for name in ["t", "K"] {
+        let open = format!("{name}('");
+        for i in find_all(text, &open) {
+            if text[..i].chars().next_back().is_some_and(is_ident) || !text[i..].starts_with(&open) {
+                continue;
+            }
+            let rest = &text[i + open.len()..];
+            let Some(end) = rest.find('\'') else { continue };
+            match rest[end + 1..].chars().next() {
+                Some(')' | ',') => exact.push(rest[..end].to_string()),
+                _ => prefixes.push(rest[..end].to_string()),
+            }
+        }
+    }
+    (exact, prefixes)
+}
+
+/// Keys the markup or the script use that one of the tables lacks.
+fn unknown_keys(text: &str) -> Vec<String> {
+    let keys = |lang: &str| -> BTreeSet<String> {
+        table(text, lang).map(|t| entries(t).into_iter().map(|(k, _)| k).collect()).unwrap_or_default()
+    };
+    let (fr, en) = (keys("fr"), keys("en"));
+    let known = |k: &str| fr.contains(k) && en.contains(k);
+    let mut missing: Vec<String> = markup_keys(text).into_iter().filter(|k| !known(k)).collect();
+    let (exact, prefixes) = script_keys(text);
+    missing.extend(exact.into_iter().filter(|k| !known(k)));
+    let covered = |set: &BTreeSet<String>, p: &str| set.iter().any(|k| k.starts_with(p));
+    missing.extend(prefixes.into_iter().filter(|p| !covered(&fr, p) || !covered(&en, p)).map(|p| format!("{p}*")));
+    missing
+}
+
+const FRENCH_MARKS: &str = "àâäçéèêëîïôöùûüÿœæÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸŒÆ«»";
+
+/// French letters or quotation marks anywhere in `text` once the French table is taken out.
+fn french_outside_its_table(text: &str) -> Vec<String> {
+    let rest = match table(text, "fr") {
+        Some(fr) => text.replacen(fr, "", 1),
+        None => text.to_string(),
+    };
+    rest.char_indices().filter(|(_, c)| FRENCH_MARKS.contains(*c)).map(|(i, _)| around(&rest, i)).collect()
+}
+
+/// Text nodes of the markup, outside `<script>`, `<style>` and comments.
+fn text_nodes(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let Some(rel) = text[at..].find('<') else {
+            out.push(text[at..].trim().to_string());
+            break;
+        };
+        let start = at + rel;
+        out.push(text[at..start].trim().to_string());
+        if text[start..].starts_with("<!--") {
+            at = text[start..].find("-->").map_or(text.len(), |i| start + i + 3);
+            continue;
+        }
+        let mut quote = None;
+        let mut end = text.len();
+        for (i, c) in text[start..].char_indices() {
+            match (quote, c) {
+                (None, '>') => {
+                    end = start + i;
+                    break;
+                }
+                (None, '"' | '\'') => quote = Some(c),
+                (Some(q), c) if c == q => quote = None,
+                _ => {}
+            }
+        }
+        let name: String = text[start + 1..end].chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+        at = end + 1;
+        if name == "script" || name == "style" {
+            at = lower[at.min(lower.len())..].find(&format!("</{name}")).map_or(text.len(), |i| at + i);
+        }
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// Names that are not translated: the product name, the mode and scope identifiers, the language codes.
+const IDENTIFIERS: [&str; 8] = ["moira", "touched", "created", "protected", "self", "tree", "FR", "EN"];
+
+fn untranslated_text(text: &str) -> Vec<String> {
+    text_nodes(text).into_iter().filter(|t| !IDENTIFIERS.contains(&t.as_str())).collect()
+}
+
+fn literal_text_attributes(text: &str) -> Vec<String> {
+    tags(text)
+        .iter()
+        .flat_map(|t| attribute_names(t))
+        .filter(|n| matches!(n.as_str(), "aria-label" | "title" | "placeholder" | "alt"))
+        .collect()
+}
+
+#[test]
+fn both_language_tables_have_the_same_keys_the_same_arity_and_no_empty_value() {
+    assert_eq!(table_problems(PAGE), Vec::<String>::new());
+    for lang in ["fr", "en"] {
+        let n = entries(table(PAGE, lang).unwrap()).len();
+        assert!(n > 150, "{lang}: {n} entries, the scanner sees the table");
+    }
+}
+
+#[test]
+fn every_key_the_markup_or_the_script_uses_exists_in_both_tables() {
+    assert_eq!(unknown_keys(PAGE), Vec::<String>::new());
+    assert!(markup_keys(PAGE).len() > 50, "the scanner sees the keyed markup");
+    let (exact, prefixes) = script_keys(PAGE);
+    assert!(exact.len() > 40 && !prefixes.is_empty(), "the scanner sees the script calls");
+}
+
+#[test]
+fn no_french_text_remains_in_the_markup_or_the_script_outside_the_french_table() {
+    assert_eq!(french_outside_its_table(PAGE), Vec::<String>::new());
+    assert_eq!(untranslated_text(PAGE), Vec::<String>::new());
+    assert_eq!(literal_text_attributes(PAGE), Vec::<String>::new());
+    assert!(text_nodes(PAGE).iter().any(|t| t == "moira"), "the scanner sees the markup text");
+}
+
+#[test]
+fn the_masthead_carries_a_language_switch_that_names_languages_and_shows_no_flag() {
+    let group = tag_of("lang-switch");
+    assert!(group.contains("role=\"radiogroup\"") && group.contains("aria-label:langLabel"), "{group}");
+    assert!(at("lang-switch") > PAGE.find("<header").unwrap() && at("lang-switch") < PAGE.find("</header>").unwrap());
+    for (id, lang) in [("lang-fr", "fr"), ("lang-en", "en")] {
+        let radio = tag_of(id);
+        assert!(radio.contains("type=\"radio\"") && radio.contains("name=\"ui-lang\""), "{radio}");
+        assert!(radio.contains(&format!("value=\"{lang}\"")) && radio.contains("aria-label:"), "{radio}");
+    }
+    assert!(!PAGE.chars().any(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)), "a flag names a country, not a language");
+}
+
+#[test]
+fn the_language_is_detected_from_the_browser_and_a_switch_makes_no_request() {
+    assert!(PAGE.contains("<html lang=\"en\">"), "English until the script has chosen");
+    for needle in ["navigator.languages", "navigator.language", "document.documentElement.lang = S.lang"] {
+        assert!(PAGE.contains(needle), "{needle}");
+    }
+    let from = PAGE.find("function detectLanguage() {").expect("detectLanguage");
+    let to = from + PAGE[from + 1..].find("\n  function ").expect("next function");
+    assert!(PAGE[from..to].contains("return 'en'"), "English is the fallback");
+    let from = PAGE.find("function applyLanguage(lang) {").expect("applyLanguage");
+    let to = from + PAGE[from + 1..].find("\n  function ").expect("next function");
+    let body = &PAGE[from..to];
+    for forbidden in ["call(", "fetch(", "load(", "loadJournal", "scheduleValidate", "onEdit("] {
+        assert!(!body.contains(forbidden), "applyLanguage must not reach {forbidden}");
+    }
+}
+
+#[test]
+fn each_language_guard_fails_on_a_trapped_sample() {
+    let page = |fr: &str, en: &str| format!("<p></p>\n  var STRINGS = {{\n    fr: {{\n{fr}\n    }},\n    en: {{\n{en}\n    }}\n  }};\n");
+    let one = "      a: \"Un\",\n      b: function (x) { return \"Y\" + x; }";
+    let other = "      a: \"One\",\n      b: function (x) { return \"Z\" + x; }";
+    assert!(table_problems(&page(one, other)).is_empty(), "{:?}", table_problems(&page(one, other)));
+    for (fr, en) in [
+        (one, "      a: \"One\""),
+        ("      a: \"Un\"", other),
+        (one, "      a: \"One\",\n      b: function (x, y) { return x; }"),
+        (one, "      a: \"\",\n      b: function (x) { return \"Z\"; }"),
+        (one, "      a: \"One\",\n      b: function (x) { return \"\"; }"),
+        (one, "      a: 'One',\n      b: function (x) { return \"Z\"; }"),
+        ("      a: \"Un\",\n      a: \"Deux\",\n      b: function (x) { return \"Y\"; }", other),
+        ("      a: \"Un\",\n      oops", other),
+    ] {
+        assert!(!table_problems(&page(fr, en)).is_empty(), "{fr} / {en}");
+    }
+    assert!(!table_problems("no tables here").is_empty());
+
+    let tables = page(one, other);
+    for fine in ["<p data-i18n=\"a\"></p>", "<p data-i18n-attr=\"aria-label:a;title:b\"></p>", "t('a')", "K('b', 1)", "t('a' + x)"] {
+        assert!(unknown_keys(&format!("{tables}{fine}")).is_empty(), "{fine}");
+    }
+    for bad in ["<p data-i18n=\"zz\"></p>", "<p data-i18n-attr=\"aria-label:zz\"></p>", "t('zz')", "K('zz', 1)", "t('zz_' + x)"] {
+        assert!(!unknown_keys(&format!("{tables}{bad}")).is_empty(), "{bad}");
+    }
+    assert!(!unknown_keys(&format!("{}<p data-i18n=\"b\"></p>", page(one, "      a: \"One\""))).is_empty(), "a key missing from one table");
+
+    assert!(french_outside_its_table(&page("      a: \"é\"", "      a: \"e\"")).is_empty());
+    for bad in [page("      a: \"e\"", "      a: \"é\""), page("      a: \"e\"", "      a: \"e\"").replace("<p></p>", "<p>Contrôle</p>"), "var s = 'à';".to_string(), "<p>« a »</p>".to_string()] {
+        assert!(!french_outside_its_table(&bad).is_empty(), "{bad}");
+    }
+
+    assert_eq!(text_nodes("<p>a <b>b</b></p><!-- c <d> --><script nonce=\"x\">y < z</script><style>s{}</style>e"), ["a", "b", "e"]);
+    assert_eq!(text_nodes("<p title=\"a>b\">x</p>"), ["x"]);
+    assert_eq!(untranslated_text("<p>Recharger</p>"), ["Recharger"]);
+    assert_eq!(untranslated_text("<h1>moira<small></small></h1><span><i></i>touched</span>"), Vec::<String>::new());
+    assert!(untranslated_text("<title></title><p data-i18n=\"a\"></p>").is_empty());
+    for bad in ["<p aria-label=\"x\">", "<input placeholder='x'>", "<button title=\"x\">", "<img alt=\"x\">"] {
+        assert!(!literal_text_attributes(bad).is_empty(), "{bad}");
+    }
+    for fine in ["<title data-i18n=\"a\"></title>", "<p data-i18n-attr=\"aria-label:a\" aria-labelledby=\"h\">", "<p class=\"title\">"] {
+        assert!(literal_text_attributes(fine).is_empty(), "{fine}");
+    }
 }

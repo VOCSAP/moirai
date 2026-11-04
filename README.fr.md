@@ -35,7 +35,7 @@ moira hook <event>
 
 `moira hook` est lancé par les hooks de Claude Code, avec le JSON de l'événement sur stdin ; il sort en code 0, sauf au Pre où il refuse en code 2 (une ligne sur stderr, rien d'écrit) : une suppression récursive (`rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` ou `/PURGE` ; la raison renvoie vers `moira rm`), une sous-commande réservée à l'opérateur tapée comme commande, une écriture dans le dossier de configuration ou de la base, puis un déplacement dont la révocation des droits ne peut pas s'écrire.
 
-`grant`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur : ils demandent la saisie d'un code affiché sur la console et sont refusés depuis un appel d'outil. `config accept` peut aussi se faire depuis la page de configuration : le code s'affiche alors dans une fenêtre séparée sur le bureau, jamais dans le navigateur, et la page est refusée quand elle a été lancée depuis un appel d'outil.
+`grant`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur : ils demandent la saisie d'un code affiché sur la console et sont refusés depuis un appel d'outil. `config accept` peut aussi se faire depuis la page de configuration : le code s'affiche alors dans une fenêtre séparée sur le bureau, jamais dans le navigateur, et la page est refusée quand elle a été lancée depuis un appel d'outil. La page de configuration suit la langue du navigateur (français ou anglais, anglais dans les autres cas), avec un sélecteur de langue en haut de la page.
 
 ## Configuration
 

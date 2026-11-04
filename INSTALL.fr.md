@@ -122,6 +122,8 @@ Le contenu de la configuration est verrouillé : tout changement de mode, de `tr
 
 Après un enregistrement dans `moira config ui`, moira refuse `rm` et `mktemp` et le hook n'accorde rien tant que `moira config accept` n'a pas été lancé sur une console : faites-le tout de suite après l'enregistrement. La page peut aussi accepter : son bouton « Accepter depuis cette page » ouvre sur le bureau une fenêtre moira qui montre le code (jamais le navigateur), que vous retapez dans la page en 120 secondes, un seul essai par code. Après 3 codes faux ou expirés, la page ne l'offre plus, même après un redémarrage, tant que `moira config accept` n'a pas été lancé sur une console. Elle est refusée quand la page a été lancée depuis un appel d'outil Claude Code : lancez `moira config ui` depuis un terminal.
 
+La page suit la langue du navigateur (français ou anglais, anglais dans les autres cas), avec un sélecteur de langue en haut de la page ; le choix dure le temps de l'onglet et n'est jamais écrit dans l'adresse ni dans `config.toml`.
+
 ## 4. Brancher les hooks dans `settings.json` de Claude Code
 
 Le code accepte huit événements (`EVENTS` dans `src/observe.rs`) : `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SubagentStop`, `UserPromptSubmit`, `SessionEnd`. Tout autre nom est rejeté.

@@ -424,6 +424,26 @@ fn the_served_page_carries_the_tablist_and_both_panels() {
 }
 
 #[test]
+fn the_served_page_carries_the_language_switch_and_both_languages() {
+    let srv = Srv::start(World::new());
+    let page = srv.get("/");
+    assert_eq!(page.status, 200);
+    for needle in [
+        "id=\"lang-switch\" role=\"radiogroup\"",
+        "id=\"lang-fr\"",
+        "id=\"lang-en\"",
+        "name=\"ui-lang\"",
+        "<html lang=\"en\">",
+        "Rights journal",
+        "Journal des droits",
+        "function detectLanguage()",
+    ] {
+        assert!(page.body.contains(needle), "{needle}");
+    }
+    assert!(!page.body.contains("data-i18n=\"\""), "every keyed element names its key");
+}
+
+#[test]
 fn a_request_without_the_right_host_origin_or_token_is_refused_and_changes_nothing() {
     let (w, _) = configured();
     let before = snapshot(&w);

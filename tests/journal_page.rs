@@ -408,4 +408,8 @@ fn the_page_carries_the_two_notices_renders_the_journal_without_markup_injection
     assert!(page.body.contains("unicode-bidi: isolate"), "paths are isolated against format characters");
     assert!(!page.body.contains("innerHTML"), "every journal value goes through textContent");
     assert!(!page.body.contains("touché"), "a write is an écriture observée");
+    assert!(page.body.contains("Rights journal"));
+    assert!(page.body.contains("the folders the command names and those a generator creates on its own are observed"));
+    assert!(page.body.contains("renew_grant = false, an observed write renews nothing"));
+    assert!(page.body.contains("after that of the grant itself"));
 }

@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
-<title>Configuration de moira</title>
+<title data-i18n="pageTitle"></title>
 <style nonce="{{NONCE}}">
 :root {
   color-scheme: light dark;
@@ -137,6 +137,9 @@ code {
   color: var(--ink-3);
   margin-left: var(--s2);
 }
+/* Language switch: the page's segmented control, one step smaller, pushed to the top right. */
+.lang { margin-left: auto; align-self: center; }
+.lang .seg-opt span { height: 28px; padding: 0 var(--s3); font-size: 13px; }
 .file-line {
   display: flex;
   align-items: center;
@@ -666,32 +669,36 @@ legend.lbl { float: none; }
 
   <header class="masthead">
     <div class="masthead-top">
-      <h1 class="wordmark">moira<small>configuration</small></h1>
+      <h1 class="wordmark">moira<small data-i18n="wordmarkSub"></small></h1>
+      <div class="seg lang" id="lang-switch" role="radiogroup" data-i18n-attr="aria-label:langLabel">
+        <label class="seg-opt"><input type="radio" name="ui-lang" value="fr" id="lang-fr" data-i18n-attr="aria-label:langFr;title:langFr"><span lang="fr">FR</span></label>
+        <label class="seg-opt"><input type="radio" name="ui-lang" value="en" id="lang-en" data-i18n-attr="aria-label:langEn;title:langEn"><span lang="en">EN</span></label>
+      </div>
     </div>
     <div class="file-line" id="file-line" hidden>
       <span class="file-path" id="file-path"></span>
       <span class="chip" id="source-chip" data-tone=""></span>
     </div>
-    <div class="tabs" id="tabs" role="tablist" aria-orientation="horizontal">
+    <div class="tabs" id="tabs" role="tablist" aria-orientation="horizontal" data-i18n-attr="aria-label:tabsLabel">
       <button type="button" class="tab" id="tab-config" role="tab" aria-selected="true" aria-controls="panel-config" tabindex="0">
-        <span id="tab-config-label"></span>
+        <span id="tab-config-label" data-i18n="tabConfig"></span>
         <span class="tab-pip" id="tab-pip" hidden><span class="visually-hidden" id="tab-pip-text"></span></span>
       </button>
       <button type="button" class="tab" id="tab-journal" role="tab" aria-selected="false" aria-controls="panel-journal" tabindex="-1">
-        <span id="tab-journal-label"></span>
+        <span id="tab-journal-label" data-i18n="tabJournal"></span>
       </button>
     </div>
   </header>
 
-  <p class="test-banner" id="test-banner" role="note" hidden>Build de test. Ne pas utiliser en production.</p>
+  <p class="test-banner" id="test-banner" role="note" hidden data-i18n="testBanner"></p>
 
   <!-- shown whenever the server is gone -->
   <div class="notice" id="n-stopped" data-tone="err" role="alert" hidden>
     <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
     <div>
-      <p class="notice-title">Serveur arrêté</p>
+      <p class="notice-title" data-i18n="stoppedTitle"></p>
       <p class="notice-body" id="stopped-why"></p>
-      <p class="notice-body">Relancez <code>moira config ui</code> pour rouvrir la page. Rien ne redémarre tout seul.</p>
+      <p class="notice-body" data-i18n="stoppedRestart"></p>
     </div>
   </div>
 
@@ -700,8 +707,8 @@ legend.lbl { float: none; }
     <div class="notice" data-tone="info">
       <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
       <div>
-        <h2 class="notice-title">Adresse incomplète</h2>
-        <p class="notice-body">Cette page a besoin du jeton qui suit le <code>#</code> dans l'adresse. Ouvrez l'adresse exacte affichée par <code>moira config ui</code>.</p>
+        <h2 class="notice-title" data-i18n="noTokenTitle"></h2>
+        <p class="notice-body" data-i18n="noTokenBody"></p>
       </div>
     </div>
   </section>
@@ -711,7 +718,7 @@ legend.lbl { float: none; }
     <div id="panel-config" role="tabpanel" aria-labelledby="tab-config">
 
     <section id="view-loading" class="loading" aria-live="polite">
-      <div class="skeleton">Chargement de config.toml</div>
+      <div class="skeleton" data-i18n="loadingConfig"></div>
     </section>
 
     <!-- config.toml unreadable or gone: no form, no save, no default table -->
@@ -719,15 +726,15 @@ legend.lbl { float: none; }
       <div class="notice" data-tone="err" role="alert">
         <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
         <div>
-          <h2 class="notice-title" id="ro-title">config.toml est inutilisable</h2>
+          <h2 class="notice-title" id="ro-title" data-i18n="roTitle"></h2>
           <p class="notice-body mono" id="ro-error"></p>
-          <p class="notice-body">Cette vue est en lecture seule. Elle ne propose ni enregistrement ni table par défaut : remplacer les protections de l'opérateur par une table intégrée n'est pas une décision à prendre depuis cette page. Réparez ou restaurez le fichier, puis rechargez.</p>
+          <p class="notice-body" data-i18n="roBody"></p>
         </div>
       </div>
       <div class="section" id="ro-raw-wrap" hidden>
         <div class="section-head">
-          <h2 class="section-title">Contenu actuel du fichier</h2>
-          <p class="section-sub">Texte brut, en lecture seule.</p>
+          <h2 class="section-title" data-i18n="roRawTitle"></h2>
+          <p class="section-sub" data-i18n="roRawSub"></p>
         </div>
         <pre class="raw" id="ro-raw" tabindex="0"></pre>
       </div>
@@ -747,35 +754,35 @@ legend.lbl { float: none; }
       <div class="notice" id="n-canonical" data-tone="warn" role="note" hidden>
         <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
         <div>
-          <h2 class="notice-title">L'enregistrement réécrit config.toml sous sa forme canonique</h2>
-          <p class="notice-body">Les commentaires, les lignes vides et l'ordre des clés du fichier actuel ne sont pas conservés. Les valeurs le sont. Cette page écrit toujours la même forme, avec un commentaire d'en-tête fixe.</p>
+          <h2 class="notice-title" data-i18n="canonicalTitle"></h2>
+          <p class="notice-body" data-i18n="canonicalBody"></p>
         </div>
       </div>
 
       <div class="notice" id="n-builtin" data-tone="info" role="note" hidden>
         <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
         <div>
-          <h2 class="notice-title">Aucun config.toml sur le disque</h2>
-          <p class="notice-body">La table intégrée de moira est affichée. Enregistrer crée le fichier avec ce contenu, modifié comme vous le souhaitez.</p>
+          <h2 class="notice-title" data-i18n="builtinTitle"></h2>
+          <p class="notice-body" data-i18n="builtinBody"></p>
         </div>
       </div>
 
       <fieldset class="bare" id="editor-fields">
-        <legend class="visually-hidden">Contenu de config.toml</legend>
+        <legend class="visually-hidden" data-i18n="fieldsLegend"></legend>
 
         <section class="section" aria-labelledby="h-locations">
           <div class="section-head">
-            <h2 class="section-title" id="h-locations">Emplacements</h2>
-            <p class="section-sub">L'ordre affiché est celui du fichier. Il ne change pas les règles : la protection vaut pour chaque emplacement protégé, et le mode d'un dossier vient de l'emplacement non protégé le plus proche au-dessus de lui.</p>
+            <h2 class="section-title" id="h-locations" data-i18n="locationsTitle"></h2>
+            <p class="section-sub" data-i18n="locationsSub"></p>
           </div>
 
-          <ol class="thread" id="thread" aria-label="Emplacements"></ol>
+          <ol class="thread" id="thread" data-i18n-attr="aria-label:locationsTitle"></ol>
         </section>
 
         <section class="section" aria-labelledby="h-default">
           <div class="section-head">
-            <h2 class="section-title" id="h-default">Règle par défaut</h2>
-            <p class="section-sub">Pour un dossier qui n'est sous aucun emplacement non protégé, le mode et la corbeille viennent d'ici.</p>
+            <h2 class="section-title" id="h-default" data-i18n="defaultTitle"></h2>
+            <p class="section-sub" data-i18n="defaultSub"></p>
           </div>
           <div class="thread">
             <div class="stop last fallback">
@@ -783,8 +790,8 @@ legend.lbl { float: none; }
               <div class="loc-body">
                 <div class="controls">
                   <fieldset class="bare field">
-                    <legend class="lbl">Mode</legend>
-                    <div class="seg" role="radiogroup" aria-label="Mode par défaut">
+                    <legend class="lbl" data-i18n="modeLabel"></legend>
+                    <div class="seg" role="radiogroup" data-i18n-attr="aria-label:defaultModeAria">
                       <label class="seg-opt"><input type="radio" name="def-mode" value="touched" data-ref="def-touched"><span><i class="pip" data-mode="touched"></i>touched</span></label>
                       <label class="seg-opt"><input type="radio" name="def-mode" value="created" data-ref="def-created"><span><i class="pip" data-mode="created"></i>created</span></label>
                     </div>
@@ -799,17 +806,17 @@ legend.lbl { float: none; }
 
         <section class="section" aria-labelledby="h-rights">
           <div class="section-head">
-            <h2 class="section-title" id="h-rights">Droits</h2>
-            <p class="section-sub">Durée de chaque droit de suppression et renouvellement des droits donnés par <code>moira grant</code>.</p>
+            <h2 class="section-title" id="h-rights" data-i18n="rightsTitle"></h2>
+            <p class="section-sub" data-i18n="rightsSub"></p>
           </div>
           <div class="controls">
             <div class="field">
-              <label class="lbl" for="rights-duration">Durée</label>
+              <label class="lbl" for="rights-duration" data-i18n="durationLabel"></label>
               <input class="in" type="text" id="rights-duration" autocomplete="off" spellcheck="false" aria-describedby="rights-hint">
-              <p class="hint" id="rights-hint">De 1h à 30d, par exemple 24h, 72h ou 3d. S'applique aux droits accordés ou renouvelés ensuite.</p>
+              <p class="hint" id="rights-hint" data-i18n="rightsHint"></p>
             </div>
             <div class="field">
-              <label class="seg-opt"><input type="checkbox" id="rights-renew"><span>Une écriture constatée prolonge aussi les droits donnés par grant</span></label>
+              <label class="seg-opt"><input type="checkbox" id="rights-renew"><span data-i18n="rightsRenew"></span></label>
             </div>
           </div>
         </section>
@@ -819,28 +826,28 @@ legend.lbl { float: none; }
     <section class="section" id="check" aria-labelledby="h-check" hidden>
       <div class="panel">
         <div class="panel-head">
-          <h2 class="section-title" id="h-check">Contrôle de la configuration</h2>
+          <h2 class="section-title" id="h-check" data-i18n="checkTitle"></h2>
           <span class="chip" id="check-chip" data-tone=""></span>
           <span class="spacer"></span>
-          <span class="hint">Sortie de <code>moira config check</code></span>
+          <span class="hint" data-i18n="checkSource"></span>
         </div>
         <div class="panel-body">
-          <p class="stale" id="check-stale" hidden>Ce contrôle décrit le fichier sur le disque, pas vos modifications non enregistrées.</p>
+          <p class="stale" id="check-stale" hidden data-i18n="checkStale"></p>
           <div class="notice" id="check-error" data-tone="err" role="alert" hidden>
             <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
             <div>
-              <p class="notice-title">Le contrôle a échoué</p>
+              <p class="notice-title" data-i18n="checkFailed"></p>
               <p class="notice-body mono" id="check-error-text"></p>
             </div>
           </div>
-          <pre class="out" id="check-out" tabindex="0" aria-label="Sortie de moira config check"></pre>
+          <pre class="out" id="check-out" tabindex="0" data-i18n-attr="aria-label:checkOutAria"></pre>
           <div class="notice" id="n-accept" data-tone="warn" role="note" hidden>
             <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
             <div>
-              <p class="notice-title">La configuration ou l'identité d'un emplacement a changé depuis la dernière acceptation</p>
-              <p class="notice-body">Dans un terminal séparé, exécutez <code>moira config accept</code>, ou acceptez depuis cette page : une fenêtre moira s'ouvre alors sur le bureau avec un code à recopier ici. Seul l'opérateur valide le nouveau contenu et les nouvelles identités. Tant que ce n'est pas fait, <code>moira rm</code> refuse.</p>
+              <p class="notice-title" data-i18n="acceptNoticeTitle"></p>
+              <p class="notice-body" data-i18n="acceptNoticeBody"></p>
               <div class="notice-actions">
-                <button type="button" class="btn small" id="btn-accept">Accepter depuis cette page</button>
+                <button type="button" class="btn small" id="btn-accept" data-i18n="btnAccept"></button>
               </div>
             </div>
           </div>
@@ -854,49 +861,49 @@ legend.lbl { float: none; }
     <section class="section" id="journal" aria-labelledby="h-journal">
       <div class="section-head has-action">
         <div>
-          <h2 class="section-title" id="h-journal">Journal des droits</h2>
-          <p class="section-sub">Par scope puis par session déclarée : les dossiers qui portent un droit et les écritures observées qui l'ont accordé ou renouvelé. Lecture seule ; <code>moira rm</code> ne le consulte pas. Les sessions sont déclarées par l'appelant et masquées.</p>
+          <h2 class="section-title" id="h-journal" data-i18n="journalTitle"></h2>
+          <p class="section-sub" data-i18n="journalSub"></p>
         </div>
         <button type="button" class="btn small" id="btn-journal-refresh">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3"/></svg>
-          <span id="btn-journal-refresh-label"></span>
+          <span id="btn-journal-refresh-label" data-i18n="journalRefresh"></span>
         </button>
       </div>
       <div class="notice" data-tone="info" role="note">
         <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
         <div>
-          <p class="notice-title">Bash et PowerShell : les dossiers que la commande nomme et ceux qu'un générateur crée seul sont observés</p>
-          <p class="notice-body">Un dossier nommé dans la commande, créé pendant l'appel, apparaît dans ce journal et renouvelle les droits qui le couvrent. Il en va de même du dossier unique que mktemp -d crée dans un dossier temporaire, si aucune autre session n'était au travail pendant l'appel. Le dossier de travail et les autres dossiers temporaires que la commande nomme ne font que renouveler les droits qui les couvrent. Les créations indirectes (builds, gestionnaires de paquets, archives) ne sont pas attribuées, ni un dossier déplacé.</p>
+          <p class="notice-title" data-i18n="journalNote1Title"></p>
+          <p class="notice-body" data-i18n="journalNote1Body"></p>
         </div>
       </div>
       <div class="notice" data-tone="info" role="note">
         <svg class="ico ico-info" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.2v4M8 4.9v.1"/></svg>
         <div>
-          <p class="notice-title">Dans un dossier donné par grant avec renew_grant = false, une écriture observée ne renouvelle rien</p>
-          <p class="notice-body">Elle n'ajoute donc aucune ligne au journal après celle du grant lui-même.</p>
+          <p class="notice-title" data-i18n="journalNote2Title"></p>
+          <p class="notice-body" data-i18n="journalNote2Body"></p>
         </div>
       </div>
       <div class="notice" id="journal-error" data-tone="err" role="alert" hidden>
         <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
         <div>
-          <p class="notice-title">Le journal des droits est illisible</p>
+          <p class="notice-title" data-i18n="journalErrTitle"></p>
           <p class="notice-body mono" id="journal-error-text"></p>
         </div>
       </div>
       <div class="notice" id="journal-truncated" data-tone="warn" role="note" hidden>
         <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
         <div>
-          <p class="notice-title">Le journal est tronqué</p>
+          <p class="notice-title" data-i18n="journalTruncTitle"></p>
           <p class="notice-body" id="journal-truncated-text"></p>
         </div>
       </div>
       <p class="hint" id="journal-status" role="status" hidden></p>
-      <p class="hint" id="journal-empty" hidden>Aucun droit ni aucune écriture observée n'est enregistré.</p>
+      <p class="hint" id="journal-empty" hidden data-i18n="journalEmpty"></p>
       <div class="jr" id="journal-body"></div>
     </section>
     </div>
 
-    <p class="foot" id="foot">Page temporaire servie par moira sur 127.0.0.1 uniquement. Elle s'arrête seule après 30 minutes d'inactivité.</p>
+    <p class="foot" id="foot" data-i18n="foot"></p>
   </main>
 </div>
 
@@ -911,21 +918,21 @@ legend.lbl { float: none; }
         <p class="notice-title" id="result-title"></p>
         <p class="notice-body" id="result-body"></p>
       </div>
-      <button type="button" class="btn small" id="result-reload" hidden>Recharger</button>
+      <button type="button" class="btn small" id="result-reload" hidden data-i18n="reloadLabel"></button>
     </div>
     <div class="dock-row">
       <button type="button" class="btn danger" id="btn-stop">
         <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 4.5h7v7h-7z"/></svg>
-        <span id="btn-stop-label">Arrêter le serveur</span>
+        <span id="btn-stop-label"></span>
       </button>
       <span class="grow"></span>
-      <span class="dirty" id="dirty" data-dirty="no" role="status" hidden>Aucune modification</span>
+      <span class="dirty" id="dirty" data-dirty="no" role="status" hidden></span>
       <button type="button" class="btn" id="btn-reload">
         <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3"/></svg>
-        <span id="btn-reload-label">Recharger</span>
+        <span id="btn-reload-label"></span>
       </button>
       <button type="button" class="btn primary" id="btn-save" hidden>
-        <span id="btn-save-label">Enregistrer</span>
+        <span id="btn-save-label"></span>
       </button>
     </div>
   </div>
@@ -933,18 +940,18 @@ legend.lbl { float: none; }
 
 <dialog class="modal" id="accept-modal" aria-labelledby="accept-title">
   <form id="accept-form" autocomplete="off" novalidate>
-    <h2 class="section-title" id="accept-title">Accepter la configuration</h2>
+    <h2 class="section-title" id="accept-title" data-i18n="acceptTitle"></h2>
     <p class="hint" id="accept-msg"></p>
     <div class="notice" id="accept-err" data-tone="err" role="alert" hidden>
       <div>
         <p class="notice-body" id="accept-err-text"></p>
       </div>
     </div>
-    <input class="in mono" type="text" id="accept-code" autocomplete="off" spellcheck="false" aria-label="Code affiché dans la fenêtre moira">
+    <input class="in mono" type="text" id="accept-code" autocomplete="off" spellcheck="false" data-i18n-attr="aria-label:acceptCodeAria">
     <div class="modal-actions">
-      <button type="button" class="btn" id="accept-cancel">Annuler</button>
-      <button type="button" class="btn" id="accept-restart" hidden>Recommencer</button>
-      <button type="submit" class="btn primary" id="accept-ok">Confirmer</button>
+      <button type="button" class="btn" id="accept-cancel" data-i18n="acceptCancel"></button>
+      <button type="button" class="btn" id="accept-restart" hidden data-i18n="acceptRestart"></button>
+      <button type="submit" class="btn primary" id="accept-ok" data-i18n="acceptOk"></button>
     </div>
   </form>
 </dialog>
@@ -952,16 +959,16 @@ legend.lbl { float: none; }
 <!-- trash control, cloned for each row and for the default rule -->
 <template id="tpl-trash">
   <div class="trash">
-    <div class="seg" role="radiogroup" aria-label="Corbeille">
-      <label class="seg-opt"><input type="radio" data-ref="kind-none" value="none"><span>Suppression directe</span></label>
-      <label class="seg-opt"><input type="radio" data-ref="kind-keep" value="keep"><span>Corbeille</span></label>
+    <div class="seg" role="radiogroup" data-i18n-attr="aria-label:trashLabel">
+      <label class="seg-opt"><input type="radio" data-ref="kind-none" value="none"><span data-i18n="trashKindNone"></span></label>
+      <label class="seg-opt"><input type="radio" data-ref="kind-keep" value="keep"><span data-i18n="trashKindKeep"></span></label>
     </div>
     <span class="trash-keep" data-ref="keep-box">
       <span class="trash">
-        <input class="in num" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" data-ref="n" aria-label="Durée de conservation">
-        <span class="seg" role="radiogroup" aria-label="Unité de la durée">
-          <label class="seg-opt"><input type="radio" data-ref="unit-h" value="h"><span>heures</span></label>
-          <label class="seg-opt"><input type="radio" data-ref="unit-d" value="d"><span>jours</span></label>
+        <input class="in num" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" data-ref="n" data-i18n-attr="aria-label:trashKeepAria">
+        <span class="seg" role="radiogroup" data-i18n-attr="aria-label:trashUnitAria">
+          <label class="seg-opt"><input type="radio" data-ref="unit-h" value="h"><span data-i18n="trashUnitHours"></span></label>
+          <label class="seg-opt"><input type="radio" data-ref="unit-d" value="d"><span data-i18n="trashUnitDays"></span></label>
         </span>
       </span>
     </span>
@@ -975,7 +982,7 @@ legend.lbl { float: none; }
     <div>
       <button type="button" class="btn add" id="btn-add">
         <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10"/></svg>
-        <span>Ajouter un emplacement</span>
+        <span data-i18n="addLocation"></span>
       </button>
     </div>
   </li>
@@ -991,8 +998,8 @@ legend.lbl { float: none; }
     <div class="loc-body">
       <div class="loc-head">
         <label class="field grow">
-          <span class="lbl">Chemin</span>
-          <input class="in mono" type="text" data-ref="path" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="%USERPROFILE%\dossier">
+          <span class="lbl" data-i18n="pathLabel"></span>
+          <input class="in mono" type="text" data-ref="path" spellcheck="false" autocomplete="off" autocapitalize="off" data-i18n-attr="placeholder:pathPlaceholder">
         </label>
         <div class="row-tools">
           <button type="button" class="icon-btn" data-ref="up"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 10 8 5.5l4.5 4.5"/></svg></button>
@@ -1002,16 +1009,16 @@ legend.lbl { float: none; }
       </div>
       <div class="controls">
         <fieldset class="bare field">
-          <legend class="lbl">Mode</legend>
-          <div class="seg" role="radiogroup" aria-label="Mode">
+          <legend class="lbl" data-i18n="modeLabel"></legend>
+          <div class="seg" role="radiogroup" data-i18n-attr="aria-label:modeLabel">
             <label class="seg-opt"><input type="radio" value="protected" data-ref="m-protected"><span><i class="pip" data-mode="protected"></i>protected</span></label>
             <label class="seg-opt"><input type="radio" value="touched" data-ref="m-touched"><span><i class="pip" data-mode="touched"></i>touched</span></label>
             <label class="seg-opt"><input type="radio" value="created" data-ref="m-created"><span><i class="pip" data-mode="created"></i>created</span></label>
           </div>
         </fieldset>
         <fieldset class="bare field" data-ref="applies-box">
-          <legend class="lbl">Portée de la protection</legend>
-          <div class="seg" role="radiogroup" aria-label="Portée">
+          <legend class="lbl" data-i18n="appliesLabel"></legend>
+          <div class="seg" role="radiogroup" data-i18n-attr="aria-label:appliesAria">
             <label class="seg-opt"><input type="radio" value="self" data-ref="a-self"><span>self</span></label>
             <label class="seg-opt"><input type="radio" value="tree" data-ref="a-tree"><span>tree</span></label>
           </div>
@@ -1020,7 +1027,7 @@ legend.lbl { float: none; }
       </div>
       <div class="hint-line">
         <p class="hint" data-ref="hint"></p>
-        <span class="badge" data-ref="badge" hidden>identité changée</span>
+        <span class="badge" data-ref="badge" hidden data-i18n="badgeIdentity"></span>
       </div>
       <p class="dup-note" data-ref="dup-note" hidden></p>
     </div>
@@ -1031,53 +1038,337 @@ legend.lbl { float: none; }
 (function () {
   'use strict';
 
-  var HINTS = {
-    protected: 'Jamais supprimé par moira rm.',
-    touched: 'Un droit de suppression naît sur un dossier créé ou modifié ici, jamais sur la racine elle-même.',
-    created: 'Un droit de suppression naît seulement sur un dossier créé ici.'
+  /* Every text of the page, one table per language with the same keys, one
+     entry per line. A value is a string or a function of the dynamic parts;
+     two backticks around a span make a code element, built as a DOM node.
+     Texts that come from the server are English already and are not here. */
+  var STRINGS = {
+    fr: {
+      pageTitle: "Configuration de moira",
+      wordmarkSub: "configuration",
+      langLabel: "Langue",
+      langFr: "Français",
+      langEn: "Anglais",
+      tabsLabel: "Panneaux de la page",
+      tabConfig: "Configuration",
+      tabJournal: "Journal des droits",
+      pipConflict: "conflit à résoudre",
+      pipDirty: "modifications non enregistrées",
+      pipPending: "configuration à accepter",
+      testBanner: "Build de test. Ne pas utiliser en production.",
+      stoppedTitle: "Serveur arrêté",
+      stoppedRestart: "Relancez `moira config ui` pour rouvrir la page. Rien ne redémarre tout seul.",
+      noTokenTitle: "Adresse incomplète",
+      noTokenBody: "Cette page a besoin du jeton qui suit le `#` dans l'adresse. Ouvrez l'adresse exacte affichée par `moira config ui`.",
+      loadingConfig: "Chargement de config.toml",
+      roTitle: "config.toml est inutilisable",
+      roBody: "Cette vue est en lecture seule. Elle ne propose ni enregistrement ni table par défaut : remplacer les protections de l'opérateur par une table intégrée n'est pas une décision à prendre depuis cette page. Réparez ou restaurez le fichier, puis rechargez.",
+      roRawTitle: "Contenu actuel du fichier",
+      roRawSub: "Texte brut, en lecture seule.",
+      dupTitle: "Incohérence de configuration",
+      dupRule: "Deux emplacements ne peuvent pas désigner le même dossier, quelle que soit leur écriture ou leur mode : moira refuse de charger cette configuration tant que l'un des deux reste.",
+      dupRows: function (a, b) { return "Emplacements n° " + a + " et n° " + b + ". Corrigez ou retirez l'un des deux, puis enregistrez."; },
+      dupNote: function (other) { return "Désigne le même dossier que l'emplacement n° " + other + "."; },
+      canonicalTitle: "L'enregistrement réécrit config.toml sous sa forme canonique",
+      canonicalBody: "Les commentaires, les lignes vides et l'ordre des clés du fichier actuel ne sont pas conservés. Les valeurs le sont. Cette page écrit toujours la même forme, avec un commentaire d'en-tête fixe.",
+      builtinTitle: "Aucun config.toml sur le disque",
+      builtinBody: "La table intégrée de moira est affichée. Enregistrer crée le fichier avec ce contenu, modifié comme vous le souhaitez.",
+      fieldsLegend: "Contenu de config.toml",
+      locationsTitle: "Emplacements",
+      locationsSub: "L'ordre affiché est celui du fichier. Il ne change pas les règles : la protection vaut pour chaque emplacement protégé, et le mode d'un dossier vient de l'emplacement non protégé le plus proche au-dessus de lui.",
+      defaultTitle: "Règle par défaut",
+      defaultSub: "Pour un dossier qui n'est sous aucun emplacement non protégé, le mode et la corbeille viennent d'ici.",
+      modeLabel: "Mode",
+      defaultModeAria: "Mode par défaut",
+      rightsTitle: "Droits",
+      rightsSub: "Durée de chaque droit de suppression et renouvellement des droits donnés par `moira grant`.",
+      durationLabel: "Durée",
+      rightsHint: "De 1h à 30d, par exemple 24h, 72h ou 3d. S'applique aux droits accordés ou renouvelés ensuite.",
+      rightsRenew: "Une écriture constatée prolonge aussi les droits donnés par grant",
+      checkTitle: "Contrôle de la configuration",
+      checkSource: "Sortie de `moira config check`",
+      checkStale: "Ce contrôle décrit le fichier sur le disque, pas vos modifications non enregistrées.",
+      checkFailed: "Le contrôle a échoué",
+      checkOutAria: "Sortie de moira config check",
+      acceptNoticeTitle: "La configuration ou l'identité d'un emplacement a changé depuis la dernière acceptation",
+      acceptNoticeBody: "Dans un terminal séparé, exécutez `moira config accept`, ou acceptez depuis cette page : une fenêtre moira s'ouvre alors sur le bureau avec un code à recopier ici. Seul l'opérateur valide le nouveau contenu et les nouvelles identités. Tant que ce n'est pas fait, `moira rm` refuse.",
+      btnAccept: "Accepter depuis cette page",
+      journalTitle: "Journal des droits",
+      journalSub: "Par scope puis par session déclarée : les dossiers qui portent un droit et les écritures observées qui l'ont accordé ou renouvelé. Lecture seule ; `moira rm` ne le consulte pas. Les sessions sont déclarées par l'appelant et masquées.",
+      journalRefresh: "Actualiser",
+      journalNote1Title: "Bash et PowerShell : les dossiers que la commande nomme et ceux qu'un générateur crée seul sont observés",
+      journalNote1Body: "Un dossier nommé dans la commande, créé pendant l'appel, apparaît dans ce journal et renouvelle les droits qui le couvrent. Il en va de même du dossier unique que mktemp -d crée dans un dossier temporaire, si aucune autre session n'était au travail pendant l'appel. Le dossier de travail et les autres dossiers temporaires que la commande nomme ne font que renouveler les droits qui les couvrent. Les créations indirectes (builds, gestionnaires de paquets, archives) ne sont pas attribuées, ni un dossier déplacé.",
+      journalNote2Title: "Dans un dossier donné par grant avec renew_grant = false, une écriture observée ne renouvelle rien",
+      journalNote2Body: "Elle n'ajoute donc aucune ligne au journal après celle du grant lui-même.",
+      journalErrTitle: "Le journal des droits est illisible",
+      journalTruncTitle: "Le journal est tronqué",
+      journalTrunc: function (limit) { return "Seules les " + limit + " écritures les plus récentes sont affichées, et aucune de plus de 30 jours."; },
+      journalEmpty: "Aucun droit ni aucune écriture observée n'est enregistré.",
+      journalLoading: "Chargement du journal…",
+      journalOffline: "Le serveur est arrêté : le journal n'a pas été chargé.",
+      foot: "Page temporaire servie par moira sur 127.0.0.1 uniquement. Elle s'arrête seule après 30 minutes d'inactivité.",
+      state_valid: "valide",
+      state_expired: "expiré",
+      state_deleted: "supprimé",
+      origin_hook: "écriture observée",
+      origin_mktemp: "mktemp",
+      origin_grant: "grant",
+      sessionDeclared: function (s) { return "Session déclarée " + s; },
+      sessionOperator: "Opérateur",
+      sessionNone: "Aucune session déclarée",
+      sessionUnknown: "Session inconnue",
+      journalExpires: function (when) { return "échéance " + when; },
+      journalCount: function (n, text) { return text + " fois"; },
+      journalFile: function (origin, count, first, last) { return " : " + origin + ", " + count + ", du " + first + " au " + last; },
+      reloadLabel: "Recharger",
+      reloadArmed: "Abandonner les modifications",
+      stopLabel: "Arrêter le serveur",
+      stopArmed: "Confirmer : perdre les modifications",
+      saveLabel: "Enregistrer",
+      saveConfirm: "Confirmer et réécrire",
+      dirtyYes: "Modifications non enregistrées",
+      dirtyNo: "Aucune modification",
+      chipError: "Erreur",
+      chipPending: "À accepter",
+      chipOk: "Conforme",
+      chipUnusable: "inexploitable",
+      chipBuiltin: "table intégrée, fichier absent",
+      chipFile: "fichier",
+      acceptTitle: "Accepter la configuration",
+      acceptCodeAria: "Code affiché dans la fenêtre moira",
+      acceptCancel: "Annuler",
+      acceptRestart: "Recommencer",
+      acceptOk: "Confirmer",
+      acceptWaiting: "Ouverture de la fenêtre moira sur le bureau…",
+      acceptShown: function (secs) { return "Un code s'affiche dans la fenêtre moira, sur le bureau (pas dans ce navigateur). Recopiez-le ci-dessous dans les " + secs + " secondes."; },
+      acceptFallback: "Réponse inattendue du serveur.",
+      acceptNothingTitle: "Rien à accepter",
+      acceptNothingBody: "La configuration et les identités sont déjà celles qui ont été acceptées.",
+      acceptDoneTitle: "Configuration acceptée",
+      acceptDoneBody: "Le contenu et les identités affichés par le contrôle sont en vigueur.",
+      savedTitle: "Enregistré, à accepter",
+      savedBody: "config.toml a été réécrit mais n'est pas encore en vigueur : tant qu'il n'est pas accepté, moira rm refuse. Acceptez-le avec le code de la fenêtre moira (bouton « Accepter depuis cette page » si la fenêtre a été fermée), ou par moira config accept dans un terminal.",
+      savedOkTitle: "Enregistré",
+      savedOkBody: "config.toml a été réécrit. Le contrôle ci-dessous reflète le nouveau fichier.",
+      unchangedTitle: "Déjà à jour",
+      unchangedBody: "Le fichier contenait déjà exactement ce texte : rien n'a été écrit.",
+      conflictTitle: "Le fichier a changé sur le disque depuis le chargement",
+      conflictRest: "L'autre version est conservée. Rechargez pour repartir d'elle ; vos modifications resteront visibles ici jusque-là.",
+      refusedTitle: "Enregistrement refusé, rien n'a été écrit",
+      writeFailedTitle: "Écriture impossible, l'ancien fichier est intact",
+      saveBadRequest: "Requête mal formée",
+      saveTimeout: "Le serveur n'a pas reçu la requête à temps",
+      saveTooLarge: "Document trop volumineux (64 Kio au plus)",
+      saveRefused: function (code) { return "Enregistrement refusé par le serveur (code " + code + ")"; },
+      nothingWritten: "Rien n'a été écrit.",
+      saveImpossibleTitle: "Enregistrement impossible",
+      saveImpossibleBody: "Un champ contient un caractère qui n'est pas du texte valide. Rien n'a été envoyé.",
+      stopFailedTitle: "Arrêt impossible",
+      unexpectedReply: function (code) { return "Réponse inattendue du serveur (code " + code + ")."; },
+      unexpectedReplyState: function (code) { return "Réponse inattendue du serveur (code " + code + "). L'état du serveur est inconnu."; },
+      noContent: "Le serveur n'a renvoyé aucun contenu exploitable.",
+      stoppedDown: "Le serveur ne répond plus : il a été arrêté, ou il s'est arrêté seul après 30 minutes d'inactivité.",
+      stoppedForbidden: "Le serveur a refusé la requête : jeton ou adresse invalides. Il a peut-être été relancé avec un autre jeton.",
+      stoppedByYou: "Le serveur a été arrêté à votre demande.",
+      stoppedUnsaved: "Les modifications non enregistrées n'ont pas été écrites.",
+      trashLabel: "Corbeille",
+      trashKindNone: "Suppression directe",
+      trashKindKeep: "Corbeille",
+      trashKeepAria: "Durée de conservation",
+      trashUnitAria: "Unité de la durée",
+      trashUnitHours: "heures",
+      trashUnitDays: "jours",
+      trashHintNone: "La suppression est définitive.",
+      trashHintKeep: "Durée de conservation dans la corbeille, 365 jours au plus.",
+      addLocation: "Ajouter un emplacement",
+      emptyLocations: "Aucun emplacement : seule la règle par défaut s'applique.",
+      pathLabel: "Chemin",
+      pathPlaceholder: "%USERPROFILE%\\dossier",
+      appliesLabel: "Portée de la protection",
+      appliesAria: "Portée",
+      badgeIdentity: "identité changée",
+      rowPathAria: function (n) { return "Chemin de l'emplacement " + n; },
+      rowUpAria: function (n) { return "Monter l'emplacement " + n; },
+      rowUpTitle: "Monter",
+      rowDownAria: function (n) { return "Descendre l'emplacement " + n; },
+      rowDownTitle: "Descendre",
+      rowRemoveAria: function (n) { return "Supprimer l'emplacement " + n + " de la liste"; },
+      rowRemoveTitle: "Retirer de la liste",
+      hintMode_protected: "Jamais supprimé par moira rm.",
+      hintMode_touched: "Un droit de suppression naît sur un dossier créé ou modifié ici, jamais sur la racine elle-même.",
+      hintMode_created: "Un droit de suppression naît seulement sur un dossier créé ici.",
+      hintModeUnknown: "Mode inconnu.",
+      hintDefault_touched: "Un droit de suppression naît sur un dossier créé ou modifié par un agent.",
+      hintDefault_created: "Un droit de suppression naît seulement sur un dossier créé par un agent.",
+      hintDefaultInvalid: "Le mode par défaut ne peut pas être protected : enregistrer sera refusé.",
+      hintApplies_self: "self : l'emplacement lui-même est protégé.",
+      hintApplies_tree: "tree : l'emplacement et tout ce qu'il contient sont protégés."
+    },
+    en: {
+      pageTitle: "moira configuration",
+      wordmarkSub: "configuration",
+      langLabel: "Language",
+      langFr: "French",
+      langEn: "English",
+      tabsLabel: "Page panels",
+      tabConfig: "Configuration",
+      tabJournal: "Rights journal",
+      pipConflict: "conflict to resolve",
+      pipDirty: "unsaved changes",
+      pipPending: "configuration to accept",
+      testBanner: "Test build. Do not use in production.",
+      stoppedTitle: "Server stopped",
+      stoppedRestart: "Run `moira config ui` again to reopen the page. Nothing restarts by itself.",
+      noTokenTitle: "Incomplete address",
+      noTokenBody: "This page needs the token that follows the `#` in the address. Open the exact address printed by `moira config ui`.",
+      loadingConfig: "Loading config.toml",
+      roTitle: "config.toml is unusable",
+      roBody: "This view is read-only. It offers neither saving nor a default table: replacing the operator's protections with a built-in table is not a decision to make from this page. Repair or restore the file, then reload.",
+      roRawTitle: "Current content of the file",
+      roRawSub: "Plain text, read-only.",
+      dupTitle: "Configuration inconsistency",
+      dupRule: "Two locations cannot designate the same folder, however they are written or whatever their mode: moira refuses to load this configuration as long as one of the two remains.",
+      dupRows: function (a, b) { return "Locations #" + a + " and #" + b + ". Fix or remove one of the two, then save."; },
+      dupNote: function (other) { return "Designates the same folder as location #" + other + "."; },
+      canonicalTitle: "Saving rewrites config.toml in its canonical form",
+      canonicalBody: "The comments, blank lines and key order of the current file are not kept. The values are. This page always writes the same form, with a fixed header comment.",
+      builtinTitle: "No config.toml on disk",
+      builtinBody: "moira's built-in table is shown. Saving creates the file with this content, edited as you wish.",
+      fieldsLegend: "Content of config.toml",
+      locationsTitle: "Locations",
+      locationsSub: "The order shown is the order of the file. It does not change the rules: protection holds for every protected location, and the mode of a folder comes from the nearest unprotected location above it.",
+      defaultTitle: "Default rule",
+      defaultSub: "For a folder that is under no unprotected location, the mode and the trash come from here.",
+      modeLabel: "Mode",
+      defaultModeAria: "Default mode",
+      rightsTitle: "Rights",
+      rightsSub: "Lifetime of each delete right, and renewal of the rights given by `moira grant`.",
+      durationLabel: "Duration",
+      rightsHint: "From 1h to 30d, for example 24h, 72h or 3d. Applies to rights granted or renewed afterwards.",
+      rightsRenew: "An observed write also extends the rights given by grant",
+      checkTitle: "Configuration check",
+      checkSource: "Output of `moira config check`",
+      checkStale: "This check describes the file on disk, not your unsaved changes.",
+      checkFailed: "The check failed",
+      checkOutAria: "Output of moira config check",
+      acceptNoticeTitle: "The configuration or the identity of a location has changed since the last acceptance",
+      acceptNoticeBody: "In a separate terminal, run `moira config accept`, or accept from this page: a moira window then opens on the desktop with a code to type back here. Only the operator approves the new content and the new identities. Until that is done, `moira rm` refuses.",
+      btnAccept: "Accept from this page",
+      journalTitle: "Rights journal",
+      journalSub: "By scope, then by declared session: the folders that carry a right and the observed writes that granted or renewed it. Read-only; `moira rm` does not consult it. Sessions are declared by the caller and masked.",
+      journalRefresh: "Refresh",
+      journalNote1Title: "Bash and PowerShell: the folders the command names and those a generator creates on its own are observed",
+      journalNote1Body: "A folder named in the command and created during the call appears in this journal and renews the rights that cover it. So does the single folder that mktemp -d creates in a temporary folder, if no other session was at work during the call. The working folder and the other temporary folders that the command names only renew the rights that cover them. Indirect creations (builds, package managers, archives) are not attributed, nor is a moved folder.",
+      journalNote2Title: "In a folder given by grant with renew_grant = false, an observed write renews nothing",
+      journalNote2Body: "So it adds no line to the journal after that of the grant itself.",
+      journalErrTitle: "The rights journal is unreadable",
+      journalTruncTitle: "The journal is truncated",
+      journalTrunc: function (limit) { return "Only the " + limit + " most recent writes are shown, and none older than 30 days."; },
+      journalEmpty: "No right and no observed write is recorded.",
+      journalLoading: "Loading the journal…",
+      journalOffline: "The server is stopped: the journal was not loaded.",
+      foot: "Temporary page served by moira on 127.0.0.1 only. It stops by itself after 30 minutes of inactivity.",
+      state_valid: "valid",
+      state_expired: "expired",
+      state_deleted: "deleted",
+      origin_hook: "observed write",
+      origin_mktemp: "mktemp",
+      origin_grant: "grant",
+      sessionDeclared: function (s) { return "Declared session " + s; },
+      sessionOperator: "Operator",
+      sessionNone: "No declared session",
+      sessionUnknown: "Unknown session",
+      journalExpires: function (when) { return "expires " + when; },
+      journalCount: function (n, text) { return text + (Number(n) === 1 ? " time" : " times"); },
+      journalFile: function (origin, count, first, last) { return ": " + origin + ", " + count + ", from " + first + " to " + last; },
+      reloadLabel: "Reload",
+      reloadArmed: "Discard the changes",
+      stopLabel: "Stop the server",
+      stopArmed: "Confirm: lose the changes",
+      saveLabel: "Save",
+      saveConfirm: "Confirm and rewrite",
+      dirtyYes: "Unsaved changes",
+      dirtyNo: "No changes",
+      chipError: "Error",
+      chipPending: "To accept",
+      chipOk: "Compliant",
+      chipUnusable: "unusable",
+      chipBuiltin: "built-in table, file missing",
+      chipFile: "file",
+      acceptTitle: "Accept the configuration",
+      acceptCodeAria: "Code shown in the moira window",
+      acceptCancel: "Cancel",
+      acceptRestart: "Start over",
+      acceptOk: "Confirm",
+      acceptWaiting: "Opening the moira window on the desktop…",
+      acceptShown: function (secs) { return "A code is shown in the moira window on the desktop (not in this browser). Type it below within " + secs + " seconds."; },
+      acceptFallback: "Unexpected reply from the server.",
+      acceptNothingTitle: "Nothing to accept",
+      acceptNothingBody: "The configuration and the identities are already the accepted ones.",
+      acceptDoneTitle: "Configuration accepted",
+      acceptDoneBody: "The content and the identities shown by the check are in force.",
+      savedTitle: "Saved, to accept",
+      savedBody: "config.toml was rewritten but is not in force yet: until it is accepted, moira rm refuses. Accept it with the code from the moira window ('Accept from this page' button if the window was closed), or with moira config accept in a terminal.",
+      savedOkTitle: "Saved",
+      savedOkBody: "config.toml was rewritten. The check below reflects the new file.",
+      unchangedTitle: "Already up to date",
+      unchangedBody: "The file already held exactly this text: nothing was written.",
+      conflictTitle: "The file changed on disk since it was loaded",
+      conflictRest: "The other version is kept. Reload to start from it; your changes stay visible here until then.",
+      refusedTitle: "Save refused, nothing was written",
+      writeFailedTitle: "Write failed, the old file is intact",
+      saveBadRequest: "Malformed request",
+      saveTimeout: "The server did not receive the request in time",
+      saveTooLarge: "Document too large (64 KiB at most)",
+      saveRefused: function (code) { return "Save refused by the server (code " + code + ")"; },
+      nothingWritten: "Nothing was written.",
+      saveImpossibleTitle: "Cannot save",
+      saveImpossibleBody: "A field contains a character that is not valid text. Nothing was sent.",
+      stopFailedTitle: "Cannot stop",
+      unexpectedReply: function (code) { return "Unexpected reply from the server (code " + code + ")."; },
+      unexpectedReplyState: function (code) { return "Unexpected reply from the server (code " + code + "). The state of the server is unknown."; },
+      noContent: "The server returned no usable content.",
+      stoppedDown: "The server no longer answers: it was stopped, or it stopped by itself after 30 minutes of inactivity.",
+      stoppedForbidden: "The server refused the request: invalid token or address. It may have been restarted with another token.",
+      stoppedByYou: "The server was stopped at your request.",
+      stoppedUnsaved: "Unsaved changes were not written.",
+      trashLabel: "Trash",
+      trashKindNone: "Direct delete",
+      trashKindKeep: "Trash",
+      trashKeepAria: "Retention time",
+      trashUnitAria: "Time unit",
+      trashUnitHours: "hours",
+      trashUnitDays: "days",
+      trashHintNone: "Deletion is permanent.",
+      trashHintKeep: "Retention time in the trash, 365 days at most.",
+      addLocation: "Add a location",
+      emptyLocations: "No location: only the default rule applies.",
+      pathLabel: "Path",
+      pathPlaceholder: "%USERPROFILE%\\folder",
+      appliesLabel: "Scope of the protection",
+      appliesAria: "Scope",
+      badgeIdentity: "identity changed",
+      rowPathAria: function (n) { return "Path of location " + n; },
+      rowUpAria: function (n) { return "Move location " + n + " up"; },
+      rowUpTitle: "Move up",
+      rowDownAria: function (n) { return "Move location " + n + " down"; },
+      rowDownTitle: "Move down",
+      rowRemoveAria: function (n) { return "Remove location " + n + " from the list"; },
+      rowRemoveTitle: "Remove from the list",
+      hintMode_protected: "Never deleted by moira rm.",
+      hintMode_touched: "A delete right arises on a folder created or modified here, never on the root itself.",
+      hintMode_created: "A delete right arises only on a folder created here.",
+      hintModeUnknown: "Unknown mode.",
+      hintDefault_touched: "A delete right arises on a folder created or modified by an agent.",
+      hintDefault_created: "A delete right arises only on a folder created by an agent.",
+      hintDefaultInvalid: "The default mode cannot be protected: saving will be refused.",
+      hintApplies_self: "self: the location itself is protected.",
+      hintApplies_tree: "tree: the location and everything in it are protected."
+    }
   };
-  var DEFAULT_HINTS = {
-    touched: 'Un droit de suppression naît sur un dossier créé ou modifié par un agent.',
-    created: 'Un droit de suppression naît seulement sur un dossier créé par un agent.'
-  };
-  var APPLIES_HINTS = {
-    self: 'self : l\'emplacement lui-même est protégé.',
-    tree: 'tree : l\'emplacement et tout ce qu\'il contient sont protégés.'
-  };
-  var TRASH_HINT_NONE = 'La suppression est définitive.';
-  var TRASH_HINT_KEEP = 'Durée de conservation dans la corbeille, 365 jours au plus.';
 
-  /* Texts of the same-object inconsistency and of the panels, gathered for translation. */
-  var T = {
-    dupTitle: 'Incohérence de configuration',
-    dupRule: 'Deux emplacements ne peuvent pas désigner le même dossier, quelle que soit leur écriture ou leur mode : moira refuse de charger cette configuration tant que l\'un des deux reste.',
-    dupRows: function (a, b) { return 'Emplacements n° ' + a + ' et n° ' + b + '. Corrigez ou retirez l\'un des deux, puis enregistrez.'; },
-    dupNote: function (other) { return 'Désigne le même dossier que l\'emplacement n° ' + other + '.'; },
-
-    /* the two panels and the journal loading */
-    tabsLabel: 'Panneaux de la page',
-    tabConfig: 'Configuration',
-    tabJournal: 'Journal des droits',
-    pipConflict: 'conflit à résoudre',
-    pipDirty: 'modifications non enregistrées',
-    pipPending: 'configuration à accepter',
-    journalRefresh: 'Actualiser',
-    journalLoading: 'Chargement du journal…',
-    journalOffline: 'Le serveur est arrêté : le journal n\'a pas été chargé.'
-  };
-
-  /* Texts of the acceptance from the page, gathered for translation. */
-  var TA = {
-    waiting: 'Ouverture de la fenêtre moira sur le bureau…',
-    shown: function (secs) { return 'Un code s\'affiche dans la fenêtre moira, sur le bureau (pas dans ce navigateur). Recopiez-le ci-dessous dans les ' + secs + ' secondes.'; },
-    fallback: 'Réponse inattendue du serveur.',
-    nothingTitle: 'Rien à accepter',
-    nothingBody: 'La configuration et les identités sont déjà celles qui ont été acceptées.',
-    doneTitle: 'Configuration acceptée',
-    doneBody: 'Le contenu et les identités affichés par le contrôle sont en vigueur.',
-    savedTitle: 'Enregistré, à accepter',
-    savedBody: 'config.toml a été réécrit mais n\'est pas encore en vigueur : tant qu\'il n\'est pas accepté, moira rm refuse. Acceptez-le avec le code de la fenêtre moira (bouton « Accepter depuis cette page » si la fenêtre a été fermée), ou par moira config accept dans un terminal.'
-  };
+  var LANGS = ['fr', 'en'];
+  var LANG_KEY = 'moira-ui-lang';
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -1095,8 +1386,10 @@ legend.lbl { float: none; }
   })();
 
   var S = {
+    lang: 'en',
     view: 'loading',
     stopped: false,
+    stoppedWhy: '',
     busy: false,
     conflict: false,
     dup: null,
@@ -1120,12 +1413,121 @@ legend.lbl { float: none; }
     nextId: 1,
     panel: 'config',
     pending: false,
+    result: null,
     journalBusy: false,
-    journalLoaded: false
+    journalLoaded: false,
+    journal: null,
+    journalErr: '',
+    journalStatus: ''
   };
 
   var armed = { stop: false, reload: false };
   var armTimer = { stop: 0, reload: 0 };
+
+  /* ---------- language ---------- */
+
+  function t(key) {
+    var v = STRINGS[S.lang][key];
+    if (typeof v === 'function') return v.apply(null, Array.prototype.slice.call(arguments, 1));
+    return v === undefined ? key : v;
+  }
+
+  function has(key) { return Object.prototype.hasOwnProperty.call(STRINGS[S.lang], key); }
+
+  /* A text that must follow the language is kept as a key and its arguments
+     and resolved when it is painted. Anything else (a server text) is shown as
+     given. N marks a number to format with the language of the moment. */
+  function K(key) { return { k: key, a: Array.prototype.slice.call(arguments, 1) }; }
+  function N(v) { return { n: v }; }
+  function isSpec(x) { return !!x && typeof x === 'object' && typeof x.k === 'string'; }
+
+  function nf(n) {
+    var v = Number(n);
+    if (!isFinite(v)) return str(n);
+    try { return new Intl.NumberFormat(S.lang).format(v); } catch (e) { return String(v); }
+  }
+
+  function resolve(x) {
+    if (Array.isArray(x)) return x.map(resolve).join('');
+    if (isSpec(x)) return t.apply(null, [x.k].concat(x.a.map(resolve)));
+    if (x && typeof x === 'object' && 'n' in x) return nf(x.n);
+    return str(x);
+  }
+
+  function when(n) {
+    var d = new Date(n * 1000);
+    try {
+      return new Intl.DateTimeFormat(S.lang, { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC', hourCycle: 'h23' }).format(d) + ' UTC';
+    } catch (e) {
+      return d.toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+    }
+  }
+
+  /* Text with code spans: the odd pieces between backticks become <code>. */
+  function setRich(el, text) {
+    var parts = String(text).split('`');
+    if (parts.length === 1) { el.textContent = text; return; }
+    el.replaceChildren.apply(el, parts.map(function (p, i) {
+      if (i % 2 === 0) return document.createTextNode(p);
+      var c = document.createElement('code');
+      c.textContent = p;
+      return c;
+    }));
+  }
+
+  /* data-i18n="key" fills the text; data-i18n-attr="attr:key;attr:key" fills attributes. */
+  function fillStatic(root) {
+    root.querySelectorAll('[data-i18n]').forEach(function (e) { setRich(e, t(e.getAttribute('data-i18n'))); });
+    root.querySelectorAll('[data-i18n-attr]').forEach(function (e) {
+      e.getAttribute('data-i18n-attr').split(';').forEach(function (pair) {
+        var at = pair.indexOf(':');
+        e.setAttribute(pair.slice(0, at), t(pair.slice(at + 1)));
+      });
+    });
+  }
+
+  function detectLanguage() {
+    var list = [];
+    try {
+      var l = navigator.languages;
+      if (Array.isArray(l)) list = l;
+      else if (navigator.language) list = [navigator.language];
+    } catch (e) { /* no navigator language: English */ }
+    for (var i = 0; i < list.length; i++) {
+      var primary = String(list[i]).toLowerCase().split(/[-_]/)[0];
+      if (LANGS.indexOf(primary) >= 0) return primary;
+    }
+    return 'en';
+  }
+
+  function storedLanguage() {
+    try {
+      var v = sessionStorage.getItem(LANG_KEY);
+      return LANGS.indexOf(v) >= 0 ? v : '';
+    } catch (e) { return ''; }
+  }
+
+  /* Repaints everything already shown from the state the page holds: no
+     request, no change to the form values, the dirty flag or the panel. */
+  function applyLanguage(lang) {
+    S.lang = LANGS.indexOf(lang) >= 0 ? lang : 'en';
+    document.documentElement.lang = S.lang;
+    fillStatic(document);
+    $('lang-fr').checked = S.lang === 'fr';
+    $('lang-en').checked = S.lang === 'en';
+    if (S.view === 'editor') { renderRows(null); renderDefault(); }
+    render();
+    paintStopped();
+    paintResult();
+    paintJournal();
+    paintAccept();
+  }
+
+  function chooseLanguage(lang) {
+    if (lang === S.lang) return;
+    try { sessionStorage.setItem(LANG_KEY, lang); } catch (e) { /* refused: the choice lasts for this page only */ }
+    applyLanguage(lang);
+  }
 
   /* ---------- trash value model ---------- */
 
@@ -1137,9 +1539,9 @@ legend.lbl { float: none; }
     return { kind: 'keep', n: s, unit: s === '' ? 'h' : '' };
   }
 
-  function trashText(t) {
-    if (t.kind === 'none') return 'none';
-    return t.n === '' ? '' : t.n + t.unit;
+  function trashText(tv) {
+    if (tv.kind === 'none') return 'none';
+    return tv.n === '' ? '' : tv.n + tv.unit;
   }
 
   function str(v) { return v === null || v === undefined ? '' : String(v); }
@@ -1202,8 +1604,9 @@ legend.lbl { float: none; }
 
   /* ---------- trash widget ---------- */
 
-  function bindTrash(slot, t, uid, onChange) {
+  function bindTrash(slot, tv, uid, onChange) {
     var node = $('tpl-trash').content.cloneNode(true);
+    fillStatic(node);
     var r = refs(node);
     r['kind-none'].name = 'tk-' + uid;
     r['kind-keep'].name = 'tk-' + uid;
@@ -1211,26 +1614,26 @@ legend.lbl { float: none; }
     r['unit-d'].name = 'tu-' + uid;
 
     function sync() {
-      r['kind-none'].checked = t.kind === 'none';
-      r['kind-keep'].checked = t.kind === 'keep';
-      r['unit-h'].checked = t.unit === 'h';
-      r['unit-d'].checked = t.unit === 'd';
-      r['keep-box'].hidden = t.kind !== 'keep';
-      if (r.n.value !== t.n) r.n.value = t.n;
-      setText(r['trash-hint'], t.kind === 'none' ? TRASH_HINT_NONE : TRASH_HINT_KEEP);
+      r['kind-none'].checked = tv.kind === 'none';
+      r['kind-keep'].checked = tv.kind === 'keep';
+      r['unit-h'].checked = tv.unit === 'h';
+      r['unit-d'].checked = tv.unit === 'd';
+      r['keep-box'].hidden = tv.kind !== 'keep';
+      if (r.n.value !== tv.n) r.n.value = tv.n;
+      setText(r['trash-hint'], tv.kind === 'none' ? t('trashHintNone') : t('trashHintKeep'));
     }
 
-    r['kind-none'].addEventListener('change', function () { if (r['kind-none'].checked) { t.kind = 'none'; sync(); onChange(); } });
-    r['kind-keep'].addEventListener('change', function () { if (r['kind-keep'].checked) { t.kind = 'keep'; if (t.unit === '') t.unit = 'h'; sync(); onChange(); } });
-    r['unit-h'].addEventListener('change', function () { if (r['unit-h'].checked) { t.unit = 'h'; onChange(); } });
-    r['unit-d'].addEventListener('change', function () { if (r['unit-d'].checked) { t.unit = 'd'; onChange(); } });
-    r.n.addEventListener('input', function () { t.n = r.n.value.trim(); onChange(); });
+    r['kind-none'].addEventListener('change', function () { if (r['kind-none'].checked) { tv.kind = 'none'; sync(); onChange(); } });
+    r['kind-keep'].addEventListener('change', function () { if (r['kind-keep'].checked) { tv.kind = 'keep'; if (tv.unit === '') tv.unit = 'h'; sync(); onChange(); } });
+    r['unit-h'].addEventListener('change', function () { if (r['unit-h'].checked) { tv.unit = 'h'; onChange(); } });
+    r['unit-d'].addEventListener('change', function () { if (r['unit-d'].checked) { tv.unit = 'd'; onChange(); } });
+    r.n.addEventListener('input', function () { tv.n = r.n.value.trim(); onChange(); });
 
     sync();
     slot.replaceChildren(node);
     var lbl = document.createElement('span');
     lbl.className = 'lbl';
-    lbl.textContent = 'Corbeille';
+    lbl.textContent = t('trashLabel');
     slot.insertBefore(lbl, slot.firstChild);
   }
 
@@ -1238,6 +1641,7 @@ legend.lbl { float: none; }
 
   function buildRow(r, i, total) {
     var node = $('tpl-row').content.cloneNode(true);
+    fillStatic(node);
     var li = node.querySelector('li');
     var x = refs(node);
 
@@ -1245,13 +1649,13 @@ legend.lbl { float: none; }
     x.path.value = r.path;
     x['m-protected'].name = x['m-touched'].name = x['m-created'].name = 'm-' + r.id;
     x['a-self'].name = x['a-tree'].name = 'a-' + r.id;
-    x.path.setAttribute('aria-label', 'Chemin de l\'emplacement ' + (i + 1));
-    x.up.setAttribute('aria-label', 'Monter l\'emplacement ' + (i + 1));
-    x.up.setAttribute('title', 'Monter');
-    x.down.setAttribute('aria-label', 'Descendre l\'emplacement ' + (i + 1));
-    x.down.setAttribute('title', 'Descendre');
-    x.remove.setAttribute('aria-label', 'Supprimer l\'emplacement ' + (i + 1) + ' de la liste');
-    x.remove.setAttribute('title', 'Retirer de la liste');
+    x.path.setAttribute('aria-label', t('rowPathAria', i + 1));
+    x.up.setAttribute('aria-label', t('rowUpAria', i + 1));
+    x.up.setAttribute('title', t('rowUpTitle'));
+    x.down.setAttribute('aria-label', t('rowDownAria', i + 1));
+    x.down.setAttribute('title', t('rowDownTitle'));
+    x.remove.setAttribute('aria-label', t('rowRemoveAria', i + 1));
+    x.remove.setAttribute('title', t('rowRemoveTitle'));
     x.up.disabled = i === 0;
     x.down.disabled = i === total - 1;
     if (i === total - 1) li.classList.add('last-row');
@@ -1268,8 +1672,8 @@ legend.lbl { float: none; }
       var p = r.mode === 'protected';
       x['applies-box'].hidden = !p;
       x['trash-box'].hidden = p;
-      var h = HINTS[r.mode] || 'Mode inconnu.';
-      if (p && APPLIES_HINTS[r.applies]) h += ' ' + APPLIES_HINTS[r.applies];
+      var h = has('hintMode_' + r.mode) ? t('hintMode_' + r.mode) : t('hintModeUnknown');
+      if (p && has('hintApplies_' + r.applies)) h += ' ' + t('hintApplies_' + r.applies);
       setText(x.hint, h);
       x.badge.hidden = !S.changedPaths[r.path];
       var other = null;
@@ -1277,7 +1681,7 @@ legend.lbl { float: none; }
       else if (S.dup && r === S.dup.second) other = S.dup.first;
       li.classList.toggle('dup', other !== null);
       x['dup-note'].hidden = other === null;
-      if (other !== null) setText(x['dup-note'], T.dupNote(S.rows.indexOf(other) + 1));
+      if (other !== null) setText(x['dup-note'], t('dupNote', S.rows.indexOf(other) + 1));
     }
     li.__sync = sync;
 
@@ -1304,10 +1708,11 @@ legend.lbl { float: none; }
     if (total === 0) {
       var empty = document.createElement('li');
       empty.className = 'empty';
-      empty.textContent = 'Aucun emplacement : seule la règle par défaut s\'applique.';
+      empty.textContent = t('emptyLocations');
       list.appendChild(empty);
     }
     var addNode = $('tpl-add').content.cloneNode(true);
+    fillStatic(addNode);
     addNode.querySelector('#btn-add').addEventListener('click', addRow);
     list.appendChild(addNode);
 
@@ -1354,13 +1759,16 @@ legend.lbl { float: none; }
 
   /* ---------- default rule ---------- */
 
+  function defaultHint(mode) {
+    return has('hintDefault_' + mode) ? t('hintDefault_' + mode) : t('hintDefaultInvalid');
+  }
+
   function renderDefault() {
     var touched = document.querySelector('[data-ref="def-touched"]');
     var created = document.querySelector('[data-ref="def-created"]');
     touched.checked = S.def.mode === 'touched';
     created.checked = S.def.mode === 'created';
-    var h = DEFAULT_HINTS[S.def.mode] || 'Le mode par défaut ne peut pas être protected : enregistrer sera refusé.';
-    setText($('def-hint'), h);
+    setText($('def-hint'), defaultHint(S.def.mode));
     bindTrash($('def-trash-slot'), S.def.trash, 'def', onEdit);
   }
 
@@ -1370,7 +1778,7 @@ legend.lbl { float: none; }
       el.addEventListener('change', function () {
         if (el.checked) {
           S.def.mode = m;
-          setText($('def-hint'), DEFAULT_HINTS[m]);
+          setText($('def-hint'), defaultHint(m));
           onEdit();
         }
       });
@@ -1434,13 +1842,13 @@ legend.lbl { float: none; }
 
     if (hasErr || (c.ok === false && !changed)) {
       chip.setAttribute('data-tone', 'err');
-      setText(chip, 'Erreur');
+      setText(chip, t('chipError'));
     } else if (changed) {
       chip.setAttribute('data-tone', 'warn');
-      setText(chip, 'À accepter');
+      setText(chip, t('chipPending'));
     } else {
       chip.setAttribute('data-tone', 'ok');
-      setText(chip, 'Conforme');
+      setText(chip, t('chipOk'));
     }
     $('n-accept').hidden = !changed;
     S.pending = changed;
@@ -1472,8 +1880,8 @@ legend.lbl { float: none; }
     if (S.dup) {
       var a = S.rows.indexOf(S.dup.first) + 1;
       var b = S.rows.indexOf(S.dup.second) + 1;
-      setNotice(n, 'err', T.dupTitle, T.dupRule);
-      setText($('dup-rows'), T.dupRows(Math.min(a, b), Math.max(a, b)));
+      setNotice(n, 'err', t('dupTitle'), t('dupRule'));
+      setText($('dup-rows'), t('dupRows', Math.min(a, b), Math.max(a, b)));
     }
     document.querySelectorAll('#thread li.loc').forEach(function (li) { if (li.__sync) li.__sync(); });
   }
@@ -1495,19 +1903,36 @@ legend.lbl { float: none; }
 
   /* ---------- results in the dock ---------- */
 
-  function setResult(tone, title, body, withReload) {
+  /* A result is kept as a description (tone, title, body, reload) so that it can
+     be painted again in another language. */
+  function paintResult() {
     var el = $('result');
-    el.setAttribute('role', tone === 'err' || tone === 'warn' ? 'alert' : 'status');
-    el.setAttribute('data-tone', tone);
-    setText($('result-title'), title);
-    setText($('result-body'), body || '');
-    $('result-reload').hidden = !withReload;
+    var r = S.result;
+    if (!r) {
+      el.hidden = true;
+      $('result-reload').hidden = true;
+      return;
+    }
+    el.setAttribute('role', r.tone === 'err' || r.tone === 'warn' ? 'alert' : 'status');
+    el.setAttribute('data-tone', r.tone);
+    setText($('result-title'), resolve(r.title));
+    setText($('result-body'), resolve(r.body));
+    $('result-reload').hidden = !r.reload;
     el.hidden = false;
   }
 
+  function setResult(tone, title, body, withReload) {
+    S.result = { tone: tone, title: title, body: body || '', reload: !!withReload };
+    paintResult();
+  }
+
   function clearResult() {
-    $('result').hidden = true;
-    $('result-reload').hidden = true;
+    S.result = null;
+    paintResult();
+  }
+
+  function paintStopped() {
+    setText($('stopped-why'), resolve(S.stoppedWhy));
   }
 
   /* ---------- overall render ---------- */
@@ -1540,9 +1965,9 @@ legend.lbl { float: none; }
     var reasons = [];
     var tone = '';
     if (S.view === 'editor') {
-      if (S.dup || S.conflict) { tone = 'err'; reasons.push(T.pipConflict); }
-      if (S.dirty) { tone = tone || 'warn'; reasons.push(T.pipDirty); }
-      if (S.pending) { tone = tone || 'warn'; reasons.push(T.pipPending); }
+      if (S.dup || S.conflict) { tone = 'err'; reasons.push(t('pipConflict')); }
+      if (S.dirty) { tone = tone || 'warn'; reasons.push(t('pipDirty')); }
+      if (S.pending) { tone = tone || 'warn'; reasons.push(t('pipPending')); }
     }
     pip.hidden = tone === '';
     pip.setAttribute('data-tone', tone);
@@ -1553,13 +1978,13 @@ legend.lbl { float: none; }
     updateDisabled();
     var d = $('dirty');
     d.setAttribute('data-dirty', S.dirty ? 'yes' : 'no');
-    setText(d, S.dirty ? 'Modifications non enregistrées' : 'Aucune modification');
+    setText(d, S.dirty ? t('dirtyYes') : t('dirtyNo'));
     var confirming = needConfirm() && S.confirmed;
-    setText($('btn-save-label'), confirming ? 'Confirmer et réécrire' : 'Enregistrer');
+    setText($('btn-save-label'), confirming ? t('saveConfirm') : t('saveLabel'));
     $('btn-save').classList.toggle('armed', confirming);
-    setText($('btn-stop-label'), armed.stop ? 'Confirmer : perdre les modifications' : 'Arrêter le serveur');
+    setText($('btn-stop-label'), armed.stop ? t('stopArmed') : t('stopLabel'));
     $('btn-stop').classList.toggle('armed', armed.stop);
-    setText($('btn-reload-label'), armed.reload ? 'Abandonner les modifications' : 'Recharger');
+    setText($('btn-reload-label'), armed.reload ? t('reloadArmed') : t('reloadLabel'));
     $('btn-reload').classList.toggle('armed', armed.reload);
     $('check-stale').hidden = !S.dirty || !S.check;
     renderPip();
@@ -1615,13 +2040,13 @@ legend.lbl { float: none; }
     var chip = $('source-chip');
     if (S.view === 'readonly') {
       chip.setAttribute('data-tone', 'err');
-      setText(chip, 'inexploitable');
+      setText(chip, t('chipUnusable'));
     } else if (S.source === 'built-in') {
       chip.setAttribute('data-tone', 'warn');
-      setText(chip, 'table intégrée, fichier absent');
+      setText(chip, t('chipBuiltin'));
     } else {
       chip.setAttribute('data-tone', 'ok');
-      setText(chip, 'fichier');
+      setText(chip, t('chipFile'));
     }
   }
 
@@ -1640,7 +2065,7 @@ legend.lbl { float: none; }
       $('n-builtin').hidden = S.source !== 'built-in';
     }
     if (S.view === 'readonly') {
-      setText($('ro-error'), S.error);
+      setText($('ro-error'), resolve(S.error));
       $('ro-raw-wrap').hidden = S.raw === '';
       setText($('ro-raw'), S.raw);
     }
@@ -1696,8 +2121,8 @@ legend.lbl { float: none; }
     S.stopped = true;
     S.busy = false;
     if (S.view === 'loading') S.view = 'gone';
-    var extra = S.dirty ? ' Les modifications non enregistrées n\'ont pas été écrites.' : '';
-    setText($('stopped-why'), why + extra);
+    S.stoppedWhy = S.dirty ? [why, ' ', K('stoppedUnsaved')] : why;
+    paintStopped();
     clearResult();
     render();
     $('n-stopped').scrollIntoView({ block: 'nearest' });
@@ -1708,15 +2133,15 @@ legend.lbl { float: none; }
      is alive and is shown as an error by the caller. */
   function unreachable(r) {
     if (r.down) {
-      goStopped('Le serveur ne répond plus : il a été arrêté, ou il s\'est arrêté seul après 30 minutes d\'inactivité.');
+      goStopped(K('stoppedDown'));
       return true;
     }
     if (r.status === 403) {
-      goStopped('Le serveur a refusé la requête : jeton ou adresse invalides. Il a peut-être été relancé avec un autre jeton.');
+      goStopped(K('stoppedForbidden'));
       return true;
     }
     if (!r.json || typeof r.json !== 'object') {
-      goStopped('Réponse inattendue du serveur (code ' + r.status + '). L\'état du serveur est inconnu.');
+      goStopped(K('unexpectedReplyState', r.status));
       return true;
     }
     return false;
@@ -1736,7 +2161,7 @@ legend.lbl { float: none; }
     S.check = d.check && typeof d.check === 'object' ? d.check : null;
     S.confirmed = false;
     S.conflict = false;
-    S.error = str(d.error);
+    S.error = isSpec(d.error) ? d.error : str(d.error);
     S.raw = str(d.raw);
     armed.stop = armed.reload = false;
     clearResult();
@@ -1765,7 +2190,7 @@ legend.lbl { float: none; }
       S.view = 'readonly';
       S.snapshot = '';
       S.dirty = false;
-      if (S.error === '') S.error = 'Le serveur n\'a renvoyé aucun contenu exploitable.';
+      if (S.error === '') S.error = K('noContent');
     }
     render();
   }
@@ -1778,7 +2203,7 @@ legend.lbl { float: none; }
       setBusy(false);
       if (unreachable(r)) return;
       if (r.status !== 200) {
-        applyDocument({ document: null, error: str(r.json.error) || 'Réponse inattendue du serveur (code ' + r.status + ').', source: 'invalid', check: null });
+        applyDocument({ document: null, error: str(r.json.error) || K('unexpectedReply', r.status), source: 'invalid', check: null });
         return;
       }
       applyDocument(r.json);
@@ -1787,10 +2212,6 @@ legend.lbl { float: none; }
 
   /* ---------- rights journal (read only) ---------- */
 
-  function when(n) {
-    return new Date(n * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
-  }
-
   function el(tag, cls, text) {
     var e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -1798,24 +2219,23 @@ legend.lbl { float: none; }
     return e;
   }
 
-  var STATE_TEXT = { valid: 'valide', expired: 'expiré', deleted: 'supprimé' };
   var STATE_TONE = { valid: 'ok', expired: 'warn', deleted: 'err' };
-  var ORIGIN_TEXT = { hook: 'écriture observée', mktemp: 'mktemp', grant: 'grant' };
 
   function sessionLabel(s) {
-    if (s.kind === 'declared') return 'Session déclarée ' + str(s.session);
-    if (s.kind === 'operator') return 'Opérateur';
-    if (s.kind === 'none') return 'Aucune session déclarée';
-    return 'Session inconnue';
+    if (s.kind === 'declared') return t('sessionDeclared', str(s.session));
+    if (s.kind === 'operator') return t('sessionOperator');
+    if (s.kind === 'none') return t('sessionNone');
+    return t('sessionUnknown');
   }
 
+  /* Painted from the data already loaded, so a language switch needs no request. */
   function renderJournal(j) {
     var body = $('journal-body');
     body.replaceChildren();
     var scopes = j && Array.isArray(j.scopes) ? j.scopes : [];
-    $('journal-empty').hidden = scopes.length !== 0;
-    $('journal-truncated').hidden = j.truncated !== true;
-    setText($('journal-truncated-text'), 'Seules les ' + str(j.limit) + ' écritures les plus récentes sont affichées, et aucune de plus de 30 jours.');
+    $('journal-empty').hidden = !j || scopes.length !== 0;
+    $('journal-truncated').hidden = !j || j.truncated !== true;
+    if (j) setText($('journal-truncated-text'), t('journalTrunc', nf(j.limit)));
     scopes.forEach(function (sc) {
       var scopeEl = el('div', 'jr-scope');
       scopeEl.appendChild(el('h3', 'jr-head mono', str(sc.scope)));
@@ -1826,11 +2246,11 @@ legend.lbl { float: none; }
           var folderEl = el('div', 'jr-folder');
           var head = el('p', 'jr-head');
           head.appendChild(el('span', 'mono', str(f.path)));
-          var chip = el('span', 'chip', STATE_TEXT[f.state] || str(f.state));
+          var chip = el('span', 'chip', has('state_' + f.state) ? t('state_' + f.state) : str(f.state));
           chip.setAttribute('data-tone', STATE_TONE[f.state] || '');
           head.appendChild(chip);
           if (f.expires_at !== null && f.expires_at !== undefined) {
-            head.appendChild(el('span', 'hint', 'échéance ' + when(f.expires_at)));
+            head.appendChild(el('span', 'hint', t('journalExpires', when(f.expires_at))));
           }
           folderEl.appendChild(head);
           var files = f.files || [];
@@ -1839,9 +2259,9 @@ legend.lbl { float: none; }
             files.forEach(function (x) {
               var li = el('li');
               li.appendChild(el('span', 'mono', str(x.file)));
+              var origin = has('origin_' + x.origin) ? t('origin_' + x.origin) : str(x.origin);
               li.appendChild(document.createTextNode(
-                ' : ' + (ORIGIN_TEXT[x.origin] || str(x.origin)) + ', ' + x.count + ' fois, du ' +
-                when(x.first_at) + ' au ' + when(x.last_at)));
+                t('journalFile', origin, t('journalCount', x.count, nf(x.count)), when(x.first_at), when(x.last_at))));
               list.appendChild(li);
             });
             folderEl.appendChild(list);
@@ -1854,9 +2274,14 @@ legend.lbl { float: none; }
     });
   }
 
-  function setJournalStatus(text) {
-    setText($('journal-status'), text);
-    $('journal-status').hidden = text === '';
+  function paintJournal() {
+    var status = resolve(S.journalStatus);
+    setText($('journal-status'), status);
+    $('journal-status').hidden = status === '';
+    var failed = S.journalErr !== '';
+    $('journal-error').hidden = !failed;
+    if (failed) setText($('journal-error-text'), resolve(S.journalErr));
+    renderJournal(S.journal);
   }
 
   /* Called when the journal tab opens and by the refresh button, never at page
@@ -1864,31 +2289,28 @@ legend.lbl { float: none; }
   function loadJournal() {
     if (S.journalBusy) return Promise.resolve();
     if (S.stopped) {
-      setJournalStatus(S.journalLoaded ? '' : T.journalOffline);
+      S.journalStatus = S.journalLoaded ? '' : K('journalOffline');
+      paintJournal();
       return Promise.resolve();
     }
     S.journalBusy = true;
-    setJournalStatus(T.journalLoading);
+    S.journalStatus = K('journalLoading');
+    paintJournal();
     updateDisabled();
     return call('GET', '/api/journal').then(function (r) {
       S.journalBusy = false;
-      setJournalStatus('');
+      S.journalStatus = '';
       if (unreachable(r)) {
-        if (!S.journalLoaded) setJournalStatus(T.journalOffline);
+        if (!S.journalLoaded) S.journalStatus = K('journalOffline');
+        paintJournal();
         return;
       }
       var ok = r.status === 200 && r.json.status === 'ok';
       S.journalLoaded = ok;
-      $('journal-error').hidden = ok;
-      $('journal-empty').hidden = true;
-      $('journal-truncated').hidden = true;
-      $('journal-body').replaceChildren();
+      S.journal = ok ? r.json : null;
+      S.journalErr = ok ? '' : (str(r.json.error) || K('unexpectedReply', r.status));
       updateDisabled();
-      if (!ok) {
-        setText($('journal-error-text'), str(r.json.error) || 'Réponse inattendue du serveur (code ' + r.status + ').');
-        return;
-      }
-      renderJournal(r.json);
+      paintJournal();
     });
   }
 
@@ -1904,7 +2326,7 @@ legend.lbl { float: none; }
     try {
       body = buildBody();
     } catch (e) {
-      setResult('err', 'Enregistrement impossible', 'Un champ contient un caractère qui n\'est pas du texte valide. Rien n\'a été envoyé.', false);
+      setResult('err', K('saveImpossibleTitle'), K('saveImpossibleBody'), false);
       return;
     }
     clearResult();
@@ -1926,48 +2348,51 @@ legend.lbl { float: none; }
         if (j.test_hooks === true) S.testHooks = true;
         render();
         if (j.status === 'saved' && S.check && S.check.content_changed) {
-          setResult('warn', TA.savedTitle, TA.savedBody, false);
+          setResult('warn', K('savedTitle'), K('savedBody'), false);
           acceptOpen();
         } else if (j.status === 'saved') {
-          setResult('ok', 'Enregistré', 'config.toml a été réécrit. Le contrôle ci-dessous reflète le nouveau fichier.', false);
+          setResult('ok', K('savedOkTitle'), K('savedOkBody'), false);
         } else {
-          setResult('ok', 'Déjà à jour', 'Le fichier contenait déjà exactement ce texte : rien n\'a été écrit.', false);
+          setResult('ok', K('unchangedTitle'), K('unchangedBody'), false);
         }
         return;
       }
       if (r.status === 409) {
         S.conflict = true;
         render();
-        setResult('warn', 'Le fichier a changé sur le disque depuis le chargement', sentence(j.error) + 'L\'autre version est conservée. Rechargez pour repartir d\'elle ; vos modifications resteront visibles ici jusque-là.', true);
+        setResult('warn', K('conflictTitle'), [sentence(j.error), K('conflictRest')], true);
         return;
       }
       if (r.status === 422) {
         setDup(j.conflict);
-        setResult('err', 'Enregistrement refusé, rien n\'a été écrit', str(j.error), false);
+        setResult('err', K('refusedTitle'), str(j.error), false);
         return;
       }
       if (r.status === 503) {
-        setResult('err', 'Écriture impossible, l\'ancien fichier est intact', str(j.error), false);
+        setResult('err', K('writeFailedTitle'), str(j.error), false);
         return;
       }
-      var why = {
-        400: 'Requête mal formée',
-        408: 'Le serveur n\'a pas reçu la requête à temps',
-        413: 'Document trop volumineux (64 Kio au plus)'
-      }[r.status] || 'Enregistrement refusé par le serveur (code ' + r.status + ')';
-      setResult('err', why, sentence(j.error) + 'Rien n\'a été écrit.', false);
+      var why = { 400: K('saveBadRequest'), 408: K('saveTimeout'), 413: K('saveTooLarge') }[r.status];
+      setResult('err', why || K('saveRefused', r.status), [sentence(j.error), K('nothingWritten')], false);
     });
   }
 
   /* ---------- accept from the page ---------- */
 
   /* The code is shown by the server in a window of its own, never here: this
-     page only sends back what the operator types. */
-  var accepting = { id: '' };
+     page only sends back what the operator types. msg and err are texts to
+     paint, so the modal can change language while a challenge is pending. */
+  var accepting = { id: '', msg: '', err: '' };
+
+  function paintAccept() {
+    setText($('accept-msg'), resolve(accepting.msg));
+    setText($('accept-err-text'), resolve(accepting.err));
+  }
 
   function acceptShowError(text) {
     accepting.id = '';
-    setText($('accept-err-text'), text);
+    accepting.err = text;
+    paintAccept();
     $('accept-err').hidden = false;
     $('accept-restart').hidden = false;
     $('accept-ok').disabled = true;
@@ -1981,18 +2406,21 @@ legend.lbl { float: none; }
 
   function acceptStart() {
     accepting.id = '';
+    accepting.err = '';
     $('accept-err').hidden = true;
     $('accept-restart').hidden = true;
     $('accept-code').value = '';
     $('accept-code').disabled = true;
-    setText($('accept-msg'), TA.waiting);
+    accepting.msg = K('acceptWaiting');
+    paintAccept();
     acceptBusy(true);
     call('POST', '/api/accept/start', '').then(function (r) {
       if (unreachable(r)) { $('accept-modal').close(); return; }
       var j = r.json;
       if (r.status === 200 && j.status === 'started') {
         accepting.id = str(j.challenge);
-        setText($('accept-msg'), TA.shown(str(j.expires_in)));
+        accepting.msg = K('acceptShown', N(j.expires_in));
+        paintAccept();
         $('accept-code').disabled = false;
         acceptBusy(false);
         $('accept-code').focus();
@@ -2000,11 +2428,11 @@ legend.lbl { float: none; }
       }
       if (r.status === 200 && j.status === 'nothing') {
         $('accept-modal').close();
-        setResult('ok', TA.nothingTitle, TA.nothingBody, false);
+        setResult('ok', K('acceptNothingTitle'), K('acceptNothingBody'), false);
         return;
       }
       acceptBusy(false);
-      acceptShowError(str(j.error) || TA.fallback);
+      acceptShowError(str(j.error) || K('acceptFallback'));
     });
   }
 
@@ -2027,11 +2455,11 @@ legend.lbl { float: none; }
         $('accept-modal').close();
         if (j.check && typeof j.check === 'object') S.check = j.check;
         render();
-        setResult('ok', TA.doneTitle, TA.doneBody, false);
+        setResult('ok', K('acceptDoneTitle'), K('acceptDoneBody'), false);
         return;
       }
       acceptBusy(false);
-      acceptShowError(str(j.error) || TA.fallback);
+      acceptShowError(str(j.error) || K('acceptFallback'));
     });
   }
 
@@ -2040,11 +2468,11 @@ legend.lbl { float: none; }
     call('POST', '/api/stop', '').then(function (r) {
       setBusy(false);
       if (r.down || r.status === 200) {
-        goStopped('Le serveur a été arrêté à votre demande.');
+        goStopped(K('stoppedByYou'));
         return;
       }
       if (unreachable(r)) return;
-      setResult('err', 'Arrêt impossible', str(r.json.error) || 'Réponse inattendue du serveur (code ' + r.status + ').', false);
+      setResult('err', K('stopFailedTitle'), str(r.json.error) || K('unexpectedReply', r.status), false);
     });
   }
 
@@ -2072,10 +2500,6 @@ legend.lbl { float: none; }
   /* ---------- boot ---------- */
 
   function bindTabs() {
-    $('tabs').setAttribute('aria-label', T.tabsLabel);
-    setText($('tab-config-label'), T.tabConfig);
-    setText($('tab-journal-label'), T.tabJournal);
-    setText($('btn-journal-refresh-label'), T.journalRefresh);
     PANELS.forEach(function (name) {
       $('tab-' + name).addEventListener('click', function () { switchPanel(name, false); });
     });
@@ -2083,8 +2507,16 @@ legend.lbl { float: none; }
     $('btn-journal-refresh').addEventListener('click', function () { loadJournal(); });
   }
 
+  function bindLanguage() {
+    LANGS.forEach(function (lang) {
+      var radio = $('lang-' + lang);
+      radio.addEventListener('change', function () { if (radio.checked) chooseLanguage(lang); });
+    });
+  }
+
   function boot() {
     bindTabs();
+    bindLanguage();
     bindDefaultMode();
     bindRights();
     $('btn-save').addEventListener('click', save);
@@ -2099,6 +2531,8 @@ legend.lbl { float: none; }
     window.addEventListener('beforeunload', function (e) {
       if (S.dirty && !S.stopped) { e.preventDefault(); e.returnValue = ''; }
     });
+
+    applyLanguage(storedLanguage() || detectLanguage());
 
     if (TOKEN === '') {
       S.view = 'notoken';
