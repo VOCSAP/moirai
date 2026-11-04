@@ -1756,7 +1756,7 @@ fn is_option(w: &Word, name: &str) -> bool {
         && t.len() > 1
         && t.starts_with('/')
         && !t[1..].contains(['/', '\\'])
-        && (t.len() <= 3 || t.contains(':') || t[1..].chars().all(|c| c.is_ascii_uppercase()))
+        && (t.len() <= 3 || t.contains(':') || t[1..].chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// A double-quoted word as written that is a static prefix, one variable and a
@@ -2883,24 +2883,26 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `cp` and `copy` write their last operand and, into a folder, `dest/<leaf>`
+    /// of each source. `robocopy` and `xcopy` take the source and the destination
+    /// first; what follows is a filter or an option value, and the destination is
+    /// read as a zone without a generator: it renews, it never grants.
     fn copy(&mut self, name: &str, args: &[Word], base: &Base) {
         let mut positional: Vec<&Word> = Vec::new();
-        let mut recursive = false;
         for w in args {
             if !w.dynamic && w.assign.is_some() {
                 continue;
             }
             if w.dynamic || !is_option(w, name) {
                 positional.push(w);
-                continue;
             }
-            let t = w.text.as_str();
-            recursive |= match name {
-                "xcopy" => t.eq_ignore_ascii_case("/e") || t.eq_ignore_ascii_case("/s"),
-                "cp" if t.starts_with("--") => matches!(t, "--recursive" | "--archive"),
-                "cp" => t[1..].contains(['r', 'R', 'a']),
-                _ => false,
-            };
+        }
+        if matches!(name, "xcopy" | "robocopy") {
+            positional.truncate(2);
+            if let [_, dest] = positional[..] {
+                let origin = self.origin(base);
+                self.zone_dir(dest, origin.as_deref());
+            }
         }
         let last = positional.len().saturating_sub(1);
         for (k, w) in positional.iter().enumerate() {
@@ -2910,7 +2912,7 @@ impl<'a> Parser<'a> {
                 self.emit(w, base);
             }
         }
-        if recursive && positional.len() >= 2 {
+        if matches!(name, "cp" | "copy") && positional.len() >= 2 {
             let dest = positional[positional.len() - 1];
             for src in &positional[..positional.len() - 1] {
                 if let Some(seg) = last_segment(src) {
@@ -3119,7 +3121,6 @@ impl<'a> Parser<'a> {
                         | "body" | "contenttype" | "uri" | "timeoutsec"
                 );
             if is("recurse", 3) {
-                p.recurse = true;
                 continue;
             }
             if !valued {
@@ -3204,11 +3205,9 @@ impl<'a> Parser<'a> {
             };
             if let Some(dest) = dest {
                 self.emit_written(dest, &None);
-                if p.recurse {
-                    for src in sources {
-                        if let Some(seg) = last_segment(src) {
-                            self.emit_joined(dest, &seg, &None);
-                        }
+                for src in sources {
+                    if let Some(seg) = last_segment(src) {
+                        self.emit_joined(dest, &seg, &None);
                     }
                 }
             }
@@ -3238,7 +3237,6 @@ struct PsArgs {
     unknown: Vec<Word>,
     /// Every word that is not a parameter or its value, unknown ones included, in order.
     ordered: Vec<Word>,
-    recurse: bool,
 }
 
 /// Aliases and functions that take PowerShell parameters and are written
@@ -3488,17 +3486,36 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_copy_adds_no_source_segment() {
-        assert_eq!(bash("cp a.txt dest"), vec![r"C:\work\a.txt", r"C:\work\dest"]);
+    fn a_copy_names_the_leaf_of_each_source_inside_the_destination() {
+        assert_eq!(bash("cp a.txt dest"), vec![r"C:\work\a.txt", r"C:\work\dest", r"C:\work\dest\a.txt"]);
+        assert_eq!(
+            bash("cp a.txt sub/b.txt dest/"),
+            vec![r"C:\work\a.txt", r"C:\work\sub\b.txt", r"C:\work\dest", r"C:\work\dest\a.txt", r"C:\work\dest\b.txt"]
+        );
+        assert!(has(&bash("copy a.txt dest"), r"C:\work\dest\a.txt"));
         assert!(!has(&bash("cp -r src dest"), r"C:\work\dest\x"));
+        assert_eq!(bash("cp *.txt dest"), vec![r"C:\work\dest"], "a glob has no leaf");
+        assert!(!bash("cp $SRC /c/dest").iter().any(|p| p.starts_with(r"C:\dest\")), "a dynamic source has no leaf");
     }
 
     #[test]
-    fn xcopy_with_e_adds_the_source_segment_and_its_switches_are_not_candidates() {
+    fn xcopy_and_robocopy_name_the_destination_as_the_second_positional_and_never_the_source_leaf() {
         let r = bash(r"xcopy src dest /E /I /Y");
-        assert!(has(&r, r"C:\work\dest\src") && has(&r, r"C:\work\dest"));
-        assert!(!r.iter().any(|p| p.ends_with(r"\E") || p.ends_with(r"\I")));
-        assert!(!has(&bash("xcopy src dest /I"), r"C:\work\dest\src"));
+        assert_eq!(r, vec![r"C:\work\src", r"C:\work\dest"]);
+        let r = bash("robocopy src dest *.txt /XD skip other /E");
+        assert_eq!(r, vec![r"C:\work\src", r"C:\work\dest"], "a filter or the value of /XD is no path");
+        assert_eq!(bash("xcopy /purge src dest"), vec![r"C:\work\src", r"C:\work\dest"], "a lowercase switch is a switch");
+        assert_eq!(bash("robocopy src dest /move"), vec![r"C:\work\src", r"C:\work\dest"]);
+        assert_eq!(bash("robocopy src dest /create /mir"), vec![r"C:\work\src", r"C:\work\dest"]);
+    }
+
+    #[test]
+    fn xcopy_and_robocopy_read_their_destination_as_a_zone_without_a_generator() {
+        let dest = zone(r"C:\work\dest", false);
+        assert_eq!(zones("xcopy src dest /E"), dest);
+        assert_eq!(zones("robocopy src dest *.txt /e"), dest);
+        assert!(zones("robocopy src dest /MOV").is_empty(), "a move verb makes the zone inert");
+        assert!(zones("cp a dest").is_empty());
     }
 
     #[test]
@@ -3580,18 +3597,19 @@ mod tests {
 
     #[test]
     fn powershell_destination_and_outfile_are_candidates() {
-        assert_eq!(ps("Copy-Item a.txt -Destination b.txt"), vec![r"C:\work\b.txt"]);
+        assert_eq!(ps("Copy-Item a.txt -Destination b.txt"), vec![r"C:\work\b.txt", r"C:\work\b.txt\a.txt"]);
         assert_eq!(ps("Invoke-WebRequest -Uri https://example.com/f -OutFile dl\\f.zip"), vec![r"C:\work\dl\f.zip"]);
         assert_eq!(ps("Move-Item a b"), vec![r"C:\work\a", r"C:\work\b"]);
         assert_eq!(ps("Set-Content -Path f.txt -Value hi"), vec![r"C:\work\f.txt"]);
     }
 
     #[test]
-    fn powershell_recursive_copy_adds_the_source_segment() {
+    fn powershell_copy_names_the_source_leaf_inside_the_destination() {
         let r = ps(r"Copy-Item src dest -Recurse");
         assert_eq!(r, vec![r"C:\work\dest", r"C:\work\dest\src"]);
         assert!(has(&ps(r"cp -Recurse -Path C:\a\src -Destination dest"), r"C:\work\dest\src"));
-        assert!(!has(&ps("Copy-Item src dest"), r"C:\work\dest\src"));
+        assert!(has(&ps("Copy-Item src dest"), r"C:\work\dest\src"));
+        assert!(has(&ps("Copy-Item a.txt dest"), r"C:\work\dest\a.txt"));
     }
 
     #[test]
@@ -3894,8 +3912,7 @@ mod tests {
     fn a_native_command_in_powershell_follows_the_same_rules_as_in_bash() {
         assert_eq!(ps("git clone https://example.com/x/p.git"), vec![r"C:\work\p"]);
         assert_eq!(ps("cargo new foo"), vec![r"C:\work\new", r"C:\work\foo"]);
-        let r = ps("xcopy src dest /E");
-        assert!(has(&r, r"C:\work\dest\src"));
+        assert_eq!(ps("xcopy src dest /E"), vec![r"C:\work\src", r"C:\work\dest"]);
     }
 
     const TEMP: &str = r"C:\Users\u\AppData\Local\Temp";

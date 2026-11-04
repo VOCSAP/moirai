@@ -1185,13 +1185,13 @@ fn a_generator_next_to_a_plain_copy_still_grants_the_single_new_folder() {
 }
 
 #[test]
-fn a_move_verb_leaves_the_named_candidates_to_the_older_rules() {
+fn a_folder_made_in_another_stage_of_a_command_that_announces_a_move_is_not_granted() {
     let rig = Rig::new();
     let plain = rig.at("plain");
     rig.bash("t1", &plain, "mkdir made; mv a b", || {
         mk(&plain.join("made"));
     });
-    assert_eq!(rig.right_paths(), paths(&[plain.join("made")]));
+    assert!(rig.rights().is_empty(), "{:?}", rig.right_paths());
 }
 
 #[test]

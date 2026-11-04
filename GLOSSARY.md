@@ -21,7 +21,7 @@ Lecture, par un seul handle, des enfants directs d'un dossier (identité, attrib
 _À éviter_ : scan, parcours
 
 **Déplacement annoncé** :
-Déplacement (`mv`, `git mv`, `move`, `ren`, `Move-Item`, `Rename-Item`, `robocopy /MOV`) que le texte d'une commande Bash ou PowerShell montre, avec ses sources et sa destination, lues au Pre. Un déplacement que le texte ne montre pas (script, programme, `eval`, commande dynamique, Explorateur) n'est pas annoncé : c'est la limite acceptée, sans marque ni refus. Une destination que le texte ne permet pas de lire n'est refusée que si un droit valide pourrait être touché.
+Déplacement (`mv`, `git mv`, `move`, `ren`, `Move-Item`, `Rename-Item`, `robocopy /MOV`) que le texte d'une commande Bash ou PowerShell montre, avec ses sources et sa destination, lues au Pre. Un mot de déplacement vu dans un texte opaque (`sh -c`, `eval`, bloc PowerShell, document ici donné à un interpréteur), ou dans le texte brut sans que rien l'ait annoncé (filet), est aussi un déplacement annoncé, de destination inconnue. Un déplacement sans aucun mot de déplacement (programme, script, commande dynamique, Explorateur) n'est pas annoncé : c'est la limite acceptée, sans marque ni refus. Une destination que le texte ne permet pas de lire n'est refusée que si un droit valide pourrait être touché. Une commande qui annonce un déplacement n'obtient aucune création (C3).
 _À éviter_ : move détecté, déplacement deviné
 
 **Marque** :

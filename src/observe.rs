@@ -55,13 +55,21 @@ const CALL_BUDGET: Duration = Duration::from_millis(500);
 
 /// What a shell window stores: the candidates the Pre could read, the time it
 /// used, and the instant it read the folders at (file system ticks). A window
-/// of an older version has neither of the last two, and no inventory.
+/// of an older version has neither of the last two, and no inventory. `announced`
+/// is whether the command announced a move; a window that does not say counts as
+/// one that did.
 #[derive(Serialize, Deserialize)]
 struct ShellWindow {
     spent_ms: u64,
     #[serde(default)]
     opened: u64,
+    #[serde(default = "announced_by_default")]
+    announced: bool,
     candidates: Vec<Marked>,
+}
+
+fn announced_by_default() -> bool {
+    true
 }
 
 /// A candidate as the Pre noted it, with the role its command gives it.
@@ -479,10 +487,10 @@ fn shell_snapshot(
 
     // Only a generator zone grants. The working folder and a zone named without
     // a generator are read to renew. A folder with both parts is read once. A
-    // command with a move verb reads none: what a move brings in has a fresh
-    // identity and creation date, like a creation.
+    // command with a move verb, or that announces a move, reads none: what a move
+    // brings in has a fresh identity and creation date, like a creation.
     let mut roots: Vec<Inventory> = Vec::new();
-    if !selection.read_only && !selection.moves {
+    if !selection.read_only && !selection.moves && selection.announced.is_empty() {
         let blank = |root: &str, cwd, zone| Inventory {
             root: root.to_string(),
             cwd,
@@ -537,7 +545,12 @@ fn shell_snapshot(
         return Ok(None);
     }
     let spent_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let snapshot = serde_json::to_string(&ShellWindow { spent_ms, opened, candidates: read })
+    let snapshot = serde_json::to_string(&ShellWindow {
+        spent_ms,
+        opened,
+        announced: !selection.announced.is_empty(),
+        candidates: read,
+    })
         .map_err(|e| rejected(format!("cannot record the snapshot: {e}")))?;
     Ok(Some(ShellPre { snapshot, inventories }))
 }
@@ -596,6 +609,7 @@ fn grant_shell(
     let window: ShellWindow = serde_json::from_str(text).map_err(|_| rejected("the snapshot of the window is unreadable"))?;
     let budget = Budget::new(ctx.fault.as_deref(), started, window.spent_ms);
     let opened = window.opened;
+    let announced = window.announced;
     let named = window.candidates.len();
     let mut changed = Vec::new();
     for (n, Marked { role, snap }) in window.candidates.into_iter().enumerate() {
@@ -606,7 +620,8 @@ fn grant_shell(
         slow(ctx.fault.as_deref());
         let Ok(after) = measured else { continue };
         let decision = acquire::decide_candidate(&snap, &after, role);
-        if decision != Decision::Nothing {
+        // A move across volumes leaves a fresh folder that looks like a creation.
+        if decision != Decision::Nothing && !(announced && matches!(decision, Decision::Creation(_))) {
             changed.push((snap, decision, after.folder));
         }
     }
