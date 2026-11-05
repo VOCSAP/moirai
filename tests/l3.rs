@@ -396,11 +396,12 @@ fn other_moira_commands_and_mentions_of_the_reserved_ones_pass() {
             "moira trash ls",
             "moira config check",
             "moira config ui",
+            "moira db migrate",
             "moira purge",
             "cat moira.txt",
         ],
     );
-    passed_all(&rig, "PowerShell", &["moira ls", "Write-Output 'moira grant'", "moira rm x"]);
+    passed_all(&rig, "PowerShell", &["moira ls", "moira db migrate", "Write-Output 'moira grant'", "moira rm x"]);
 }
 
 // ------------------------------------------------------------------- G3

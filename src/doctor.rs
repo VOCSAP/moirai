@@ -219,7 +219,7 @@ fn data(dirs: &Result<Dirs, MoiraError>) -> Check {
             Ok(v) => note(
                 Status::Warn,
                 format!(
-                    "moira.db is at schema {v}, this binary expects {}; a command that writes migrates an older one, a newer one needs a newer moira",
+                    "moira.db is at schema {v}, this binary expects {}; `moira db migrate` upgrades an older one, a newer one needs a newer moira",
                     Registry::latest_schema()
                 ),
             ),

@@ -195,6 +195,23 @@ impl Rig {
         let log = std::fs::read(self.home.join("moira.db-wal")).ok().filter(|b| !b.is_empty());
         (std::fs::read(self.home.join("moira.db")).unwrap(), log)
     }
+
+    /// Puts the main database back one schema, as it is after a binary with a newer one is installed.
+    /// With `repairable` the last migration can run again; without it, it fails midway.
+    fn age(&self, repairable: bool) {
+        let conn = rusqlite::Connection::open(self.home.join("moira.db")).unwrap();
+        if repairable {
+            conn.execute_batch("DROP TABLE rm_refusals;").unwrap();
+        }
+        conn.pragma_update(None, "user_version", Registry::latest_schema() - 1).unwrap();
+    }
+
+    /// The schema and the number of rights, read without migrating.
+    fn schema_and_rights(&self) -> (i64, i64) {
+        let conn = rusqlite::Connection::open_with_flags(self.home.join("moira.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let version = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        (version, conn.query_row("SELECT count(*) FROM rights", [], |r| r.get(0)).unwrap())
+    }
 }
 
 fn quiet(out: &Output) -> Vec<String> {
@@ -592,6 +609,70 @@ fn a_post_that_grants_nothing_does_not_write_the_main_database() {
     rig.write_through("t2", &rig.at("plain/D/f.txt"), "a longer content than before");
     assert_eq!(rig.main_db(), before, "a change the mode does not reward");
     assert!(rig.rights().is_empty());
+}
+
+#[test]
+fn a_post_that_observed_a_write_migrates_an_older_database_and_grants() {
+    let rig = Rig::new();
+    rig.age(true);
+    let file = rig.at("plain/a/b/f.txt");
+    silent(&rig.pre("t1", &file));
+    assert_eq!(rig.schema_and_rights().0, Registry::latest_schema() - 1, "the Pre leaves the database alone");
+    put(&file, "x");
+    silent(&rig.post("t1", &file));
+    assert_eq!(rig.schema_and_rights(), (Registry::latest_schema(), 1));
+    assert_eq!(rig.right_paths(), [rig.at("plain/a").to_str().unwrap()]);
+}
+
+#[test]
+fn a_post_that_observed_no_write_leaves_an_older_database_as_it_is() {
+    let rig = Rig::new();
+    put(&rig.at("plain/D/f.txt"), "before");
+    rig.age(true);
+    let before = rig.main_db();
+    silent(&rig.pre("t1", &rig.at("plain/D/f.txt")));
+    silent(&rig.post("t1", &rig.at("plain/D/f.txt")));
+    assert_eq!(rig.main_db(), before);
+    assert_eq!(rig.schema_and_rights(), (Registry::latest_schema() - 1, 0));
+}
+
+#[test]
+fn a_migration_that_fails_midway_grants_nothing_and_leaves_the_older_schema_whole() {
+    let rig = Rig::new();
+    rig.age(false);
+    let file = rig.at("plain/a/f.txt");
+    silent(&rig.pre("t1", &file));
+    put(&file, "x");
+    one_line(&rig.post("t1", &file));
+    assert_eq!(rig.schema_and_rights(), (Registry::latest_schema() - 1, 0));
+    assert_eq!(rig.windows_state(S1, "t1"), Some(State::Closed));
+}
+
+#[test]
+fn two_posts_migrating_at_once_migrate_once_and_both_grant() {
+    let rig = Rig::new();
+    rig.age(true);
+    let files = [(S1, "t1", rig.at("plain/a/f.txt")), (S2, "t2", rig.at("plain/b/f.txt"))];
+    for (session, id, file) in &files {
+        silent(&rig.pre_as(session, "Write", id, file));
+        put(file, "x");
+    }
+    let children: Vec<_> = files
+        .iter()
+        .map(|(session, id, file)| {
+            let mut c = rig.command();
+            c.args(["hook", "PostToolUse"]).env("MOIRA_NOW", real_now().to_string());
+            c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = c.spawn().unwrap();
+            let payload = rig.payload("PostToolUse", session, "Write", id, file);
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), &serde_json::to_vec(&payload).unwrap()).unwrap();
+            child
+        })
+        .collect();
+    for child in children {
+        silent(&child.wait_with_output().unwrap());
+    }
+    assert_eq!(rig.schema_and_rights(), (Registry::latest_schema(), 2));
 }
 
 #[test]

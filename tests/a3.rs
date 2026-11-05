@@ -1327,6 +1327,66 @@ fn db_init_refuses_when_the_database_exists() {
     expect_code(w.run(&plain_env(), w.root(), &["db", "init"]), Code::Db, 1);
 }
 
+fn age_database(w: &World) {
+    let conn = rusqlite::Connection::open(w.dirs.db_file()).unwrap();
+    conn.execute_batch("DROP TABLE rm_refusals;").unwrap();
+    conn.pragma_update(None, "user_version", moira::registry::Registry::latest_schema() - 1).unwrap();
+}
+
+fn schema_of(w: &World) -> i64 {
+    rusqlite::Connection::open(w.dirs.db_file()).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn db_migrate_upgrades_an_older_database_from_a_console_and_from_a_tool_call() {
+    let latest = moira::registry::Registry::latest_schema();
+    for env in [plain_env(), env_with(&[("CLAUDECODE", "1")])] {
+        let w = world();
+        w.start();
+        age_database(&w);
+        let out = w.run(&env, w.root(), &["db", "migrate"]).unwrap();
+        assert!(out.contains(&format!("schema {latest}")), "{out}");
+        assert_eq!(schema_of(&w), latest);
+    }
+}
+
+#[test]
+fn db_migrate_leaves_a_current_database_file_byte_for_byte() {
+    let w = world();
+    w.start();
+    let before = db_bytes(&w.dirs.db_dir)[0].clone();
+    let out = w.run(&plain_env(), w.root(), &["db", "migrate"]).unwrap();
+    assert!(out.contains("already"), "{out}");
+    assert_eq!(db_bytes(&w.dirs.db_dir)[0], before);
+}
+
+#[test]
+fn db_migrate_refuses_a_newer_database_and_never_downgrades_it() {
+    let w = world();
+    w.start();
+    let newer = moira::registry::Registry::latest_schema() + 1;
+    rusqlite::Connection::open(w.dirs.db_file()).unwrap().pragma_update(None, "user_version", newer).unwrap();
+    let f = expect_code(w.run(&plain_env(), w.root(), &["db", "migrate"]), Code::Db, 1);
+    assert!(f.stderr.contains("upgrade moira"), "{}", f.stderr);
+    assert_eq!(schema_of(&w), newer);
+}
+
+#[test]
+fn db_migrate_does_not_create_a_missing_database() {
+    let w = world();
+    expect_code(w.run(&plain_env(), w.root(), &["db", "migrate"]), Code::Db, 1);
+    assert!(!w.dirs.db_file().exists());
+}
+
+#[test]
+fn a_read_only_refusal_of_an_older_database_names_db_migrate() {
+    let w = world();
+    w.start();
+    age_database(&w);
+    let f = expect_code(w.run(&plain_env(), w.root(), &["config", "check"]), Code::Db, 1);
+    assert!(f.stderr.contains("`moira db migrate`"), "{}", f.stderr);
+}
+
 #[test]
 fn config_accept_fixes_changed_locations() {
     let mut w = world();

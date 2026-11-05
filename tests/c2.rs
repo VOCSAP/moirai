@@ -575,6 +575,25 @@ fn a_mark_that_cannot_be_written_blocks_the_call_and_leaves_no_window_and_no_mar
 }
 
 #[test]
+fn a_database_at_an_older_schema_blocks_a_move_at_the_pre_and_the_reason_names_db_migrate() {
+    let rig = Rig::new();
+    let hold = rig.at("area/hold");
+    rig.seed(&hold);
+    let source = put(&rig.at("plain/f.txt"));
+    let conn = rusqlite::Connection::open(rig.home.join("moira.db")).unwrap();
+    conn.execute_batch("DROP TABLE rm_refusals;").unwrap();
+    conn.pragma_update(None, "user_version", Registry::latest_schema() - 1).unwrap();
+    drop(conn);
+
+    let reason = blocked(&rig.bash("t1", &format!("mv {} {}", slashes(&source), slashes(&hold))));
+    assert!(reason.contains("`moira db migrate`"), "{reason}");
+    let conn = rusqlite::Connection::open(rig.home.join("moira.db")).unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, Registry::latest_schema() - 1, "the Pre does not migrate");
+    assert_eq!(rig.window("t1"), None);
+}
+
+#[test]
 fn a_registry_locked_beyond_the_busy_timeout_blocks_the_call() {
     let rig = Rig::new();
     let hold = rig.at("area/hold");

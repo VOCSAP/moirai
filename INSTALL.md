@@ -36,6 +36,8 @@ The command prints `build=`, `hooks=`, `config=` and `db=`. An installed binary 
 
 On a new machine, `moira config check` answers `MOIRA-E-DB: no moira database yet`: run `moira db init` once, from an operator console. Later, `moira db init` recreates a missing database and loses the rights, scopes and revocations it held.
 
+After installing a binary whose database schema is newer, the database stays at the previous schema until something writes to it. The hook migrates it at the first Post that observes a write; until then the Pre of a call that announces a move is refused, and the message names the remedy. `moira db migrate` upgrades it at once, does nothing on a current database, refuses a newer one, and is allowed from a tool call.
+
 Commands reserved to the operator: `grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. They display a random code on the console, act only if you type it back, and are refused from a Claude Code tool call.
 
 Run them from Windows Terminal. Under Git Bash (mintty), a native program has no visible Windows console: prefix with `winpty`. Never run them from a Claude Code tool call: the console is hidden there and the command fails after 120 s (plan, "Known limits", confirmation by retyped code).

@@ -25,7 +25,7 @@ pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|ws
        moira forget <scope>\n\
        moira ls [--all] [--json] [--size]\n\
        moira config check | config accept | config ui [--stop]\n\
-       moira db init | clock reset\n\
+       moira db init | db migrate | clock reset\n\
        moira hook <event>\n\
        moira doctor [--json]\n\
        moira paths";
@@ -111,6 +111,7 @@ pub enum Command {
     ConfigAccept,
     ConfigUi { action: UiAction },
     DbInit,
+    DbMigrate,
     ClockReset,
     /// Any arguments parse: an unusable invocation must not exit non-zero,
     /// which Claude Code would read as a decision.
@@ -283,7 +284,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         },
         "db" => match rest {
             [a] if a == "init" => Ok(Command::DbInit),
-            _ => Err("db takes init".into()),
+            [a] if a == "migrate" => Ok(Command::DbMigrate),
+            _ => Err("db takes init or migrate".into()),
         },
         "clock" => match rest {
             [a] if a == "reset" => Ok(Command::ClockReset),
@@ -358,6 +360,7 @@ fn dispatch(args: &[String], ctx: &Context, carry: &mut Option<Carry>) -> Result
             UiAction::Serve => ui::serve_process(ctx),
         },
         Command::DbInit => db_init(ctx),
+        Command::DbMigrate => db_migrate(ctx),
         Command::ClockReset => clock_reset(ctx),
         Command::Hook { event } => observe::run(ctx, &event),
         Command::Doctor { json } => doctor::run(ctx, json),
@@ -435,6 +438,20 @@ fn db_init(ctx: &Context) -> Result<String, Failure> {
         "recreated the database {}; rights, scopes and revocations it held are gone\n",
         escape(&dirs.db_file().display().to_string())
     ))
+}
+
+/// Upgrades an older database to this binary's schema and touches nothing else:
+/// a current one is left as it is, a newer one is refused.
+fn db_migrate(ctx: &Context) -> Result<String, Failure> {
+    let refuse = |e: MoiraError| Failure::refused("db migrate", &e);
+    let dirs = ctx.dirs().map_err(refuse)?;
+    match Registry::open_read_only(&dirs.db_dir) {
+        Ok(_) => return Ok(format!("the database is already at schema {}\n", Registry::latest_schema())),
+        Err(e) if e.is_older_schema() => {}
+        Err(e) => return Err(refuse(e)),
+    }
+    Registry::open(&dirs.db_dir).map_err(refuse)?;
+    Ok(format!("the database is now at schema {}\n", Registry::latest_schema()))
 }
 
 /// Shows the operator the scope as the registry holds it, so the key is

@@ -56,13 +56,15 @@ moira grant <dir> [--repo <path> | --session <uuid>]
 moira forget <scope>
 moira ls [--all] [--json] [--size]
 moira config check | config accept | config ui [--stop]
-moira db init | clock reset
+moira db init | db migrate | clock reset
 moira hook <event>
 moira doctor [--json]
 moira paths
 ```
 
 `moira grant` donne le dossier au scope du dépôt du dossier de travail ; `--repo <path>` désigne ce dépôt à la place (celui qui contient `<path>`, un worktree donnant le même scope), de sorte que l'opérateur peut accorder depuis n'importe quel dossier, et `--session <uuid>` désigne le scope d'une session.
+
+`moira db migrate` met à niveau une base laissée à un schéma plus ancien par un binaire plus récent ; elle ne fait rien sur une base à jour, refuse une base plus récente et est autorisée depuis un appel d'outil. Sans elle, le hook migre la base au premier Post qui constate une écriture ; le Pre d'un appel qui annonce un déplacement est refusé d'ici là.
 
 `moira doctor` vérifie le câblage de ce poste et affiche une ligne par contrôle, `ok`, `warn` ou `fail` : le binaire (une compilation `test-hooks` est un échec), le premier `moira.exe` du `PATH`, les dossiers de données et les bases (ouvertes en lecture seule), la configuration, les hooks de Claude Code (plugin ou `settings.json`, jamais les deux), les règles de refus facultatives et le serveur de la page de configuration. Il n'écrit rien, est autorisé depuis un appel d'outil et sort en code 1 quand un contrôle échoue.
 

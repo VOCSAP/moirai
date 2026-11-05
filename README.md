@@ -56,13 +56,15 @@ moira grant <dir> [--repo <path> | --session <uuid>]
 moira forget <scope>
 moira ls [--all] [--json] [--size]
 moira config check | config accept | config ui [--stop]
-moira db init | clock reset
+moira db init | db migrate | clock reset
 moira hook <event>
 moira doctor [--json]
 moira paths
 ```
 
 `moira grant` gives the folder to the scope of the repository of the working directory; `--repo <path>` names that repository instead (the one containing `<path>`, a worktree giving the same scope), so the operator can grant from any folder, and `--session <uuid>` names a session scope.
+
+`moira db migrate` upgrades a database left at an older schema by a newer binary; it does nothing on a current one, refuses a newer one, and is allowed from a tool call. Without it, the hook migrates the database at the first Post that observes a write; the Pre of a call that announces a move is refused until then.
 
 `moira doctor` checks the wiring on this machine and prints one line per check, `ok`, `warn` or `fail`: the binary (a `test-hooks` build is a failure), the first `moira.exe` on `PATH`, the data folders and databases (opened read-only), the configuration, the Claude Code hooks (plugin or `settings.json`, never both), the optional deny rules and the configuration page server. It writes nothing, is allowed from a tool call, and exits with code 1 when a check fails.
 

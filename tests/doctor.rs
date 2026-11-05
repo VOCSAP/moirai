@@ -10,6 +10,7 @@ use common::{operator_chain, plain_env, tool_chain, tool_env, World};
 use moira::caller::Env;
 use moira::observe::EVENTS;
 use moira::plugin_hooks::expected_matcher;
+use moira::registry::Registry;
 use serde_json::{json, Value};
 
 struct Report {
@@ -324,6 +325,22 @@ fn a_machine_where_moira_never_ran_fails_the_data_check_and_gets_nothing_created
     assert_eq!(r.status("config"), "fail");
     assert!(!w.dirs.db_dir.exists() && !w.dirs.config_dir.exists());
     assert_eq!(snapshot(w.root()), before);
+}
+
+#[test]
+fn an_older_database_is_reported_with_the_command_that_upgrades_it_and_is_not_migrated() {
+    let w = World::new();
+    drop(w.registry());
+    let latest = Registry::latest_schema();
+    let conn = rusqlite::Connection::open(w.dirs.db_file()).unwrap();
+    conn.execute_batch("DROP TABLE rm_refusals;").unwrap();
+    conn.pragma_update(None, "user_version", latest - 1).unwrap();
+    drop(conn);
+    let r = doctor(&w);
+    assert!(r.detail("data").contains("`moira db migrate`"), "{}", r.detail("data"));
+    assert!(r.detail("config").contains("`moira db migrate`"), "{}", r.detail("config"));
+    let conn = rusqlite::Connection::open(w.dirs.db_file()).unwrap();
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), latest - 1);
 }
 
 #[test]

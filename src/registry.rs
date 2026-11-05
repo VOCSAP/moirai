@@ -503,10 +503,17 @@ impl Registry {
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
         let latest = MIGRATIONS.len() as i64;
         let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)?;
+        if (0..latest).contains(&current) {
+            return Err(MoiraError::new(
+                Code::Db,
+                format!("the database is at schema version {current}, older than the {latest} this moira reads; run `moira db migrate`"),
+            )
+            .older_schema());
+        }
         if current != latest {
             return Err(MoiraError::new(
                 Code::Db,
-                format!("the database is at schema version {current}, not {latest}; run a command that writes first, or upgrade moira"),
+                format!("the database is at schema version {current}, not the {latest} this moira reads; upgrade moira"),
             ));
         }
         Ok(Registry { conn })
@@ -1943,6 +1950,27 @@ mod tests {
         let conn = Connection::open(d.path().join(DB_FILE)).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, 0);
+    }
+
+    #[test]
+    fn only_an_older_schema_is_marked_older_and_its_message_names_the_remedy() {
+        let d = dir();
+        drop(Registry::create(d.path()).unwrap());
+        let latest = Registry::latest_schema();
+        let refused_at = |version: i64| {
+            let conn = Connection::open(d.path().join(DB_FILE)).unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            Registry::open_read_only(d.path()).err().expect("must refuse")
+        };
+        let older = refused_at(latest - 1);
+        assert!(older.is_older_schema());
+        assert!(older.message().contains("`moira db migrate`"), "{}", older.message());
+        for version in [latest + 1, -1] {
+            let err = refused_at(version);
+            assert!(!err.is_older_schema(), "{version}");
+            assert!(!err.message().contains("db migrate"), "{}", err.message());
+        }
     }
 
     #[test]

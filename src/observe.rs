@@ -815,10 +815,18 @@ fn post_scope(ctx: &Context, p: &Payload, w: &Window) -> Result<(PathBuf, Dirs),
 
 /// Turns the changes of one Post into the rights they earn and into the
 /// renewal of the rights covering them. Nothing is written to the main
-/// database before one of the two is known; the session is committed first,
+/// database before one of the two is known, except the migration of a database
+/// older than this binary, which an observed write is enough to start; the
+/// session is committed first,
 /// and everything goes under the scope the commit returns, in one transaction.
 fn apply(ctx: &Context, session: &str, cwd: &Path, dirs: &Dirs, observed: &[Observed]) -> Result<(), MoiraError> {
-    let seen = Registry::open_read_only(&dirs.db_dir)?;
+    let seen = match Registry::open_read_only(&dirs.db_dir) {
+        Err(e) if e.is_older_schema() => {
+            drop(Registry::open(&dirs.db_dir)?);
+            Registry::open_read_only(&dirs.db_dir)?
+        }
+        seen => seen?,
+    };
     seen.check_clock(ctx.now)?;
     let loaded = config::load_read_only(ctx.folders, dirs, &seen)?;
     let policy = loaded.rights;

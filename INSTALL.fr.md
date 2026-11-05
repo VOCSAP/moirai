@@ -36,6 +36,8 @@ La commande affiche `build=`, `hooks=`, `config=` et `db=`. Un binaire installé
 
 Sur un poste neuf, `moira config check` répond `MOIRA-E-DB: no moira database yet` : lancez `moira db init` une fois, depuis une console d'opérateur. Plus tard, `moira db init` recrée une base disparue et perd les droits, scopes et révocations qu'elle contenait.
 
+Après l'installation d'un binaire dont le schéma de base est plus récent, la base reste au schéma précédent tant que rien n'y écrit. Le hook la migre au premier Post qui constate une écriture ; d'ici là, le Pre d'un appel qui annonce un déplacement est refusé et le message nomme le remède. `moira db migrate` la met à niveau tout de suite, ne fait rien sur une base à jour, refuse une base plus récente et est autorisée depuis un appel d'outil.
+
 Commandes réservées à l'opérateur : `grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. Elles affichent un code aléatoire sur la console, n'agissent que si vous le retapez, et sont refusées depuis un appel d'outil de Claude Code.
 
 Lancez-les depuis Windows Terminal. Sous Git Bash (mintty), un programme natif n'a pas de console Windows visible : préfixez par `winpty`. Ne les lancez jamais depuis un appel d'outil de Claude Code : la console y est cachée, la commande échoue au bout de 120 s (plan, « Limites connues », confirmation par code recopié).

@@ -65,6 +65,7 @@ impl Code {
 pub struct MoiraError {
     code: Code,
     message: String,
+    older_schema: bool,
 }
 
 impl MoiraError {
@@ -72,7 +73,19 @@ impl MoiraError {
         MoiraError {
             code,
             message: message.into(),
+            older_schema: false,
         }
+    }
+
+    /// Marks the error of a database whose schema is older than the binary's,
+    /// which a migration repairs.
+    pub fn older_schema(mut self) -> Self {
+        self.older_schema = true;
+        self
+    }
+
+    pub fn is_older_schema(&self) -> bool {
+        self.older_schema
     }
 
     pub fn code(&self) -> Code {
