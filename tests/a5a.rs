@@ -309,17 +309,25 @@ impl World {
         id
     }
     fn dump(&self) -> Vec<String> {
+        self.dump_tables(false)
+    }
+    /// For comparisons that include a refused `moira rm`, which writes a refusal row.
+    fn dump_without_refusals(&self) -> Vec<String> {
+        self.dump_tables(true)
+    }
+    fn dump_tables(&self, skip_refusals: bool) -> Vec<String> {
         let conn = rusqlite::Connection::open_with_flags(
             self.dirs.db_dir.join("moira.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
         let tables: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'rm_refusals' ORDER BY name")
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
             .unwrap()
-            .query_map([], |row| row.get(0))
+            .query_map([], |row| row.get::<_, String>(0))
             .unwrap()
             .map(Result::unwrap)
+            .filter(|t| !(skip_refusals && t == "rm_refusals"))
             .collect();
         let mut out = Vec::new();
         for t in tables {
@@ -554,9 +562,9 @@ fn a_walked_entry_named_like_a_trash_stops_the_removal() {
 fn assert_no_trash_and_untouched(w: &World, d: &Path) -> Failure {
     // A first refused call records the scope and the session; the comparison starts after it.
     expect_code(w.rm(&[&ungranted(w)]), Code::NotGranted, 1);
-    let before = w.dump();
+    let before = w.dump_without_refusals();
     let f = expect_code(w.rm(&[d]), Code::NoTrash, 1);
-    assert_eq!(w.dump(), before);
+    assert_eq!(w.dump_without_refusals(), before);
     assert!(d.join("sub/deeper/c.txt").exists());
     assert!(detached_names(w.root()).is_empty());
     f
@@ -952,10 +960,10 @@ fn a_junction_inside_a_tree_refuses_a_trash_mode_rm_and_leaves_everything_as_it_
     std::fs::write(witness.join("keep.txt"), "kept").unwrap();
     junction(w.root(), &d.join("sub/link"), &witness);
     expect_code(w.rm(&[&ungranted(&w)]), Code::NotGranted, 1);
-    let before = w.dump();
+    let before = w.dump_without_refusals();
     let f = expect_code(w.rm(&[&d]), Code::Reparse, 1);
     assert!(f.stdout.is_empty());
-    assert_eq!(w.dump(), before);
+    assert_eq!(w.dump_without_refusals(), before);
     assert_eq!(std::fs::read_to_string(witness.join("keep.txt")).unwrap(), "kept");
     assert_eq!(std::fs::read_to_string(d.join("sub/b.txt")).unwrap(), "b");
     assert!(d.join("sub/deeper/c.txt").exists() && d.join("a.txt").exists());
@@ -977,10 +985,10 @@ fn a_file_symlink_inside_a_tree_refuses_a_deletion_mode_rm_and_leaves_everything
         return;
     }
     expect_code(w.rm(&[&ungranted(&w)]), Code::NotGranted, 1);
-    let before = w.dump();
+    let before = w.dump_without_refusals();
     let f = expect_code(w.rm(&[&m]), Code::Reparse, 1);
     assert!(f.stdout.is_empty());
-    assert_eq!(w.dump(), before);
+    assert_eq!(w.dump_without_refusals(), before);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
     assert_eq!(std::fs::read_to_string(m.join("sub/b.txt")).unwrap(), "b");
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
