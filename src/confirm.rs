@@ -640,9 +640,10 @@ mod tests {
 
     #[test]
     fn a_read_that_cannot_be_interrupted_is_reported_as_still_running() {
+        let (release, blocked) = mpsc::channel::<()>();
         let (outcome, ended) = read_with_timeout_using(
-            || {
-                std::thread::sleep(Duration::from_secs(3));
+            move || {
+                let _ = blocked.recv();
                 ReadOutcome::Eof
             },
             Duration::from_millis(30),
@@ -650,5 +651,6 @@ mod tests {
         );
         assert_eq!(outcome, ReadOutcome::Timeout);
         assert!(!ended);
+        drop(release);
     }
 }

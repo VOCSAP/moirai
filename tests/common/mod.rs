@@ -102,6 +102,11 @@ pub fn sandbox() -> Sandbox {
     let dir = tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap();
     let resolved = identity::open(&path::normalize(dir.path().to_str().unwrap(), Path::new(r"C:\")).unwrap()).unwrap();
     let root = PathBuf::from(resolved.final_path.as_str());
+    assert!(
+        !root.to_string_lossy().contains(','),
+        "the sandbox path {} contains a comma; MOIRA_FAULT payloads are split on commas and cannot carry one",
+        root.display()
+    );
     Sandbox { _dir: dir, root }
 }
 

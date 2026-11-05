@@ -542,7 +542,7 @@ fn a_zone_on_a_network_drive_is_not_read_and_grants_nothing() {
     let rig = Rig::new();
     let zone = rig.at("tmpz");
     let letter = zone.to_str().unwrap()[..1].to_string();
-    let remote = [("MOIRA_FAULT", format!("hook_remote_drive:{letter}"))];
+    let remote = [("MOIRA_FAULT", format!("{COUNTED_BUDGET},hook_remote_drive:{letter}"))];
     rig.call(&remote, "Bash", "t1", &rig.at("plain"), "mktemp -d", || {
         mk(&zone.join("tmp.mmmmmmmmmm"));
     });
@@ -1608,7 +1608,7 @@ fn a_folder_read_past_the_storage_bound_is_uncertain_and_decides_nothing() {
     for i in 0..20 {
         put(&zone.join(format!("filler-with-a-longish-name-{i:02}.dat")), "");
     }
-    let low = [("MOIRA_FAULT", "hook_inventory_cap:400".to_string())];
+    let low = [("MOIRA_FAULT", format!("{COUNTED_BUDGET},hook_inventory_cap:400"))];
     rig.call(&low, "Bash", "t1", &rig.at("plain"), "mktemp -d", || {
         mk(&zone.join(MADE));
     });

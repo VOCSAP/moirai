@@ -7,12 +7,13 @@
 
 use std::path::PathBuf;
 
-/// Whether the injected fault is exactly `$name`; `false` without the feature.
+/// Whether `$name` is one of the injected faults (a comma-separated list);
+/// `false` without the feature.
 #[cfg(feature = "test-hooks")]
 #[macro_export]
 macro_rules! fault_is {
     ($fault:expr, $name:literal) => {
-        $fault == Some($name)
+        $fault.is_some_and(|f| f.split(',').any(|p| p == $name))
     };
 }
 
@@ -25,12 +26,13 @@ macro_rules! fault_is {
     }};
 }
 
-/// The payload after `$prefix` of the injected fault; `None` without the feature.
+/// The payload after `$prefix` of the first injected fault that carries it;
+/// `None` without the feature. A payload holds no comma.
 #[cfg(feature = "test-hooks")]
 #[macro_export]
 macro_rules! fault_arg {
     ($fault:expr, $prefix:literal) => {
-        $fault.and_then(|f| f.strip_prefix($prefix))
+        $fault.and_then(|f| f.split(',').find_map(|p| p.strip_prefix($prefix)))
     };
 }
 
@@ -291,6 +293,17 @@ mod tests {
         assert_eq!(var_in(&zero, "MOIRA_FAULT"), None);
         let empty = env(&[("MOIRA_TEST", "1"), ("MOIRA_FAULT", "")]);
         assert_eq!(var_in(&empty, "MOIRA_FAULT"), None);
+    }
+
+    #[test]
+    fn a_fault_list_answers_for_each_of_its_faults() {
+        let list = Some("hook_budget_spent:7,revoke_write_fails,hook_inventory_cap:400");
+        assert!(crate::fault_is!(list, "revoke_write_fails"));
+        assert!(!crate::fault_is!(list, "revoke_write"));
+        assert!(!crate::fault_is!(None::<&str>, "revoke_write_fails"));
+        assert_eq!(crate::fault_arg!(list, "hook_inventory_cap:"), Some("400"));
+        assert_eq!(crate::fault_arg!(list, "hook_budget_spent:"), Some("7"));
+        assert_eq!(crate::fault_arg!(list, "hook_slow_candidate:"), None);
     }
 
     #[test]

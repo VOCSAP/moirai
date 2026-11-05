@@ -566,7 +566,7 @@ fn a_mark_that_cannot_be_written_blocks_the_call_and_leaves_no_window_and_no_mar
     let source = put(&rig.at("plain/f.txt"));
     let command = format!("mv {} {}", slashes(&source), slashes(&hold));
 
-    let out = rig.pre_with(&[("MOIRA_FAULT", "revoke_write_fails".to_string())], "Bash", "t1", &command);
+    let out = rig.pre_with(&[("MOIRA_FAULT", format!("{COUNTED_BUDGET},revoke_write_fails"))], "Bash", "t1", &command);
     let reason = blocked(&out);
     assert!(reason.contains("could not be recorded"), "{reason}");
     assert!(reason.contains("Retry"), "{reason}");

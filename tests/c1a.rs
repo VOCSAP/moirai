@@ -503,10 +503,7 @@ fn a_command_of_a_megabyte_is_handled_and_stays_silent() {
     rig.bash("t1", &plain, &command, || {
         mk(&plain.join("big"));
     });
-    // A debug build under a loaded machine can spend the 500 ms budget before the
-    // candidate is read; the call then grants nothing, which is the contract too.
-    let rights = rig.right_paths();
-    assert!(rights.is_empty() || rights == paths(&[plain.join("big")]), "{rights:?}");
+    assert_eq!(rig.right_paths(), paths(&[plain.join("big")]));
 }
 
 #[test]
@@ -822,7 +819,7 @@ fn a_candidate_on_a_network_drive_is_not_read_and_grants_nothing() {
     let rig = Rig::new();
     let plain = rig.at("plain");
     let letter = plain.to_str().unwrap()[..1].to_string();
-    let remote = [("MOIRA_FAULT", format!("hook_remote_drive:{letter}"))];
+    let remote = [("MOIRA_FAULT", format!("{COUNTED_BUDGET},hook_remote_drive:{letter}"))];
     let before = rig.main_db();
     rig.call_with(&remote, "Bash", "t1", &plain, "mkdir out", || {
         mk(&plain.join("out"));
@@ -830,7 +827,7 @@ fn a_candidate_on_a_network_drive_is_not_read_and_grants_nothing() {
     assert_eq!(rig.windows_state("t1"), Some(State::Closed));
     assert!(rig.rights().is_empty());
     assert_eq!(rig.main_db(), before);
-    let other = [("MOIRA_FAULT", "hook_remote_drive:Q".to_string())];
+    let other = [("MOIRA_FAULT", format!("{COUNTED_BUDGET},hook_remote_drive:Q"))];
     rig.call_with(&other, "Bash", "t2", &plain, "mkdir out2", || {
         mk(&plain.join("out2"));
     });

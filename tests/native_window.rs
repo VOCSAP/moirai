@@ -25,6 +25,15 @@ fn find() -> HWND {
     unsafe { FindWindowW(std::ptr::null(), wide(WINDOW_TITLE).as_ptr()) }
 }
 
+/// A dropped handle only posts WM_CLOSE: the window of the previous test can
+/// outlive its drop on a loaded machine.
+fn wait_until_gone() {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !find().is_null() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 unsafe extern "system" fn count(_: HWND, n: LPARAM) -> i32 {
     *(n as *mut usize) += 1;
     1
@@ -39,6 +48,7 @@ fn message_text(h: HWND) -> String {
 #[test]
 fn the_window_exposes_only_its_title_and_closes_when_the_handle_is_dropped() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    wait_until_gone();
     assert!(find().is_null(), "another acceptance window is already up");
     let text = format!("code: {CODE}\nNever give this code to an AI agent or paste it into a chat.\n");
     let open = NativeWindow.show(&text, CODE, Duration::from_secs(30)).expect("the window opens");
@@ -64,6 +74,7 @@ fn the_window_exposes_only_its_title_and_closes_when_the_handle_is_dropped() {
 #[test]
 fn the_window_is_excluded_from_screen_capture() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    wait_until_gone();
     let open = NativeWindow.show("code: wave-22\n", "wave-22", Duration::from_secs(30)).expect("the window opens");
     let h = find();
     assert!(!h.is_null());
@@ -76,6 +87,7 @@ fn the_window_is_excluded_from_screen_capture() {
 #[test]
 fn a_window_that_was_given_up_on_never_appears() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    wait_until_gone();
     let late = NativeWindow.show_within("code: wave-22\n", Duration::from_secs(30), Duration::ZERO);
     assert!(late.is_err(), "no window within no time");
     std::thread::sleep(Duration::from_millis(800));
