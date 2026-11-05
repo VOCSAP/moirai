@@ -913,6 +913,110 @@ fn grant_without_any_scope_is_refused() {
 }
 
 #[test]
+fn the_no_scope_refusal_names_the_working_directory_and_the_three_ways_out() {
+    let w = world();
+    let d = w.dir("work/x");
+    let outside = w.dir("plain");
+    let f = expect_code(w.run(&plain_env(), &outside, &["grant", d.to_str().unwrap()]), Code::Scope, 1);
+    assert!(f.stderr.contains("plain"), "{}", f.stderr);
+    assert!(f.stderr.contains("moira ls") && f.stderr.contains("--repo") && f.stderr.contains("--session"), "{}", f.stderr);
+    assert_eq!(f.stderr.trim_end().lines().count(), 1, "{}", f.stderr);
+}
+
+#[test]
+fn grant_with_repo_from_outside_any_repository_records_the_repository_scope() {
+    let w = world();
+    let a = repo(&w.root().join("repo_a"));
+    let d = w.dir("work/x");
+    let outside = w.dir("plain");
+    let out = w.run(&plain_env(), &outside, &["grant", d.to_str().unwrap(), "--repo", a.to_str().unwrap()]).unwrap();
+    assert!(out.contains(&repo_key(&a)), "{out}");
+    let rights = w.registry().rights_of(&r(&d).identity).unwrap();
+    assert_eq!(rights.len(), 1);
+    assert_eq!(rights[0].scope, repo_key(&a));
+    assert!(w.registry().scopes().unwrap().iter().any(|s| s.scope == repo_key(&a)));
+}
+
+#[test]
+fn grant_with_repo_on_a_subfolder_or_a_relative_path_gives_the_scope_of_the_repository_root() {
+    let w = world();
+    let a = repo(&w.root().join("repo_a"));
+    let sub = w.root().join("repo_a").join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let d = w.dir("work/x");
+    w.run(&plain_env(), &sub, &["grant", d.to_str().unwrap(), "--repo", sub.to_str().unwrap()]).unwrap();
+    w.run(&plain_env(), w.root(), &["grant", d.to_str().unwrap(), "--repo", "repo_a/sub"]).unwrap();
+    let rights = w.registry().rights_of(&r(&d).identity).unwrap();
+    assert!(!rights.is_empty() && rights.iter().all(|x| x.scope == repo_key(&a)), "{rights:?}");
+}
+
+#[test]
+fn grant_with_repo_on_a_worktree_gives_the_scope_of_the_common_git_directory() {
+    let w = world();
+    let a = repo(&w.root().join("repo_a"));
+    let wt = w.root().join("wt");
+    git(&a, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    let d = w.dir("work/x");
+    let outside = w.dir("plain");
+    w.run(&plain_env(), &outside, &["grant", d.to_str().unwrap(), "--repo", wt.to_str().unwrap()]).unwrap();
+    assert_eq!(w.registry().rights_of(&r(&d).identity).unwrap()[0].scope, repo_key(&a));
+}
+
+#[test]
+fn grant_with_repo_outside_any_repository_is_refused_and_writes_nothing() {
+    let w = world();
+    let d = w.dir("work/x");
+    let outside = w.dir("plain");
+    let f = expect_code(
+        w.run(&plain_env(), &outside, &["grant", d.to_str().unwrap(), "--repo", outside.to_str().unwrap()]),
+        Code::Scope,
+        1,
+    );
+    assert!(f.stderr.contains("not in a git repository"), "{}", f.stderr);
+    assert!(!w.dirs.config_dir.exists() && !w.dirs.db_dir.exists(), "a refused grant created state");
+}
+
+#[test]
+fn grant_with_repo_ignores_the_repository_of_the_working_directory() {
+    let w = world();
+    let a = repo(&w.root().join("repo_a"));
+    let plain = w.dir("plain");
+    let d = w.dir("work/x");
+    expect_code(w.run(&plain_env(), &a, &["grant", d.to_str().unwrap(), "--repo", plain.to_str().unwrap()]), Code::Scope, 1);
+    assert!(!w.dirs.db_dir.exists());
+}
+
+#[test]
+fn grant_with_repo_that_is_missing_or_a_file_is_refused_and_writes_nothing() {
+    let w = world();
+    let d = w.dir("work/x");
+    let file = w.root().join("a_file.txt");
+    std::fs::write(&file, b"x").unwrap();
+    for bad in [w.root().join("nowhere"), file] {
+        let res = w.run(&plain_env(), w.root(), &["grant", d.to_str().unwrap(), "--repo", bad.to_str().unwrap()]);
+        assert_eq!(res.unwrap_err().code, 1, "{bad:?}");
+    }
+    assert!(!w.dirs.config_dir.exists() && !w.dirs.db_dir.exists());
+}
+
+#[test]
+fn grant_with_repo_and_session_together_or_a_malformed_repo_is_a_usage_error() {
+    let w = world();
+    let a = repo(&w.root().join("repo_a"));
+    let (d, a) = (w.dir("work/x"), a.to_str().unwrap().to_string());
+    let d = d.to_str().unwrap();
+    for args in [
+        vec!["grant", d, "--repo", &a, "--session", SESSION_A],
+        vec!["grant", d, "--session", SESSION_A, "--repo", &a],
+        vec!["grant", d, "--repo", &a, "--repo", &a],
+        vec!["grant", d, "--repo"],
+    ] {
+        assert_eq!(w.run(&plain_env(), w.root(), &args).unwrap_err().code, 2, "{args:?}");
+    }
+    assert!(!w.dirs.config_dir.exists() && !w.dirs.db_dir.exists());
+}
+
+#[test]
 fn grant_refuses_a_file() {
     let w = world();
     let f = w.root().join("work_file");

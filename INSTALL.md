@@ -224,7 +224,9 @@ Measured (Claude Code 2.1.314, probe in headless mode): when a `PreToolUse` hook
 
 - Delete a folder recursively only with `moira rm <dir>`, run by yourself. Never `rm -rf`, `rmdir /s` or `Remove-Item -Recurse`. If `moira rm` refuses, leave the folder and name it in your report; do not look for another way to delete it.
 - Scratch folder: `moira mktemp` (Bash: `TMP=$(moira mktemp --format posix)`). The folder is already registered and `moira rm` accepts it. A plain `mkdir` also gets a right.
-- A folder moved under an existing right blocks `moira rm` until the operator runs `moira grant`. Do not work around it: report it.
+- A disposable copy, clone, build or mutation bench goes under its own `moira mktemp` folder, never in a folder made at the root of the user profile, and never in a folder another task made. Clone a local repository with `git clone --no-hardlinks`: without it the pack objects are hard links older than the folder, and `moira rm` refuses (`MOIRA-E-MOVED-IN`). Link nothing from a scratch folder to a real folder (junction, symlink, shared `node_modules`).
+- Run `moira rm` at the end of the task that made the folder, not at the end of the session: a right expires (`[rights] duration`, one day by default) and the folder then stays on disk.
+- A folder moved under an existing right blocks `moira rm` until the operator runs `moira grant`. Do not work around it: report it. When you ask the operator for a grant, give the full command: `moira grant <dir> --repo <your working repository>` (the scope of a grant is a repository, and the operator's console may be anywhere).
 - `moira grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore` and `trash adopt` are reserved to the operator. Never run them, nor `moira hook` by hand.
 ```
 

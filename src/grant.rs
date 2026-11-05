@@ -13,7 +13,7 @@ use crate::registry::{Journal, Origin, Revocation, Right};
 use crate::render;
 use crate::scope::{self, Scope};
 
-pub fn run(ctx: &Context, dir: &str, session: Option<&str>) -> Result<String, Failure> {
+pub fn run(ctx: &Context, dir: &str, session: Option<&str>, repo: Option<&str>) -> Result<String, Failure> {
     let refuse = |e: MoiraError| Failure::refused(dir, &e);
 
     let wp = path::normalize(dir, &ctx.cwd).map_err(MoiraError::from).map_err(refuse)?;
@@ -32,10 +32,27 @@ pub fn run(ctx: &Context, dir: &str, session: Option<&str>) -> Result<String, Fa
         )));
     }
 
+    let repo_scope = match repo {
+        Some(r) => {
+            let rp = path::normalize(r, &ctx.cwd).map_err(MoiraError::from).map_err(refuse)?;
+            let root = identity::open(&rp).map_err(refuse)?;
+            if root.kind != Kind::Directory {
+                return Err(refuse(MoiraError::new(
+                    Code::Path,
+                    format!("{} is not a folder; --repo takes a folder", escape(rp.as_str())),
+                )));
+            }
+            let at = std::path::Path::new(rp.as_str());
+            Some(scope::for_repo(at, &ctx.env, &scope::GitProgram::system).map_err(refuse)?)
+        }
+        None => None,
+    };
+
     let (mut st, dirs) = started(ctx, dir)?;
-    let mut scope = match session {
-        Some(id) => Scope::for_session(id),
-        None => scope::resolve(&st.registry, &ctx.cwd, &ctx.env),
+    let mut scope = match (session, repo_scope) {
+        (Some(id), _) => Scope::for_session(id),
+        (None, Some(found)) => Ok(found),
+        (None, None) => scope::resolve(&st.registry, &ctx.cwd, &ctx.env),
     }
     .map_err(refuse)?;
     // Recorded before the protections are built, so a first call in a

@@ -21,7 +21,7 @@ pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|ws
        moira trash restore <id>\n\
        moira trash adopt <letter>:\n\
        moira purge\n\
-       moira grant <dir> [--session <uuid>]\n\
+       moira grant <dir> [--repo <path> | --session <uuid>]\n\
        moira forget <scope>\n\
        moira ls [--all] [--json] [--size]\n\
        moira config check | config accept | config ui [--stop]\n\
@@ -97,7 +97,7 @@ impl Failure {
 pub enum Command {
     Mktemp { in_dir: Option<String>, format: PathFormat },
     Rm { operands: Vec<String> },
-    Grant { dir: String, session: Option<String> },
+    Grant { dir: String, session: Option<String>, repo: Option<String> },
     /// The key is checked when the command runs, so a malformed one is a
     /// refusal (exit 1), not a usage error.
     Forget { scope: String },
@@ -202,7 +202,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Ok(Command::Rm { operands })
         }
         "grant" => {
-            let (mut dir, mut session) = (None, None);
+            let (mut dir, mut session, mut repo) = (None, None, None);
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -210,13 +210,20 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                         let v = it.next().ok_or("--session needs a UUID")?;
                         session = Some(crate::scope::parse_uuid(v).ok_or("--session takes a UUID")?);
                     }
+                    "--repo" if repo.is_none() => {
+                        repo = Some(it.next().ok_or("--repo needs a path")?.clone());
+                    }
                     other if !other.starts_with("--") && dir.is_none() => dir = Some(other.to_string()),
                     other => return Err(format!("unexpected argument {}", escape(other))),
                 }
             }
+            if session.is_some() && repo.is_some() {
+                return Err("--repo and --session exclude each other".into());
+            }
             Ok(Command::Grant {
                 dir: dir.ok_or("grant needs a folder")?,
                 session,
+                repo,
             })
         }
         "forget" => match rest {
@@ -336,7 +343,7 @@ fn dispatch(args: &[String], ctx: &Context, carry: &mut Option<Carry>) -> Result
             *carry = kept;
             result
         }
-        Command::Grant { dir, session } => grant::run(ctx, &dir, session.as_deref()),
+        Command::Grant { dir, session, repo } => grant::run(ctx, &dir, session.as_deref(), repo.as_deref()),
         Command::Forget { scope } => forget(ctx, &scope),
         Command::Ls { all, json, size } => ls::run(ctx, all, json, size),
         Command::TrashLs { all, json } => trash::ls(ctx, all, json),
@@ -552,6 +559,8 @@ mod tests {
             &["grant"],
             &["grant", "a", "b"],
             &["grant", "a", "--session", "not-a-uuid"],
+            &["grant", "a", "--repo"],
+            &["grant", "a", "--repo", "b", "--repo", "c"],
             &["ls", "--nope"],
             &["config"],
             &["config", "wipe"],
@@ -571,7 +580,8 @@ mod tests {
             c,
             Command::Grant {
                 dir: "C:\\x".into(),
-                session: Some("24e293c9-583c-4c8d-bfa3-6f2eb222da33".into())
+                session: Some("24e293c9-583c-4c8d-bfa3-6f2eb222da33".into()),
+                repo: None
             }
         );
     }

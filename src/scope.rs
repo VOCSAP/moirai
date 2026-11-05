@@ -145,10 +145,32 @@ pub fn resolve_with(
                 row: None,
             },
         }),
-        (None, None) => Err(scope_err(
-            "no scope: the working directory is not in a git repository and the call has no session id; \
-             run from a repository, or give --session where the command accepts it",
-        )),
+        (None, None) => Err(scope_err(format!(
+            "no scope: the working directory {} is not in a git repository and the call has no session id; \
+             run from the repository the agents work in (their `moira ls` prints the scope), \
+             or, for grant, name it with `--repo <repository>` or `--session <uuid>`",
+            escape(&cwd.display().to_string())
+        ))),
+    }
+}
+
+/// The scope of the repository containing `at`, resolved as a working
+/// directory is; never a session. `None` outside any repository.
+pub fn for_repo(
+    at: &Path,
+    env: &Env,
+    git: &dyn Fn() -> Result<GitProgram, MoiraError>,
+) -> Result<Scope, MoiraError> {
+    match from_cwd(at, env, git)? {
+        Some((key, row)) => Ok(Scope {
+            key,
+            from_record: false,
+            record: Record { session: None, row: Some(row) },
+        }),
+        None => Err(scope_err(format!(
+            "no scope: {} is not in a git repository",
+            escape(&at.display().to_string())
+        ))),
     }
 }
 

@@ -52,7 +52,7 @@ moira trash ls [--all] [--json]
 moira trash restore <id>
 moira trash adopt <letter>:
 moira purge
-moira grant <dir> [--session <uuid>]
+moira grant <dir> [--repo <path> | --session <uuid>]
 moira forget <scope>
 moira ls [--all] [--json] [--size]
 moira config check | config accept | config ui [--stop]
@@ -61,6 +61,8 @@ moira hook <event>
 moira doctor [--json]
 moira paths
 ```
+
+`moira grant` gives the folder to the scope of the repository of the working directory; `--repo <path>` names that repository instead (the one containing `<path>`, a worktree giving the same scope), so the operator can grant from any folder, and `--session <uuid>` names a session scope.
 
 `moira doctor` checks the wiring on this machine and prints one line per check, `ok`, `warn` or `fail`: the binary (a `test-hooks` build is a failure), the first `moira.exe` on `PATH`, the data folders and databases (opened read-only), the configuration, the Claude Code hooks (plugin or `settings.json`, never both), the optional deny rules and the configuration page server. It writes nothing, is allowed from a tool call, and exits with code 1 when a check fails.
 

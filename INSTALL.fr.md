@@ -224,7 +224,9 @@ Mesuré (Claude Code 2.1.314, sonde en mode headless) : quand un hook `PreToolUs
 
 - Suppression récursive d'un dossier : uniquement `moira rm <dossier>`, lancé par l'agent lui-même. Jamais `rm -rf`, `rmdir /s` ni `Remove-Item -Recurse`. Si `moira rm` refuse, laisser le dossier et le nommer dans le rapport, sans chercher d'autre voie de suppression.
 - Dossier de travail temporaire : `moira mktemp` (sous Bash : `TMP=$(moira mktemp --format posix)`). Le dossier est déjà enregistré et supprimable par `moira rm`. Un `mkdir` ordinaire donne aussi un droit.
-- Un dossier déplacé sous un droit existant bloque `moira rm` jusqu'à un `moira grant` de l'opérateur. Ne pas contourner : le signaler.
+- Copie de dépôt, clone, build ou banc de mutation jetable : sous son propre dossier `moira mktemp`, jamais dans un dossier créé à la racine du profil, ni dans le dossier d'une autre tâche. Un dépôt local se clone par `git clone --no-hardlinks` : sans l'option, les objets du pack sont des liens durs plus anciens que le dossier, et `moira rm` refuse (`MOIRA-E-MOVED-IN`). Aucun lien d'un dossier jetable vers un dossier réel (jonction, lien symbolique, `node_modules` partagé).
+- `moira rm` à la fin de la tâche qui a créé le dossier, pas en fin de session : un droit expire (`[rights] duration`, un jour par défaut) et le dossier reste alors sur le disque.
+- Un dossier déplacé sous un droit existant bloque `moira rm` jusqu'à un `moira grant` de l'opérateur. Ne pas contourner : le signaler. Pour demander un droit à l'opérateur, donner la commande complète : `moira grant <dossier> --repo <votre dépôt de travail>` (le scope d'un droit est un dépôt, et la console de l'opérateur peut être ouverte n'importe où).
 - `moira grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore` et `trash adopt` sont réservés à l'opérateur. Ne jamais les lancer, ni `moira hook` à la main.
 ```
 
