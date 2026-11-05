@@ -302,6 +302,34 @@ fn a_recursive_delete_inside_text_the_tokenizer_does_not_read_is_refused() {
 }
 
 #[test]
+fn a_recursive_delete_behind_a_wrapper_in_front_of_ssh_is_refused_as_before() {
+    let rig = Rig::new();
+    refused_all(
+        &rig,
+        "Bash",
+        &[
+            "timeout 10 ssh host cat <(rm -rf x)",
+            "timeout 10 ssh -o ProxyCommand='rm -rf x' host true",
+            "nice ssh -o LocalCommand='rm -rf x' host",
+            "nohup ssh host 'rm -rf /srv/old'",
+        ],
+        "G1",
+    );
+    passed_all(&rig, "Bash", &["ssh host 'rm -rf /srv/old'"]);
+}
+
+#[test]
+fn a_recursive_delete_in_a_powershell_grouping_is_refused() {
+    let rig = Rig::new();
+    refused_all(
+        &rig,
+        "PowerShell",
+        &["Write-Output (Remove-Item -Recurse -Force x)", "Write-Output @(rm -r x)", "[void](Remove-Item x -Recurse)"],
+        "G1",
+    );
+}
+
+#[test]
 fn deletes_that_are_not_recursive_and_mentions_of_a_delete_pass() {
     let rig = Rig::new();
     passed_all(

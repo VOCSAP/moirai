@@ -1198,3 +1198,170 @@ fn a_quoted_text_with_spaces_given_to_a_launcher_is_still_a_move_with_an_unknown
 fn a_bare_move_word_given_to_an_unknown_command_is_still_a_move_with_an_unknown_destination() {
     every_template_reaches_the_holder("Bash", "plain", &["frobnicate mv {D} {H}/"]);
 }
+
+#[test]
+fn a_shell_behind_a_launcher_the_reader_does_not_know_reaches_the_holder() {
+    every_template_reaches_the_holder(
+        "Bash",
+        "plain",
+        &[
+            "uv run sh -c 'mv {D} {H}/'",
+            "poetry run bash -c \"mv {D} {H}/\"",
+            "direnv exec . sh -c 'mv {D} {H}/'",
+            "dotenv -- sh -c 'mv {D} {H}/'",
+            "strace -f sh -c 'mv {D} {H}/'",
+            "gsudo sh -c 'mv {D} {H}/'",
+            "gsudo bash -lc 'mv {D} {H}/'",
+        ],
+    );
+}
+
+#[test]
+fn a_launcher_with_a_script_flag_of_its_own_reaches_the_holder() {
+    every_template_reaches_the_holder(
+        "Bash",
+        "plain",
+        &[
+            "npx -c 'mv {D} {H}/'",
+            "npm exec -c 'mv {D} {H}/'",
+            "script -qc 'mv {D} {H}/' /dev/null",
+            "hyperfine 'mv {D} {H}/'",
+            "nix-shell --run 'mv {D} {H}/'",
+        ],
+    );
+}
+
+#[test]
+fn a_shell_name_and_a_script_flag_inside_a_quoted_text_do_not_make_a_launcher() {
+    for template in [
+        "notes-cli store 'run sh -c mv {D} {H}/ later'",
+        "tool --message \"say sh -c then mv {D} {H}/ or not\"",
+        "git commit -m 'use bash -c to mv {D} {H}/'",
+        "npm install --save-dev 'a package mv {D}'",
+    ] {
+        let (rig, hold, data) = held_world();
+        let command = template.replace("{D}", &slashes(&data)).replace("{H}", &slashes(&hold));
+        passes(&rig.bash("t1", &command));
+        assert!(rig.marks().is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn a_wrapper_in_front_of_a_remote_command_passes_like_the_remote_command_alone() {
+    for template in [
+        "timeout 10 ssh host 'mv {D} {H}/'",
+        "nice ssh host 'mv {D} {H}/'",
+        "nice -n 5 ssh host 'mv {D} {H}/'",
+        "winpty ssh host 'mv {D} {H}/'",
+        "timeout 10 ssh host mv {D} {H}/",
+        "timeout -s KILL 10 scp -q a.txt 'host:mv {D} {H}/'",
+        "nohup curl -d 'mv {D} {H}/' http://example.com/",
+    ] {
+        let (rig, hold, data) = held_world();
+        let command = template.replace("{D}", &slashes(&data)).replace("{H}", &slashes(&hold));
+        passes(&rig.bash("t1", &command));
+        assert!(rig.marks().is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn a_wrapped_ssh_or_scp_that_runs_a_local_command_reaches_the_holder() {
+    every_template_reaches_the_holder(
+        "Bash",
+        "plain",
+        &[
+            "timeout 10 ssh -o ProxyCommand='mv {D} {H}/' host true",
+            "nice ssh -o LocalCommand='mv {D} {H}/' -o PermitLocalCommand=yes host",
+            "timeout 10 scp -S 'sh -c \"mv {D} {H}/\"' a.txt host:b",
+            "timeout 10 scp -qS 'sh -c \"mv {D} {H}/\"' a.txt host:b",
+            "timeout 10 ssh host cat <(mv {D} {H}/)",
+            "winpty ssh -o KnownHostsCommand='mv {D} {H}/' host true",
+        ],
+    );
+}
+
+#[test]
+fn a_launcher_in_front_of_an_interpreter_or_a_long_shell_path_reaches_the_holder() {
+    every_template_reaches_the_holder(
+        "Bash",
+        "plain",
+        &[
+            "uv run python -c \"import os; os.system('mv {D} {H}/')\"",
+            "poetry run python3 -c \"import os; os.system('mv {D} {H}/')\"",
+            "uv run \"C:/Program Files/Git/bin/bash.exe\" -c 'mv {D} {H}/'",
+            "npx tsx -e \"require('child_process').execSync('mv {D} {H}/')\"",
+        ],
+    );
+}
+
+#[test]
+fn a_powershell_text_run_by_invoke_expression_that_calls_a_method_reaches_the_holder() {
+    every_template_reaches_the_holder(
+        "PowerShell",
+        "plain",
+        &[
+            "Invoke-Expression \"(Get-Item {Dw}).MoveTo('{Hw}\\data')\"",
+            "Write-Output \"(Get-Item {Dw}).MoveTo('{Hw}\\data')\" | Invoke-Expression",
+            "Write-Output \"(Get-Item {Dw}).MoveTo('{Hw}\\data')\" | iex",
+            "Write-Output (Invoke-Expression \"(Get-Item {Dw}).MoveTo('{Hw}\\data')\")",
+        ],
+    );
+}
+
+#[test]
+fn a_powershell_hashtable_a_foreach_method_name_and_a_static_move_in_a_write_command_reach_the_holder() {
+    every_template_reaches_the_holder(
+        "PowerShell",
+        "plain",
+        &[
+            "Write-Output @{ r = (Move-Item {Dw} {Hw} -PassThru) }",
+            "Get-Item {Dw} | ForEach-Object MoveTo '{Hw}\\data'",
+            "Get-Item {Dw} | % MoveTo '{Hw}\\data'",
+            "Write-Host ([Microsoft.VisualBasic.FileIO.FileSystem]::MoveDirectory('{Dw}', '{Hw}\\data'))",
+            "Write-Host ([IO.File]::Move('{Dw}', '{Hw}\\data'))",
+        ],
+    );
+}
+
+#[test]
+fn a_move_a_wrapper_runs_locally_still_reaches_the_holder() {
+    every_template_reaches_the_holder(
+        "Bash",
+        "plain",
+        &["timeout 10 mv {D} {H}/", "nice sh -c 'mv {D} {H}/'", "winpty bash -c 'mv {D} {H}/'", "timeout 10 uv run sh -c 'mv {D} {H}/'"],
+    );
+}
+
+#[test]
+fn a_powershell_move_inside_a_grouping_parenthesis_reaches_the_holder() {
+    every_template_reaches_the_holder(
+        "PowerShell",
+        "plain",
+        &[
+            "Write-Output (Move-Item {Dw} {Hw} -PassThru)",
+            "Set-Content out.txt (mv {Dw} {Hw})",
+            "Out-File -InputObject (move {Dw} {Hw}) o.txt",
+            "Test-Path (Move-Item {Dw} {Hw})",
+            "Get-Item (robocopy {Dw} {Hw} /MOVE)",
+            "echo (cmd /c move {Dw} {Hw})",
+            "Write-Output @(Move-Item {Dw} {Hw})",
+            "Write-Output ((Move-Item {Dw} {Hw}))",
+        ],
+    );
+}
+
+#[test]
+fn a_powershell_moveto_or_static_move_call_reaches_the_holder_whatever_starts_the_segment() {
+    every_template_reaches_the_holder(
+        "PowerShell",
+        "plain",
+        &[
+            "(Get-Item {Dw}).MoveTo('{Hw}\\data')",
+            "(gi {Dw}).MoveTo('{Hw}\\data')",
+            "(Get-ChildItem {Pw})[0].MoveTo('{Hw}\\data')",
+            "Write-Host (Get-Item {Dw}).MoveTo('{Hw}\\data')",
+            "[IO.Directory]::Move('{Dw}', '{Hw}\\data')",
+            "(Get-Item {Dw}).MoveTo(\"{Hw}\\data\")",
+        ],
+    );
+}

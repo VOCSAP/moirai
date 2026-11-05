@@ -241,6 +241,28 @@ fn a_creation_next_to_an_announced_move_grants_nothing_whatever_the_verb() {
 }
 
 #[test]
+fn a_powershell_move_in_a_grouping_or_through_moveto_grants_no_creation() {
+    let rig = Rig::new();
+    let plain = rig.at("plain");
+    let cases: [(&str, &str); 8] = [
+        ("mkdir y7; Write-Output (Rename-Item src renamed -PassThru)", "y7"),
+        ("mkdir y8; Set-Content o.txt @(Rename-Item src renamed)", "y8"),
+        ("mkdir y1; Write-Output (Move-Item src y1 -PassThru)", "y1"),
+        ("mkdir y2; Set-Content o.txt (mv src y2)", "y2"),
+        ("mkdir y3; Test-Path (robocopy src y3 /MOVE)", "y3"),
+        ("mkdir y4; Write-Output @(Move-Item src y4)", "y4"),
+        ("mkdir y5; (Get-Item src).MoveTo('y5\\src')", "y5"),
+        ("mkdir y6; Write-Host (Get-Item src).MoveTo('y6\\src')", "y6"),
+    ];
+    for (n, (command, made)) in cases.iter().enumerate() {
+        rig.call("PowerShell", &format!("t{n}"), &plain, command, || {
+            mk(&plain.join(made));
+        });
+    }
+    assert!(rig.rights().is_empty(), "{:?}", rig.right_paths());
+}
+
+#[test]
 fn the_same_creation_without_a_move_is_granted() {
     let rig = Rig::new();
     let plain = rig.at("plain");

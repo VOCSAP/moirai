@@ -411,8 +411,9 @@ struct Lexer<'a> {
     steps: usize,
     next_clock: usize,
     deadline: Option<Instant>,
-    /// Text of the command substitutions read so far, not yet looked into.
-    subs: Vec<String>,
+    /// Text of the command substitutions read so far, not yet looked into;
+    /// true for a PowerShell grouping parenthesis.
+    subs: Vec<(String, bool)>,
     /// Some text was read without being looked into: a substitution too long
     /// or too many, a process substitution, a PowerShell script block, or the
     /// end of the text cut by a bound.
@@ -708,6 +709,16 @@ impl Lexer<'_> {
     /// Keeps the text between the delimiter at `from` and the one just passed,
     /// for a look at the commands it runs.
     fn note_sub(&mut self, from: usize) {
+        self.keep_sub(from, false);
+    }
+
+    /// `note_sub` for a PowerShell grouping parenthesis: only the moves it
+    /// runs are looked at.
+    fn note_group(&mut self, from: usize) {
+        self.keep_sub(from, true);
+    }
+
+    fn keep_sub(&mut self, from: usize, group: bool) {
         let end = self.i;
         if end <= from + 1 {
             return;
@@ -719,10 +730,10 @@ impl Lexer<'_> {
         }
         let inner = &self.c[from + 1..end];
         let inner = match inner.last() {
-            Some(')' | '`') => &inner[..inner.len() - 1],
+            Some(')' | '`' | '}') => &inner[..inner.len() - 1],
             _ => inner,
         };
-        self.subs.push(inner.iter().collect());
+        self.subs.push((inner.iter().collect(), group));
     }
 
     fn put(raw: &mut String, w: &mut Word, ch: char) {
@@ -848,16 +859,21 @@ impl Lexer<'_> {
                         self.unexamined = true;
                         self.overflow_move |= mentions_move(&self.c[from..self.i].iter().collect::<String>());
                     }
-                    if c == '(' && w.sub.is_none() && self.i - from <= MAX_WORD {
-                        let inner: String = self.c[from + 1..self.i].iter().collect();
-                        w.sub = Some(inner.strip_suffix(')').unwrap_or(&inner).to_string());
+                    if c == '(' {
+                        self.note_group(from);
+                        if w.sub.is_none() && self.i - from <= MAX_WORD {
+                            let inner: String = self.c[from + 1..self.i].iter().collect();
+                            w.sub = Some(inner.strip_suffix(')').unwrap_or(&inner).to_string());
+                        }
                     }
                     w.dynamic = true;
                 }
                 '@' if ps && matches!(self.at(1), Some('(' | '{')) => {
                     self.i += 1;
                     let open = self.peek().unwrap_or('(');
+                    let from = self.i;
                     self.skip_balanced(open, if open == '{' { '}' } else { ')' });
+                    self.note_group(from);
                     w.dynamic = true;
                 }
                 '@' if ps && matches!(self.at(1), Some('\'' | '"')) && self.here_string() => quoted = true,
@@ -1533,6 +1549,15 @@ fn climbs(t: &str) -> bool {
 /// Interpreters whose `-c` or `-e` argument is a program.
 const INTERPRETERS: [&str; 11] = ["python", "python3", "py", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua"];
 
+/// Kept out of INTERPRETERS: mentions_interpreter matches its words inside any
+/// text, and `tsx` is also a file extension (`Foo.tsx`).
+const NAMED_INTERPRETERS: [&str; 2] = ["tsx", "ts-node"];
+
+/// Whether a command word names an interpreter.
+fn is_interpreter_name(name: &str) -> bool {
+    INTERPRETERS.contains(&name) || NAMED_INTERPRETERS.contains(&name)
+}
+
 /// A short option cluster that takes a program (`-c`, `-e`, `-pe`, `-lne`).
 fn is_inline_flag(t: &str) -> bool {
     (t.starts_with('-') && !t.starts_with("--") && t.len() > 1 && t[1..].contains(['c', 'e', 'E']))
@@ -1586,12 +1611,28 @@ fn move_words(text: &str) -> usize {
     let clean = without_bodies(text);
     let lower = clean.to_ascii_lowercase();
     let b = lower.as_bytes();
-    let mut exempt = free_text_spans(&clean);
-    exempt.extend(data_quote_spans(&clean));
-    let counts = |at: usize| !exempt.iter().any(|&(s, e)| at >= s && at < e);
+    let free = remote_text_spans(&clean);
+    let quoted = data_quote_spans(&clean);
+    let within = |spans: &[(usize, usize)], at: usize| spans.iter().any(|&(s, e)| at >= s && at < e);
+    // A method call follows a grouping `(Get-Item a).MoveTo(...)`, which makes
+    // the segment look like a read: only a quoted text exempts it.
+    let counts = |at: usize, method: bool| !within(&quoted, at) && (method || !within(&free, at));
     let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
     let mut n = 0;
-    for name in ["mv.exe", "mv", "move-item", "movefile", "movefileex", "movedirectory", "robocopy", "::move(", ".moveto("] {
+    for name in [
+        "mv.exe",
+        "mv",
+        "move-item",
+        "movefile",
+        "movefileex",
+        "movedirectory",
+        "robocopy",
+        "::move(",
+        ".moveto(",
+        "::movedirectory(",
+        "::movefile(",
+        ".movefile(",
+    ] {
         if name == "robocopy" && (!lower.contains("/mov") || lower.contains("/mir") || lower.contains("/purge")) {
             continue;
         }
@@ -1602,7 +1643,7 @@ fn move_words(text: &str) -> usize {
             from = at + name.len();
             let before = at == 0 || !word(b[at - 1]);
             let after = at + name.len() >= b.len() || !word(b[at + name.len()]);
-            if (!whole || (before && after)) && counts(at) {
+            if (!whole || (before && after)) && counts(at, !whole) {
                 n += 1;
             }
         }
@@ -1655,13 +1696,78 @@ const SCRIPT_LAUNCHERS: [&str; 14] =
 const REMOTE_OR_DATA: [&str; 3] = ["ssh", "scp", "curl"];
 
 fn runs_quoted_script(name: &str) -> bool {
-    INTERPRETERS.contains(&name)
+    is_interpreter_name(name)
         || WRAPPERS.contains(&name)
         || SCRIPT_LAUNCHERS.contains(&name)
         || matches!(
             name,
-            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell" | "cmd" | "start" | "eval" | "iex" | "invoke-command" | "icm"
+            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell" | "cmd" | "start" | "eval" | "iex" | "invoke-expression" | "invoke-command" | "icm"
         )
+}
+
+/// Launchers that run a script only when given a script flag of their own.
+const SCRIPT_FLAG_LAUNCHERS: [&str; 6] = ["npx", "npm", "pnpm", "script", "nix-shell", "nix"];
+
+/// A flag that hands the next word to a shell or a launcher as a script.
+fn script_flag(t: &str) -> bool {
+    matches!(t, "--run" | "--command" | "--call")
+        || ["/c", "/k", "//c", "//k"].iter().any(|f| t.eq_ignore_ascii_case(f))
+        || (t.len() > 1 && t.starts_with('-') && !t.starts_with("--") && t[1..].bytes().any(|b| b.eq_ignore_ascii_case(&b'c')))
+}
+
+/// A command whose own words run a quoted script whatever its name: a shell
+/// name followed by a script flag (`uv run sh -c`, `direnv exec . bash -lc`),
+/// a launcher with a script flag of its own (`npx -c`, `script -qc`,
+/// `nix-shell --run`), or `hyperfine`. `rest` are the words after the command word.
+fn launches_script<'a>(name: &str, rest: impl IntoIterator<Item = &'a str>) -> bool {
+    if name == "hyperfine" {
+        return true;
+    }
+    let own_flag = SCRIPT_FLAG_LAUNCHERS.contains(&name);
+    let (mut shell, mut interpreter) = (false, false);
+    for w in rest {
+        if ((own_flag || shell) && script_flag(w)) || (interpreter && is_inline_flag(w)) {
+            return true;
+        }
+        let s = stem(w);
+        shell |= matches!(s.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell" | "cmd");
+        interpreter |= is_interpreter_name(&s);
+    }
+    false
+}
+
+/// `None` when the arguments of `name` are never read for a move word (a
+/// command known to run none, or one that runs its text on another machine);
+/// otherwise whether a quoted text with spaces among them is a script.
+fn script_reading(name: &str, args: &[Word]) -> Option<bool> {
+    if recognised(name) || REMOTE_OR_DATA.contains(&name) {
+        return None;
+    }
+    Some(runs_quoted_script(name) || launches_script(name, args.iter().filter(|w| !w.dynamic).map(|w| w.text.as_str())))
+}
+
+/// The segment hands a quoted text to a shell behind a launcher: [`launches_script`]
+/// on the words outside quotes.
+fn segment_launches_script(segment: &str) -> bool {
+    let mut open = 0u8;
+    let masked: Vec<u8> = segment
+        .bytes()
+        .map(|c| match (open, c) {
+            (0, b'\'' | b'"') => {
+                open = c;
+                b' '
+            }
+            (o, _) if o != 0 => {
+                if c == o {
+                    open = 0;
+                }
+                b' '
+            }
+            _ => c,
+        })
+        .collect();
+    let masked = String::from_utf8(masked).unwrap_or_default();
+    segment_command(&masked).is_some_and(|first| launches_script(&stem(first), masked.split_whitespace().skip(1)))
 }
 
 /// The byte spans of the commands (between `;`, `|`, `&` and line ends outside quotes).
@@ -1707,7 +1813,7 @@ pub(crate) fn data_quote_spans(text: &str) -> Vec<(usize, usize)> {
         let segment = &text[start..end];
         let launcher = segment_command(segment).is_none_or(|first| {
             first.contains(['$', '`', '\'', '"', '(']) || runs_quoted_script(&stem(first))
-        });
+        }) || segment_launches_script(segment);
         if launcher {
             continue;
         }
@@ -1752,6 +1858,54 @@ pub(crate) fn free_text_command(segment: &str) -> bool {
         }),
         _ => false,
     }
+}
+
+/// [`free_text_spans`] for the move count: it also holds the segments whose
+/// wrapper chain (`timeout 10 nice -n 5 ssh ...`) runs a remote command that
+/// runs nothing here. The delete guard does not use it.
+fn remote_text_spans(text: &str) -> Vec<(usize, usize)> {
+    command_segments(text)
+        .into_iter()
+        .filter(|&(s, e)| free_text_command(&text[s..e]) || remote_behind_wrappers(&text[s..e]))
+        .collect()
+}
+
+/// The segment is a chain of wrappers in front of one of [`REMOTE_OR_DATA`],
+/// and holds no option or process substitution that makes that command run
+/// something here (`ProxyCommand`, `LocalCommand`, `KnownHostsCommand`, `scp -S`, `<(`).
+fn remote_behind_wrappers(segment: &str) -> bool {
+    if !segment_command(segment).is_some_and(|c| {
+        let n = stem(c);
+        WRAPPERS.contains(&n.as_str()) && !matches!(n.as_str(), "find" | "start-process" | "saps")
+    }) {
+        return false;
+    }
+    let mut words = segment.split_whitespace();
+    let mut first = true;
+    let mut remote = None;
+    while let Some(w) = words.next() {
+        if first {
+            first = false;
+            continue;
+        }
+        let number = w.bytes().next().is_some_and(|b| b.is_ascii_digit());
+        if w.starts_with('-') {
+            if matches!(w, "-s" | "-k" | "-n" | "-u" | "-g" | "-p") {
+                words.next();
+            }
+        } else if number || w.contains('=') || WRAPPERS.contains(&stem(w).as_str()) {
+            continue;
+        } else {
+            remote = Some(stem(w));
+            break;
+        }
+    }
+    let Some(remote) = remote.filter(|r| REMOTE_OR_DATA.contains(&r.as_str())) else { return false };
+    let lower = segment.to_ascii_lowercase();
+    let runs_here = ["proxycommand", "localcommand", "knownhostscommand", "<(", ">("].iter().any(|p| lower.contains(p))
+        || (remote == "scp"
+            && segment.split_whitespace().any(|w| w.starts_with('-') && !w.starts_with("--") && w[1..].contains('S')));
+    !runs_here
 }
 
 /// The text names a move program as a word (`mv`, `Move-Item`, `MoveFile`,
@@ -2122,7 +2276,7 @@ impl<'a> Parser<'a> {
     /// Looks into the commands a `$(...)` or a backtick runs, for the folders
     /// they make and the moves they announce: their zones count, their
     /// candidates do not.
-    fn scan_sub(&mut self, text: &str) {
+    fn scan_sub(&mut self, text: &str, group: bool) {
         let cost = text.len() + SUB_COST;
         if self.level >= MAX_SUB_LEVEL || self.subs_left.get() < cost {
             self.moves = true;
@@ -2144,7 +2298,6 @@ impl<'a> Parser<'a> {
             self.subs_left,
         );
         child.run();
-        self.non_read |= child.non_read;
         self.moves |= child.moves;
         for m in child.announced {
             self.push_move(m);
@@ -2159,6 +2312,10 @@ impl<'a> Parser<'a> {
                 self.moira_subcommands.push(s);
             }
         }
+        if group {
+            return;
+        }
+        self.non_read |= child.non_read;
         for p in child.placed {
             self.place(p);
         }
@@ -2271,8 +2428,8 @@ impl<'a> Parser<'a> {
                 return;
             }
             let tok = self.lexer.next(&self.vars);
-            for text in std::mem::take(&mut self.lexer.subs) {
-                self.scan_sub(&text);
+            for (text, group) in std::mem::take(&mut self.lexer.subs) {
+                self.scan_sub(&text, group);
             }
             match tok {
                 None => {
@@ -2329,7 +2486,7 @@ impl<'a> Parser<'a> {
             let fed = words.iter().any(|w| {
                 let s = stem(&w.text);
                 !w.dynamic
-                    && (INTERPRETERS.contains(&s.as_str()) || matches!(s.as_str(), "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell" | "cmd"))
+                    && (is_interpreter_name(&s) || matches!(s.as_str(), "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell" | "cmd"))
             });
             if fed && mentions_move(&body) {
                 self.unknown_move("here-document");
@@ -2712,14 +2869,18 @@ impl<'a> Parser<'a> {
     /// words an unknown move.
     fn announce_wrapped(&mut self, name: &str, args: &[Word], base: &Base) -> bool {
         let Some(wr) = wrapper_parse(name, args) else { return false };
-        let has_verb = |words: &[Word]| words.iter().any(|w| !w.dynamic && (is_move_word(&w.text) || mentions_move(&w.text)));
+        let has_verb = |words: &[Word], launcher: bool| {
+            words.iter().any(|w| {
+                !w.dynamic && (launcher || !w.text.contains(char::is_whitespace)) && (is_move_word(&w.text) || mentions_move(&w.text))
+            })
+        };
         if wr.scripts.iter().any(|&k| !args[k].dynamic && mentions_move(&args[k].text)) {
             self.unknown_move(name);
         }
         match wr.found {
             Found::Nothing => {}
             Found::Unreadable => {
-                if has_verb(args) {
+                if has_verb(args, true) {
                     self.unknown_move(name);
                 }
             }
@@ -2748,8 +2909,10 @@ impl<'a> Parser<'a> {
                             self.unknown_move(&inner);
                         }
                     }
-                    _ if !self.announce_wrapped(&inner, rest, base) && !recognised(&inner) && has_verb(rest) => {
-                        self.unknown_move(&inner);
+                    _ if !self.announce_wrapped(&inner, rest, base) => {
+                        if script_reading(&inner, rest).is_some_and(|launcher| has_verb(rest, launcher)) {
+                            self.unknown_move(&inner);
+                        }
                     }
                     _ => {}
                 }
@@ -2763,10 +2926,7 @@ impl<'a> Parser<'a> {
     /// `Move-Item`, `robocopy` with `/MOV` or `/MOVE`) count: `move`, `rename`
     /// are arguments of other tools.
     fn announce_unrecognised(&mut self, name: &str, args: &[Word]) {
-        if recognised(name) || REMOTE_OR_DATA.contains(&name) {
-            return;
-        }
-        let launcher = runs_quoted_script(name);
+        let Some(launcher) = script_reading(name, args) else { return };
         let program = |w: &Word| {
             !w.dynamic
                 && (launcher || !w.text.contains(char::is_whitespace))
@@ -2944,7 +3104,7 @@ impl<'a> Parser<'a> {
         self.non_read |= !self.role.read && name != "git";
         self.moves |= self.role.moved;
         self.moves |= wrapped_command(name, args).is_some_and(|w| w.dynamic)
-            || (INTERPRETERS.contains(&name) && args.iter().any(|w| is_inline_flag(&w.text)))
+            || (is_interpreter_name(name) && args.iter().any(|w| is_inline_flag(&w.text)))
             || (name == "deno" && args.iter().any(|w| !w.dynamic && w.text == "eval"));
         match name {
             "mv" | "move" | "ren" => self.announce_mv(name, args, base),
@@ -3005,7 +3165,8 @@ impl<'a> Parser<'a> {
 
     /// Arguments, or the text piped in, that are a program text: a move verb in them is an unknown move.
     fn opaque_arguments(&mut self, name: &str, args: &[Word]) {
-        if args.iter().any(|w| !w.dynamic && mentions_move(&w.text)) || mentions_move(&self.upstream) {
+        let hit = |t: &str| mentions_move(t) || mentions_library_move(t);
+        if args.iter().any(|w| !w.dynamic && hit(&w.text)) || hit(&self.upstream) {
             self.unknown_move(name);
         }
     }
@@ -3015,11 +3176,11 @@ impl<'a> Parser<'a> {
     /// from a process substitution; `source` and `.` read a file, which may be one.
     fn announce_fed(&mut self, name: &str, args: &[Word]) {
         let shell = matches!(name, "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "pwsh" | "powershell");
-        if !(shell || INTERPRETERS.contains(&name) || matches!(name, "source" | ".")) {
+        if !(shell || is_interpreter_name(name) || matches!(name, "source" | ".")) {
             return;
         }
         let process = args.iter().any(|w| w.process.as_deref().is_some_and(mentions_move));
-        let bare = (shell || INTERPRETERS.contains(&name)) && args.iter().all(|w| !w.dynamic && w.text.starts_with('-'));
+        let bare = (shell || is_interpreter_name(name)) && args.iter().all(|w| !w.dynamic && w.text.starts_with('-'));
         if process || (bare && (mentions_move(&self.upstream) || mentions_move(&self.input_text))) {
             self.unknown_move(name);
         }
@@ -3233,6 +3394,10 @@ impl<'a> Parser<'a> {
         }
         let name = if cmd.dynamic { String::new() } else { stem(&cmd.text) };
         let args = &words[i + 1..];
+        // `ForEach-Object MoveTo 'dest'` calls the method on each input item.
+        if matches!(name.as_str(), "foreach-object" | "foreach" | "%") && args.iter().any(|w| !w.dynamic && w.text.eq_ignore_ascii_case("moveto")) {
+            self.unknown_move(&name);
+        }
         match name.as_str() {
             "cd" | "chdir" | "sl" | "set-location" | "pushd" | "push-location" => {
                 let p = self.ps_params(args);
@@ -4917,6 +5082,16 @@ mod tests {
         assert!(announced("mv a /c/d && mv b /c/d", ShellKind::Bash).iter().all(|m| m.verb == "mv"));
         assert!(announced("git mv a b; /usr/bin/mv c d; mv.exe e f", ShellKind::Bash).iter().all(|m| m.verb != "unlisted move word"));
         assert!(announced("Move-Item a b; mi c d", ShellKind::PowerShell).iter().all(|m| m.verb != "unlisted move word"));
+    }
+
+    #[test]
+    fn a_method_call_that_moves_is_a_move_unless_it_sits_in_a_quoted_text() {
+        for command in ["(Get-Item a).MoveTo('b')", "Write-Host (gi a).MoveTo('b c')", "echo [IO.Directory]::Move('a', 'b')"] {
+            unknown(command, ShellKind::PowerShell);
+        }
+        for command in ["git commit -m \"fix .MoveTo( here\"", "echo 'see ::Move( in docs'"] {
+            assert!(announced(command, ShellKind::Bash).is_empty(), "{command}");
+        }
     }
 
     #[test]
