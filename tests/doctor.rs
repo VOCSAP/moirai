@@ -344,6 +344,17 @@ fn an_older_database_is_reported_with_the_command_that_upgrades_it_and_is_not_mi
 }
 
 #[test]
+fn an_empty_database_file_is_a_failure_that_names_db_init_not_db_migrate() {
+    let w = World::new();
+    drop(w.registry());
+    std::fs::write(w.dirs.db_file(), b"").unwrap();
+    let r = doctor(&w);
+    assert!(r.detail("data").contains("`moira db init`"), "{}", r.detail("data"));
+    assert!(!r.detail("data").contains("db migrate"), "{}", r.detail("data"));
+    assert_eq!(std::fs::metadata(w.dirs.db_file()).unwrap().len(), 0);
+}
+
+#[test]
 fn doctor_writes_nothing_even_with_every_file_in_place() {
     let w = World::new();
     put_settings(&w, json!({ "enabledPlugins": { "moira@moirai": true }, "permissions": { "deny": deny_rules() } }));

@@ -1372,6 +1372,22 @@ fn db_migrate_refuses_a_newer_database_and_never_downgrades_it() {
 }
 
 #[test]
+fn db_migrate_refuses_an_empty_database_file_and_names_db_init() {
+    for env in [plain_env(), env_with(&[("CLAUDECODE", "1")])] {
+        let w = world();
+        w.start();
+        std::fs::remove_file(w.dirs.db_file()).unwrap();
+        for tail in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{tail}", w.dirs.db_file().display()));
+        }
+        std::fs::write(w.dirs.db_file(), b"").unwrap();
+        let f = expect_code(w.run(&env, w.root(), &["db", "migrate"]), Code::Db, 1);
+        assert!(f.stderr.contains("`moira db init`"), "{}", f.stderr);
+        assert_eq!(std::fs::metadata(w.dirs.db_file()).unwrap().len(), 0);
+    }
+}
+
+#[test]
 fn db_migrate_does_not_create_a_missing_database() {
     let w = world();
     expect_code(w.run(&plain_env(), w.root(), &["db", "migrate"]), Code::Db, 1);

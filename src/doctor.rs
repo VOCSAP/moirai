@@ -216,6 +216,10 @@ fn data(dirs: &Result<Dirs, MoiraError>) -> Check {
     } else {
         match read_only(&db).and_then(|c| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))) {
             Ok(v) if v == Registry::latest_schema() => note(Status::Ok, format!("moira.db opens read-only at schema {v}")),
+            Ok(0) => note(
+                Status::Fail,
+                "moira.db holds no schema: the operator deletes it and runs `moira db init` at a console".to_string(),
+            ),
             Ok(v) => note(
                 Status::Warn,
                 format!(

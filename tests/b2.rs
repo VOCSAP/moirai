@@ -206,6 +206,14 @@ impl Rig {
         conn.pragma_update(None, "user_version", Registry::latest_schema() - 1).unwrap();
     }
 
+    /// Replaces the main database by an empty file, with no log beside it.
+    fn empty_the_database(&self) {
+        for name in ["moira.db-wal", "moira.db-shm"] {
+            let _ = std::fs::remove_file(self.home.join(name));
+        }
+        std::fs::write(self.home.join("moira.db"), b"").unwrap();
+    }
+
     /// The schema and the number of rights, read without migrating.
     fn schema_and_rights(&self) -> (i64, i64) {
         let conn = rusqlite::Connection::open_with_flags(self.home.join("moira.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -645,6 +653,18 @@ fn a_migration_that_fails_midway_grants_nothing_and_leaves_the_older_schema_whol
     put(&file, "x");
     one_line(&rig.post("t1", &file));
     assert_eq!(rig.schema_and_rights(), (Registry::latest_schema() - 1, 0));
+    assert_eq!(rig.windows_state(S1, "t1"), Some(State::Closed));
+}
+
+#[test]
+fn a_post_that_observed_a_write_does_not_recreate_an_empty_database() {
+    let rig = Rig::new();
+    rig.empty_the_database();
+    let file = rig.at("plain/a/b/f.txt");
+    silent(&rig.pre("t1", &file));
+    put(&file, "x");
+    one_line(&rig.post("t1", &file));
+    assert_eq!(std::fs::metadata(rig.home.join("moira.db")).unwrap().len(), 0);
     assert_eq!(rig.windows_state(S1, "t1"), Some(State::Closed));
 }
 

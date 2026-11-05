@@ -503,7 +503,13 @@ impl Registry {
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
         let latest = MIGRATIONS.len() as i64;
         let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)?;
-        if (0..latest).contains(&current) {
+        if current == 0 {
+            return Err(MoiraError::new(
+                Code::Db,
+                "the database is at schema version 0: the file holds no schema; only the operator recreates it, by deleting the file and running `moira db init`",
+            ));
+        }
+        if (1..latest).contains(&current) {
             return Err(MoiraError::new(
                 Code::Db,
                 format!("the database is at schema version {current}, older than the {latest} this moira reads; run `moira db migrate`"),
@@ -1966,7 +1972,7 @@ mod tests {
         let older = refused_at(latest - 1);
         assert!(older.is_older_schema());
         assert!(older.message().contains("`moira db migrate`"), "{}", older.message());
-        for version in [latest + 1, -1] {
+        for version in [latest + 1, 0, -1] {
             let err = refused_at(version);
             assert!(!err.is_older_schema(), "{version}");
             assert!(!err.message().contains("db migrate"), "{}", err.message());
