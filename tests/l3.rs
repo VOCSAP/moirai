@@ -540,6 +540,23 @@ fn the_named_environment_folders_of_the_data_pass_when_only_read_or_mentioned() 
     );
 }
 
+/// The guard cannot tell what a command it does not know does with a quoted
+/// text, so it fails closed: a note that quotes a data folder is refused too.
+#[test]
+fn a_command_the_guard_does_not_know_is_refused_even_when_it_only_quotes_a_data_folder() {
+    let rig = Rig::new();
+    refused_all(
+        &rig,
+        "Bash",
+        &[
+            "kleos-cli store \"Allow Edit(//c/Users/user/AppData/Roaming/moira/**) and Edit(//c/Users/user/AppData/Local/moira/**) for the agent\" -c decision",
+            "kleos-cli store AppData/Local/moira/z -c decision",
+            "somewriter \"x y /c/Users/user/AppData/Local/moira/moira.db\"",
+        ],
+        "G3",
+    );
+}
+
 #[test]
 fn with_the_data_folders_unresolvable_the_paths_are_skipped_and_the_text_filet_remains() {
     let rig = Rig::new();
