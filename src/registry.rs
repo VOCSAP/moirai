@@ -125,11 +125,26 @@ CREATE TABLE rights_journal (
   UNIQUE (session_id, identity, scope, file, origin)
 );
 CREATE INDEX rights_journal_last_at ON rights_journal (last_at);
+"#, r#"
+CREATE TABLE rm_refusals (
+  id         INTEGER PRIMARY KEY,
+  at         INTEGER NOT NULL,
+  session_id TEXT    NOT NULL,
+  scope      TEXT    NOT NULL,
+  operand    TEXT    NOT NULL,
+  path       TEXT    NOT NULL,
+  code       TEXT    NOT NULL
+);
+CREATE INDEX rm_refusals_at ON rm_refusals (at);
 "#];
 
 /// A journal row older than this, by its last write, is deleted on the next
-/// journal write.
+/// journal write. Refusals of `moira rm` follow the same retention.
 pub const JOURNAL_RETENTION: i64 = 30 * 86_400;
+
+/// The refusal journal keeps, and the page shows, at most this many rows, the
+/// newest first.
+pub const REFUSAL_ROWS: usize = 5_000;
 
 /// UTF-16 units: the longest path Windows accepts.
 const MAX_JOURNAL_PATH: usize = 32_767;
@@ -307,6 +322,31 @@ pub struct JournalView {
     pub rights: Vec<Right>,
     pub unjournaled: Vec<Right>,
     /// More rows matched than [`JOURNAL_VIEW_ROWS`]; the oldest are left out.
+    pub truncated: bool,
+}
+
+/// One target `moira rm` refused: the operand as typed, the path it resolved
+/// to (empty when it did not resolve) and the refusal code.
+pub struct RefusedTarget<'a> {
+    pub operand: &'a str,
+    pub path: &'a str,
+    pub code: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalRow {
+    pub at: i64,
+    /// `None` when the caller declared no session.
+    pub session: Option<String>,
+    pub scope: String,
+    pub operand: String,
+    pub path: String,
+    pub code: String,
+}
+
+pub struct RefusalView {
+    pub rows: Vec<RefusalRow>,
+    /// More rows matched than [`REFUSAL_ROWS`]; the oldest are left out.
     pub truncated: bool,
 }
 
@@ -925,6 +965,57 @@ impl Registry {
         Ok(JournalView { rows, rights, unjournaled, truncated })
     }
 
+    /// Keeps one row per refused target, in one transaction, and drops the rows
+    /// past the retention and past [`REFUSAL_ROWS`]. Best effort: a failed
+    /// write leaves the refusal exactly as it was, so the error is dropped here.
+    pub fn record_refusals(&mut self, session: Option<&str>, scope: &str, now: i64, targets: &[RefusedTarget]) {
+        let clip = |s: &str| escape(&s.chars().take(MAX_JOURNAL_PATH).collect::<String>());
+        let _ = self.write(|tx| {
+            for t in targets {
+                tx.execute(
+                    "INSERT INTO rm_refusals (at, session_id, scope, operand, path, code) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![now, session.unwrap_or(""), scope, clip(t.operand), clip(t.path), t.code],
+                )?;
+            }
+            tx.execute("DELETE FROM rm_refusals WHERE at < ?1", [now - JOURNAL_RETENTION])?;
+            tx.execute(
+                "DELETE FROM rm_refusals WHERE id <= (SELECT max(id) FROM rm_refusals) - ?1",
+                [REFUSAL_ROWS as i64],
+            )?;
+            Ok(())
+        });
+    }
+
+    /// The newest refusals, at most [`REFUSAL_ROWS`], none older than the
+    /// retention as of `now`.
+    pub fn refusals_view(&self, now: i64) -> Result<RefusalView, MoiraError> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT at, session_id, scope, operand, path, code
+                 FROM rm_refusals WHERE at >= ?1 ORDER BY at DESC, id DESC LIMIT ?2",
+            )
+            .map_err(db)?;
+        let mut rows = st
+            .query_map(params![now - JOURNAL_RETENTION, REFUSAL_ROWS as i64 + 1], |r| {
+                let session: String = r.get(1)?;
+                Ok(RefusalRow {
+                    at: r.get(0)?,
+                    session: (!session.is_empty()).then_some(session),
+                    scope: r.get(2)?,
+                    operand: r.get(3)?,
+                    path: r.get(4)?,
+                    code: r.get(5)?,
+                })
+            })
+            .map_err(db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db)?;
+        let truncated = rows.len() > REFUSAL_ROWS;
+        rows.truncate(REFUSAL_ROWS);
+        Ok(RefusalView { rows, truncated })
+    }
+
     pub fn put_scope(&mut self, s: &ScopeRow) -> Result<(), MoiraError> {
         self.write(|tx| {
             tx.execute(
@@ -1522,6 +1613,7 @@ mod tests {
         0xc8be_0298_bc56_ae45,
         0x31e4_1e4d_27d7_b306,
         0xe2ab_63fe_a0d7_4124,
+        0x5972_40b7_2f59_466b,
     ];
 
     #[test]
@@ -2528,5 +2620,71 @@ mod tests {
         assert!(r.put_and_renew(Some((&new, &ids)), None, Some(&j)).is_err());
         assert!(r.put_right_journaled(&new, Some(&j)).is_err());
         assert!(r.rights().unwrap().is_empty(), "no right without its journal row");
+    }
+
+    fn refused<'a>(operand: &'a str, code: &'a str) -> RefusedTarget<'a> {
+        RefusedTarget { operand, path: "", code }
+    }
+
+    #[test]
+    fn a_refusal_write_keeps_one_row_per_target_newest_first_with_its_declared_session() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.record_refusals(Some("s"), "session:s", 100, &[refused("a", "MOIRA-E-EXPIRED"), refused("b", "MOIRA-E-PROTECTED")]);
+        r.record_refusals(None, "repo:x", 200, &[refused("c", "MOIRA-E-NOT-GRANTED")]);
+        let view = r.refusals_view(300).unwrap();
+        let got: Vec<_> = view.rows.iter().map(|x| (x.operand.as_str(), x.session.as_deref(), x.at)).collect();
+        assert_eq!(got, [("c", None, 200), ("b", Some("s"), 100), ("a", Some("s"), 100)]);
+        assert!(!view.truncated);
+    }
+
+    #[test]
+    fn a_refusal_write_drops_the_rows_past_the_retention_and_keeps_the_younger_ones() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.record_refusals(None, "s", 0, &[refused("old", "MOIRA-E-IO")]);
+        r.record_refusals(None, "s", JOURNAL_RETENTION, &[refused("edge", "MOIRA-E-IO")]);
+        assert_eq!(r.refusals_view(JOURNAL_RETENTION).unwrap().rows.len(), 2, "nothing is older than the retention yet");
+        r.record_refusals(None, "s", JOURNAL_RETENTION + 1, &[refused("new", "MOIRA-E-IO")]);
+        let names: Vec<String> = r.refusals_view(JOURNAL_RETENTION + 1).unwrap().rows.into_iter().map(|x| x.operand).collect();
+        assert_eq!(names, ["new", "edge"]);
+    }
+
+    #[test]
+    fn the_refusal_table_keeps_only_its_newest_rows_up_to_the_cap() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let names: Vec<String> = (0..REFUSAL_ROWS + 3).map(|i| format!("op{i}")).collect();
+        let targets: Vec<RefusedTarget> = names.iter().map(|n| refused(n, "MOIRA-E-IO")).collect();
+        r.record_refusals(None, "s", 100, &targets);
+        let stored: i64 = r.conn.query_row("SELECT count(*) FROM rm_refusals", [], |x| x.get(0)).unwrap();
+        assert_eq!(stored, REFUSAL_ROWS as i64);
+        let view = r.refusals_view(100).unwrap();
+        assert_eq!(view.rows[0].operand, format!("op{}", REFUSAL_ROWS + 2));
+        assert!(view.rows.iter().all(|x| x.operand != "op0"), "the oldest rows are the ones dropped");
+    }
+
+    #[test]
+    fn a_refusal_write_that_fails_returns_without_an_error_and_stores_nothing() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        r.conn
+            .execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON rm_refusals BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
+            .unwrap();
+        r.record_refusals(None, "s", 100, &[refused("a", "MOIRA-E-IO")]);
+        assert!(r.refusals_view(100).unwrap().rows.is_empty());
+        r.conn.execute_batch("DROP TABLE rm_refusals").unwrap();
+        r.record_refusals(None, "s", 100, &[refused("a", "MOIRA-E-IO")]);
+    }
+
+    #[test]
+    fn control_characters_are_escaped_and_a_very_long_operand_is_clipped() {
+        let d = dir();
+        let mut r = Registry::create(d.path()).unwrap();
+        let long = "x".repeat(MAX_JOURNAL_PATH + 10);
+        r.record_refusals(None, "s", 100, &[refused("a\u{1b}[31m\n\u{e9}", "MOIRA-E-IO"), refused(&long, "MOIRA-E-IO")]);
+        let rows = r.refusals_view(100).unwrap().rows;
+        assert_eq!(rows[1].operand, "a\\x1b[31m\\x0a\u{e9}");
+        assert_eq!(rows[0].operand.chars().count(), MAX_JOURNAL_PATH);
     }
 }

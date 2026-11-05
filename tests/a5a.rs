@@ -315,7 +315,7 @@ impl World {
         )
         .unwrap();
         let tables: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'rm_refusals' ORDER BY name")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()

@@ -280,8 +280,19 @@ fn the_masthead_tablist_wires_two_tabs_to_two_tabpanels() {
 
     let all = tags(PAGE);
     let roles = |role: &str| all.iter().filter(|t| t.contains(&format!("role=\"{role}\""))).count();
-    assert_eq!(roles("tab"), 2);
-    assert_eq!(roles("tabpanel"), 2);
+    assert_eq!(roles("tab"), 4, "two masthead tabs and two journal sub-tabs");
+    assert_eq!(roles("tabpanel"), 4);
+    assert_eq!(roles("tablist"), 2);
+
+    for (key, selected) in [("rights", true), ("refusals", false)] {
+        let tab = tag_of(&format!("sub-{key}"));
+        let panel = tag_of(&format!("jsub-{key}"));
+        assert!(tab.contains(&format!("aria-controls=\"jsub-{key}\"")), "{tab}");
+        assert!(tab.contains(&format!("aria-selected=\"{selected}\"")), "{tab}");
+        assert!(panel.contains(&format!("aria-labelledby=\"sub-{key}\"")), "{panel}");
+        assert_eq!(has_attr(&panel, "hidden"), !selected, "{panel}");
+        assert!(at("panel-journal") < at(&format!("sub-{key}")) && at(&format!("sub-{key}")) < at("foot"));
+    }
 
     for (key, selected) in [("config", true), ("journal", false)] {
         let tab = tag_of(&format!("tab-{key}"));
@@ -315,7 +326,7 @@ fn each_panel_holds_its_own_sections_and_the_two_banners_stay_outside() {
 
 #[test]
 fn the_tab_labels_come_from_the_string_table_and_the_keys_are_handled() {
-    for (lang, config, journal) in [("fr", "Configuration", "Journal des droits"), ("en", "Configuration", "Rights journal")] {
+    for (lang, config, journal) in [("fr", "Configuration", "Journal"), ("en", "Configuration", "Journal")] {
         let entries = entries(table(PAGE, lang).unwrap());
         let value = |key: &str| entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(value("tabConfig"), Some(format!("\"{config}\"")), "{lang}");
@@ -331,10 +342,28 @@ fn the_tab_labels_come_from_the_string_table_and_the_keys_are_handled() {
 }
 
 #[test]
+fn every_refusal_code_rm_gives_a_target_has_a_reason_in_both_languages() {
+    use moira::error::Code;
+    let codes = [
+        Code::Path, Code::Fs, Code::Reparse, Code::TooLarge, Code::Io, Code::Changed, Code::Protected, Code::Revoked,
+        Code::NotGranted, Code::Expired, Code::Busy, Code::NoTrash, Code::MovedIn,
+    ];
+    for lang in ["fr", "en"] {
+        let entries = entries(table(PAGE, lang).unwrap());
+        for code in codes {
+            let key = format!("reason_{}", code.as_str().trim_start_matches("MOIRA-E-").replace('-', "_"));
+            assert!(entries.iter().any(|(k, _)| *k == key), "{lang}: {key}");
+        }
+    }
+}
+
+#[test]
 fn the_journal_is_fetched_on_demand_and_the_panel_never_reaches_the_address() {
     let from = PAGE.find("function load() {").expect("load");
     let to = from + PAGE[from + 1..].find("\n  function ").expect("next function");
     assert!(!PAGE[from..to].contains("loadJournal"), "load() must not fetch the journal");
+    assert!(!PAGE[from..to].contains("loadRefusals"), "load() must not fetch the refusals");
+    assert!(PAGE.contains("function loadSub()") && PAGE.contains("if (changed) loadSub();"), "a sub-tab is fetched when it opens");
     assert!(PAGE.contains("function switchPanel("));
     assert_eq!(find_all(PAGE, "history.").len(), 1);
     assert!(PAGE.contains("history.replaceState(null, '', location.pathname)"));

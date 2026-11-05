@@ -78,7 +78,11 @@ impl Srv {
     }
 
     fn request(&self, method: &str, host: &str, origin: Option<&str>, token: Option<&str>) -> Resp {
-        let mut rq = format!("{method} /api/journal HTTP/1.1\r\nHost: {host}\r\n");
+        self.request_at("/api/journal", method, host, origin, token)
+    }
+
+    fn request_at(&self, path: &str, method: &str, host: &str, origin: Option<&str>, token: Option<&str>) -> Resp {
+        let mut rq = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
         if let Some(o) = origin {
             rq.push_str(&format!("Origin: {o}\r\n"));
         }
@@ -98,6 +102,10 @@ impl Srv {
 
     fn journal(&self) -> Resp {
         self.request("GET", &self.host(), None, Some(&self.token))
+    }
+
+    fn refusals(&self) -> Resp {
+        self.request_at("/api/refusals", "GET", &self.host(), None, Some(&self.token))
     }
 }
 
@@ -354,7 +362,7 @@ fn rights_held_before_the_upgrade_show_under_an_unknown_session_once_the_binary_
     moira::registry::Registry::open(&home).unwrap().put_right(&before).unwrap();
     {
         let conn = rusqlite::Connection::open(home.join("moira.db")).unwrap();
-        conn.execute_batch("DROP TABLE rights_journal;").unwrap();
+        conn.execute_batch("DROP TABLE rights_journal; DROP TABLE rm_refusals;").unwrap();
         conn.pragma_update(None, "user_version", 6).unwrap();
     }
     w.dirs = moira::paths::Dirs { config_dir: home.clone(), db_dir: home.clone() };
@@ -392,6 +400,73 @@ fn rights_held_before_the_upgrade_show_under_an_unknown_session_once_the_binary_
     assert_eq!(unknown["folders"].as_array().unwrap().len(), 1);
     let declared = find(&scope["sessions"], "kind", "declared");
     assert_eq!(declared["folders"][0]["files"][0]["origin"], "mktemp", "the migrated database journals new rights");
+}
+
+fn refused<'a>(operand: &'a str, path: &'a str, code: &'a str) -> moira::registry::RefusedTarget<'a> {
+    moira::registry::RefusedTarget { operand, path, code }
+}
+
+#[test]
+fn the_refusals_are_served_newest_first_with_the_sessions_masked_and_the_paths_escaped() {
+    let w = World::new();
+    let t = real_now();
+    let mut r = w.registry();
+    r.record_refusals(Some(S1), &format!("session:{S1}"), t - 100, &[refused(ODD, r"C:\folder4", "MOIRA-E-NOT-GRANTED")]);
+    r.record_refusals(None, "repo:abcdef", t - 50, &[refused("a\u{1b}b", "", "MOIRA-E-PATH")]);
+    drop(r);
+    let srv = Srv::start(w);
+    let resp = srv.refusals();
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert!(!resp.body.contains(S1), "no session id in full: {}", resp.body);
+    let j = resp.json();
+    assert_eq!((j["status"].as_str(), j["truncated"].as_bool(), j["limit"].as_i64()), (Some("ok"), Some(false), Some(5_000)));
+    let rows = j["refusals"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0]["code"].as_str(), rows[0]["session"].is_null(), rows[0]["scope"].as_str()), (Some("MOIRA-E-PATH"), true, Some("repo:abcdef")));
+    assert_eq!(rows[0]["operand"], "a\\x1bb");
+    assert_eq!((rows[1]["operand"].as_str(), rows[1]["path"].as_str()), (Some(ODD), Some(r"C:\folder4")));
+    assert_eq!(rows[1]["session"], masked(S1));
+    assert_eq!(rows[1]["scope"], masked(S1));
+}
+
+#[test]
+fn with_no_refusal_the_route_answers_an_empty_list() {
+    let srv = Srv::start(World::new());
+    let j = srv.refusals().json();
+    assert_eq!((j["status"].as_str(), j["refusals"].as_array().map(Vec::len)), (Some("ok"), Some(0)));
+}
+
+#[test]
+fn the_refusal_route_is_guarded_like_the_journal_route_and_writes_nothing() {
+    let w = World::new();
+    let mut r = w.registry();
+    r.record_refusals(None, "s", real_now(), &[refused("a", "", "MOIRA-E-IO")]);
+    drop(r);
+    let before = w.db_bytes();
+    let srv = Srv::start(w);
+    let (host, token) = (srv.host(), srv.token.clone());
+    let origin = format!("http://{host}");
+    let at = |method, host: &str, origin, token| srv.request_at("/api/refusals", method, host, origin, token).status;
+    assert_eq!(at("GET", &host, None, None), 403, "no token");
+    assert_eq!(at("GET", &host, None, Some("wrong-token-wrong-token")), 403, "wrong token");
+    assert_eq!(at("GET", "127.0.0.1:1", None, Some(&token)), 403, "wrong Host");
+    assert_eq!(at("GET", &host, Some("http://example.com"), Some(&token)), 403, "wrong Origin");
+    assert_eq!(at("GET", &host, Some(&origin), Some(&token)), 200);
+    assert_eq!(at("POST", &host, Some(&origin), Some(&token)), 405, "no write verb");
+    assert_eq!(srv.w.db_bytes(), before);
+}
+
+#[test]
+fn a_database_not_at_the_current_schema_gets_the_same_clear_message_on_the_refusal_route() {
+    let w = World::new();
+    let conn = rusqlite::Connection::open(w.dirs.db_file()).unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    conn.pragma_update(None, "user_version", version - 1).unwrap();
+    drop(conn);
+    let srv = Srv::start(w);
+    let r = srv.refusals();
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(r.json()["error"].as_str().unwrap().contains("schema version"));
 }
 
 #[test]

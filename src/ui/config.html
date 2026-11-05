@@ -586,6 +586,35 @@ legend.lbl { float: none; }
 .jr-files li { overflow-wrap: anywhere; }
 .jr .mono { unicode-bidi: isolate; }
 
+/* ---------- journal sub-tabs and refusal view ---------- */
+
+.subtabs { display: flex; gap: var(--s2); margin: 0 0 var(--s4); }
+.subtab {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  background: transparent;
+  color: var(--ink-3);
+  font: 600 13.5px/1.2 var(--font-sans);
+  cursor: pointer;
+}
+.subtab:hover { color: var(--ink-1); border-color: var(--line-strong); }
+.subtab[aria-selected="true"] { color: var(--ink-1); border-color: var(--ink-1); background: var(--well); }
+.subtab:focus-visible { outline: none; box-shadow: var(--focus); }
+
+.rf-bar { display: flex; flex-wrap: wrap; gap: var(--s3) var(--s4); align-items: flex-end; justify-content: space-between; margin: var(--s3) 0; }
+.rf-summary { margin: 0; flex: 1 1 280px; min-width: 0; color: var(--ink-2); font-size: 13.5px; }
+.rf-filter { display: grid; gap: var(--s1); }
+.rf { display: grid; gap: var(--s4); }
+.rf-day { display: grid; gap: var(--s2); min-width: 0; }
+.rf-list { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--s2); }
+.rf-row { display: grid; gap: var(--s1); padding-left: var(--s4); border-left: 2px solid var(--line-soft); min-width: 0; }
+.rf-line { display: flex; gap: var(--s2); align-items: baseline; flex-wrap: wrap; }
+.rf-path { overflow-wrap: anywhere; unicode-bidi: isolate; }
+.rf-why, .rf-meta { margin: 0; font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; }
+.rf-meta { color: var(--ink-3); }
+
 /* ---------- read-only view ---------- */
 
 .raw {
@@ -858,6 +887,11 @@ legend.lbl { float: none; }
     </div>
 
     <div id="panel-journal" role="tabpanel" aria-labelledby="tab-journal" hidden>
+    <div class="subtabs" id="subtabs" role="tablist" aria-orientation="horizontal" data-i18n-attr="aria-label:subtabsLabel">
+      <button type="button" class="subtab" id="sub-rights" role="tab" aria-selected="true" aria-controls="jsub-rights" tabindex="0" data-i18n="subRights"></button>
+      <button type="button" class="subtab" id="sub-refusals" role="tab" aria-selected="false" aria-controls="jsub-refusals" tabindex="-1" data-i18n="subRefusals"></button>
+    </div>
+    <div id="jsub-rights" role="tabpanel" aria-labelledby="sub-rights">
     <section class="section" id="journal" aria-labelledby="h-journal">
       <div class="section-head has-action">
         <div>
@@ -900,6 +934,45 @@ legend.lbl { float: none; }
       <p class="hint" id="journal-status" role="status" hidden></p>
       <p class="hint" id="journal-empty" hidden data-i18n="journalEmpty"></p>
       <div class="jr" id="journal-body"></div>
+    </section>
+    </div>
+
+    <div id="jsub-refusals" role="tabpanel" aria-labelledby="sub-refusals" hidden>
+    <section class="section" id="refusals" aria-labelledby="h-refusals">
+      <div class="section-head has-action">
+        <div>
+          <h2 class="section-title" id="h-refusals" data-i18n="refusalsTitle"></h2>
+          <p class="section-sub" data-i18n="refusalsSub"></p>
+        </div>
+        <button type="button" class="btn small" id="btn-refusals-refresh">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3"/></svg>
+          <span data-i18n="journalRefresh"></span>
+        </button>
+      </div>
+      <div class="notice" id="refusals-error" data-tone="err" role="alert" hidden>
+        <svg class="ico ico-err" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4"/></svg>
+        <div>
+          <p class="notice-title" data-i18n="refusalsErrTitle"></p>
+          <p class="notice-body mono" id="refusals-error-text"></p>
+        </div>
+      </div>
+      <div class="notice" id="refusals-truncated" data-tone="warn" role="note" hidden>
+        <svg class="ico ico-warn" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.5 14 13H2zM8 6.5v3.2M8 11.4v.1"/></svg>
+        <div>
+          <p class="notice-title" data-i18n="refusalsTruncTitle"></p>
+          <p class="notice-body" id="refusals-truncated-text"></p>
+        </div>
+      </div>
+      <p class="hint" id="refusals-status" role="status" hidden></p>
+      <p class="hint" id="refusals-empty" hidden data-i18n="refusalsEmpty"></p>
+      <div class="rf-bar" id="refusals-bar" hidden>
+        <p class="rf-summary" id="refusals-summary" role="status"></p>
+        <label class="rf-filter">
+          <span class="hint" data-i18n="refusalsFilter"></span>
+          <select class="in" id="refusals-filter"></select>
+        </label>
+      </div>
+      <div class="rf" id="refusals-body"></div>
     </section>
     </div>
 
@@ -1051,7 +1124,7 @@ legend.lbl { float: none; }
       langEn: "Anglais",
       tabsLabel: "Panneaux de la page",
       tabConfig: "Configuration",
-      tabJournal: "Journal des droits",
+      tabJournal: "Journal",
       pipConflict: "conflit à résoudre",
       pipDirty: "modifications non enregistrées",
       pipPending: "configuration à accepter",
@@ -1106,6 +1179,40 @@ legend.lbl { float: none; }
       journalEmpty: "Aucun droit ni aucune écriture observée n'est enregistré.",
       journalLoading: "Chargement du journal…",
       journalOffline: "Le serveur est arrêté : le journal n'a pas été chargé.",
+      subtabsLabel: "Sections du journal",
+      subRights: "Droits",
+      subRefusals: "Refus de suppression",
+      refusalsTitle: "Refus de suppression",
+      refusalsSub: "Les cibles que `moira rm` a refusé de supprimer, les plus récentes d'abord, par jour. Lecture seule ; aucune action n'est possible ici. Les sessions sont déclarées par l'appelant et masquées.",
+      refusalsErrTitle: "Le journal des refus est illisible",
+      refusalsTruncTitle: "Le journal des refus est tronqué",
+      refusalsTrunc: function (limit) { return "Seuls les " + limit + " refus les plus récents sont affichés, et aucun de plus de 30 jours."; },
+      refusalsEmpty: "Aucun refus de suppression n'est enregistré.",
+      refusalsLoading: "Chargement des refus…",
+      refusalsOffline: "Le serveur est arrêté : les refus n'ont pas été chargés.",
+      refusalsFilter: "Filtrer par code",
+      refusalsAll: function (n) { return "Tous les codes (" + n + ")"; },
+      refusalsCode: function (code, n) { return code + " (" + n + ")"; },
+      refusalsSummary: function (n, top) { return n + " refus sur 30 jours" + (top ? " : " + top : ""); },
+      refusalsShown: function (shown, n) { return shown + " affiché" + (Number(shown) === 1 ? "" : "s") + " sur " + n; },
+      refusalsNone: "Aucun refus ne porte ce code.",
+      refusalsTyped: function (operand) { return "saisi : " + operand; },
+      refusalsRepeat: function (n) { return n + " fois pour ce chemin"; },
+      refusalsUnresolved: "chemin non résolu",
+      reason_PATH: "Le chemin demandé n'est pas un chemin que moira accepte.",
+      reason_FS: "Le système de fichiers n'a pas permis de lire l'objet demandé (absent ou inaccessible).",
+      reason_REPARSE: "L'objet, ou un objet de son arborescence, est une jonction ou un lien : rien n'est supprimé.",
+      reason_TOO_LARGE: "L'arborescence dépasse les bornes que moira examine avant de supprimer.",
+      reason_IO: "Une lecture ou une écriture a échoué pendant la vérification.",
+      reason_CHANGED: "L'objet a changé entre la vérification et la suppression ; tout a été remis en place.",
+      reason_PROTECTED: "L'objet est protégé (dépôt, configuration, corbeille ou dossier nommé comme tel) ou en contient un.",
+      reason_REVOKED: "Le droit a été retiré parce que le dossier a été déplacé ; seul l'opérateur peut le rétablir avec `moira grant`.",
+      reason_NOT_GRANTED: "Aucun droit de cette session ne couvre ce dossier : il n'a pas été créé par `moira mktemp` ni accordé.",
+      reason_EXPIRED: "Le droit qui couvrait ce dossier a expiré ; l'opérateur le renouvelle avec `moira grant`.",
+      reason_BUSY: "Le dossier contient le dossier de travail de la commande.",
+      reason_NO_TRASH: "La corbeille de ce dossier n'est pas disponible : moira ne supprime jamais définitivement à sa place.",
+      reason_MOVED_IN: "Le dossier existait avant le droit qui le couvre : il a probablement été déplacé ici.",
+      reasonOther: "Refus pour une autre raison ; le code est celui que `moira rm` a affiché.",
       foot: "Page temporaire servie par moira sur 127.0.0.1 uniquement. Elle s'arrête seule après 30 minutes d'inactivité.",
       state_valid: "valide",
       state_expired: "expiré",
@@ -1212,7 +1319,7 @@ legend.lbl { float: none; }
       langEn: "English",
       tabsLabel: "Page panels",
       tabConfig: "Configuration",
-      tabJournal: "Rights journal",
+      tabJournal: "Journal",
       pipConflict: "conflict to resolve",
       pipDirty: "unsaved changes",
       pipPending: "configuration to accept",
@@ -1267,6 +1374,40 @@ legend.lbl { float: none; }
       journalEmpty: "No right and no observed write is recorded.",
       journalLoading: "Loading the journal…",
       journalOffline: "The server is stopped: the journal was not loaded.",
+      subtabsLabel: "Journal sections",
+      subRights: "Rights",
+      subRefusals: "Deletion refusals",
+      refusalsTitle: "Deletion refusals",
+      refusalsSub: "The targets `moira rm` refused to delete, newest first, by day. Read-only; no action is possible here. Sessions are declared by the caller and masked.",
+      refusalsErrTitle: "The refusal journal is unreadable",
+      refusalsTruncTitle: "The refusal journal is truncated",
+      refusalsTrunc: function (limit) { return "Only the " + limit + " most recent refusals are shown, and none older than 30 days."; },
+      refusalsEmpty: "No deletion refusal is recorded.",
+      refusalsLoading: "Loading the refusals…",
+      refusalsOffline: "The server is stopped: the refusals were not loaded.",
+      refusalsFilter: "Filter by code",
+      refusalsAll: function (n) { return "All codes (" + n + ")"; },
+      refusalsCode: function (code, n) { return code + " (" + n + ")"; },
+      refusalsSummary: function (n, top) { return n + (Number(n) === 1 ? " refusal" : " refusals") + " in 30 days" + (top ? ": " + top : ""); },
+      refusalsShown: function (shown, n) { return shown + " shown of " + n; },
+      refusalsNone: "No refusal carries this code.",
+      refusalsTyped: function (operand) { return "typed: " + operand; },
+      refusalsRepeat: function (n) { return n + " times for this path"; },
+      refusalsUnresolved: "path not resolved",
+      reason_PATH: "The requested path is not one moira accepts.",
+      reason_FS: "The file system did not let moira read the requested object (missing or inaccessible).",
+      reason_REPARSE: "The object, or one inside its tree, is a junction or a link: nothing is removed.",
+      reason_TOO_LARGE: "The tree exceeds the bounds moira examines before deleting.",
+      reason_IO: "A read or a write failed during the checks.",
+      reason_CHANGED: "The object changed between the checks and the deletion; everything was put back.",
+      reason_PROTECTED: "The object is protected (repository, configuration, trash or a folder named like one), or holds one.",
+      reason_REVOKED: "The right was withdrawn because the folder was moved; only the operator can restore it with `moira grant`.",
+      reason_NOT_GRANTED: "No right of this session covers this folder: it was not made by `moira mktemp` nor granted.",
+      reason_EXPIRED: "The right that covered this folder has expired; the operator renews it with `moira grant`.",
+      reason_BUSY: "The folder contains the working directory of the command.",
+      reason_NO_TRASH: "The trash for this folder is unavailable: moira never deletes for good in its place.",
+      reason_MOVED_IN: "The folder existed before the right that covers it: it was probably moved here.",
+      reasonOther: "Refused for another reason; the code is the one `moira rm` printed.",
       foot: "Temporary page served by moira on 127.0.0.1 only. It stops by itself after 30 minutes of inactivity.",
       state_valid: "valid",
       state_expired: "expired",
@@ -1418,7 +1559,14 @@ legend.lbl { float: none; }
     journalLoaded: false,
     journal: null,
     journalErr: '',
-    journalStatus: ''
+    journalStatus: '',
+    sub: 'rights',
+    refusalsBusy: false,
+    refusalsLoaded: false,
+    refusals: null,
+    refusalsErr: '',
+    refusalsStatus: '',
+    refusalsFilter: ''
   };
 
   var armed = { stop: false, reload: false };
@@ -1520,6 +1668,7 @@ legend.lbl { float: none; }
     paintStopped();
     paintResult();
     paintJournal();
+    paintRefusals();
     paintAccept();
   }
 
@@ -1956,6 +2105,7 @@ legend.lbl { float: none; }
     $('btn-accept').disabled = off || S.dirty || S.conflict || !!S.dup;
     $('dirty').hidden = !editor || !onConfig;
     $('btn-journal-refresh').disabled = S.stopped || S.journalBusy;
+    $('btn-refusals-refresh').disabled = S.stopped || S.refusalsBusy;
   }
 
   /* The pip stays on the Configuration tab so that a conflict, unsaved edits
@@ -2015,7 +2165,47 @@ legend.lbl { float: none; }
     renderPanels();
     renderDock();
     if (focusTab) $('tab-' + name).focus();
-    if (changed && name === 'journal') loadJournal();
+    if (changed && name === 'journal') loadSub();
+  }
+
+  var SUBS = ['rights', 'refusals'];
+
+  /* Each sub-tab is fetched when it opens, never both at once. */
+  function loadSub() {
+    return S.sub === 'refusals' ? loadRefusals() : loadJournal();
+  }
+
+  function renderSubs() {
+    SUBS.forEach(function (name) {
+      var on = S.sub === name;
+      var tab = $('sub-' + name);
+      tab.setAttribute('aria-selected', on ? 'true' : 'false');
+      tab.tabIndex = on ? 0 : -1;
+      $('jsub-' + name).hidden = !on;
+    });
+  }
+
+  function switchSub(name, focusTab) {
+    if (SUBS.indexOf(name) < 0) return;
+    var changed = name !== S.sub;
+    S.sub = name;
+    renderSubs();
+    if (focusTab) $('sub-' + name).focus();
+    if (changed) loadSub();
+  }
+
+  function onSubKey(e) {
+    var tab = e.target.closest('[role="tab"]');
+    if (!tab) return;
+    var i = SUBS.indexOf(tab.id.slice('sub-'.length));
+    var to = -1;
+    if (e.key === 'ArrowRight') to = (i + 1) % SUBS.length;
+    else if (e.key === 'ArrowLeft') to = (i + SUBS.length - 1) % SUBS.length;
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = SUBS.length - 1;
+    if (to < 0) return;
+    e.preventDefault();
+    switchSub(SUBS[to], true);
   }
 
   function onTabKey(e) {
@@ -2314,6 +2504,145 @@ legend.lbl { float: none; }
     });
   }
 
+  /* ---------- deletion refusals (read only) ---------- */
+
+  var CODE_TONE = { PROTECTED: 'err', REVOKED: 'err', REPARSE: 'err', NOT_GRANTED: 'warn', EXPIRED: 'warn' };
+
+  function shortCode(code) { return String(code).replace(/^MOIRA-E-/, ''); }
+  function codeKey(code) { return shortCode(code).replace(/-/g, '_'); }
+
+  function dayOf(at) { return new Date(at * 1000).toISOString().slice(0, 10); }
+
+  function dayLabel(day) {
+    var d = new Date(day + 'T00:00:00Z');
+    try {
+      return new Intl.DateTimeFormat(S.lang, { dateStyle: 'full', timeZone: 'UTC' }).format(d);
+    } catch (e) {
+      return day;
+    }
+  }
+
+  function timeLabel(at) {
+    var d = new Date(at * 1000);
+    try {
+      return new Intl.DateTimeFormat(S.lang, { timeStyle: 'medium', timeZone: 'UTC', hourCycle: 'h23' }).format(d);
+    } catch (e) {
+      return d.toISOString().slice(11, 19);
+    }
+  }
+
+  /* Painted from the data already loaded, so a language switch or a filter change needs no request. */
+  function renderRefusals(j) {
+    var body = $('refusals-body');
+    body.replaceChildren();
+    var all = j && Array.isArray(j.refusals) ? j.refusals : [];
+    $('refusals-empty').hidden = !j || all.length !== 0;
+    $('refusals-truncated').hidden = !j || j.truncated !== true;
+    if (j) setText($('refusals-truncated-text'), t('refusalsTrunc', nf(j.limit)));
+    $('refusals-bar').hidden = all.length === 0;
+    if (all.length === 0) return;
+
+    var counts = Object.create(null);
+    all.forEach(function (r) { counts[r.code] = (counts[r.code] || 0) + 1; });
+    var codes = Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a] || (a < b ? -1 : 1); });
+    if (S.refusalsFilter !== '' && !counts[S.refusalsFilter]) S.refusalsFilter = '';
+
+    var select = $('refusals-filter');
+    select.replaceChildren();
+    var opt = el('option', null, t('refusalsAll', nf(all.length)));
+    opt.value = '';
+    select.appendChild(opt);
+    codes.forEach(function (c) {
+      var o = el('option', null, t('refusalsCode', shortCode(c), nf(counts[c])));
+      o.value = c;
+      select.appendChild(o);
+    });
+    select.value = S.refusalsFilter;
+
+    var top = codes.slice(0, 3).map(function (c) { return shortCode(c) + ' ' + nf(counts[c]); }).join(', ');
+    var rows = S.refusalsFilter === '' ? all : all.filter(function (r) { return r.code === S.refusalsFilter; });
+    var summary = t('refusalsSummary', nf(all.length), top);
+    if (rows.length !== all.length) summary += ' · ' + t('refusalsShown', nf(rows.length), nf(all.length));
+    setText($('refusals-summary'), summary);
+
+    var repeats = Object.create(null);
+    rows.forEach(function (r) {
+      var key = (r.path || r.operand) + '\n' + r.code;
+      repeats[key] = (repeats[key] || 0) + 1;
+    });
+
+    var dayEl = null, day = '', list = null;
+    rows.forEach(function (r) {
+      if (dayOf(r.at) !== day) {
+        day = dayOf(r.at);
+        dayEl = el('div', 'rf-day');
+        dayEl.appendChild(el('h3', 'jr-head', dayLabel(day)));
+        list = el('ul', 'rf-list');
+        dayEl.appendChild(list);
+        body.appendChild(dayEl);
+      }
+      var li = el('li', 'rf-row');
+      var line = el('div', 'rf-line');
+      line.appendChild(el('span', 'hint mono', timeLabel(r.at)));
+      var chip = el('span', 'chip', shortCode(r.code));
+      chip.setAttribute('data-tone', CODE_TONE[codeKey(r.code)] || '');
+      line.appendChild(chip);
+      if (r.path === '') line.appendChild(el('span', 'hint', t('refusalsUnresolved')));
+      line.appendChild(el('span', 'mono rf-path', str(r.path || r.operand)));
+      var n = repeats[(r.path || r.operand) + '\n' + r.code];
+      if (n > 1) line.appendChild(el('span', 'hint', t('refusalsRepeat', nf(n))));
+      li.appendChild(line);
+      var why = el('p', 'rf-why');
+      setRich(why, has('reason_' + codeKey(r.code)) ? t('reason_' + codeKey(r.code)) : t('reasonOther'));
+      li.appendChild(why);
+      var meta = [];
+      if (r.path !== '' && r.operand !== r.path) meta.push(t('refusalsTyped', str(r.operand)));
+      meta.push(sessionLabel(r.session !== null && r.session !== undefined
+        ? { kind: 'declared', session: r.session } : { kind: 'none' }));
+      li.appendChild(el('p', 'rf-meta', meta.join(' · ')));
+      list.appendChild(li);
+    });
+    if (rows.length === 0) body.appendChild(el('p', 'hint', t('refusalsNone')));
+  }
+
+  function paintRefusals() {
+    var status = resolve(S.refusalsStatus);
+    setText($('refusals-status'), status);
+    $('refusals-status').hidden = status === '';
+    var failed = S.refusalsErr !== '';
+    $('refusals-error').hidden = !failed;
+    if (failed) setText($('refusals-error-text'), resolve(S.refusalsErr));
+    renderRefusals(S.refusals);
+  }
+
+  function loadRefusals() {
+    if (S.refusalsBusy) return Promise.resolve();
+    if (S.stopped) {
+      S.refusalsStatus = S.refusalsLoaded ? '' : K('refusalsOffline');
+      paintRefusals();
+      return Promise.resolve();
+    }
+    S.refusalsBusy = true;
+    S.refusalsStatus = K('refusalsLoading');
+    paintRefusals();
+    updateDisabled();
+    return call('GET', '/api/refusals').then(function (r) {
+      S.refusalsBusy = false;
+      S.refusalsStatus = '';
+      if (unreachable(r)) {
+        if (!S.refusalsLoaded) S.refusalsStatus = K('refusalsOffline');
+        paintRefusals();
+        return;
+      }
+      var ok = r.status === 200 && r.json.status === 'ok';
+      S.refusalsLoaded = ok;
+      S.refusals = ok ? r.json : null;
+      S.refusalsErr = ok ? '' : (str(r.json.error) || K('unexpectedReply', r.status));
+      updateDisabled();
+      paintRefusals();
+    });
+  }
+
   function save() {
     if (needConfirm() && !S.confirmed) {
       S.confirmed = true;
@@ -2505,6 +2834,15 @@ legend.lbl { float: none; }
     });
     $('tabs').addEventListener('keydown', onTabKey);
     $('btn-journal-refresh').addEventListener('click', function () { loadJournal(); });
+    SUBS.forEach(function (name) {
+      $('sub-' + name).addEventListener('click', function () { switchSub(name, false); });
+    });
+    $('subtabs').addEventListener('keydown', onSubKey);
+    $('btn-refusals-refresh').addEventListener('click', function () { loadRefusals(); });
+    $('refusals-filter').addEventListener('change', function () {
+      S.refusalsFilter = $('refusals-filter').value;
+      renderRefusals(S.refusals);
+    });
   }
 
   function bindLanguage() {

@@ -28,7 +28,7 @@ La commande affiche `build=`, `hooks=`, `config=` et `db=`. Un binaire installé
 | Dossier | Contenu |
 |---|---|
 | `%APPDATA%\moira` | `config.toml` (votre configuration), `state` (fichier d'état, dont la ligne `policy=` de la configuration acceptée) |
-| `%LOCALAPPDATA%\moira` | `moira.db` (droits, révocations, journal des droits), `windows.db` (fenêtres Pre/Post, ouverte par `moira hook` seulement) |
+| `%LOCALAPPDATA%\moira` | `moira.db` (droits, révocations, journal des droits, journal des refus de `moira rm`), `windows.db` (fenêtres Pre/Post, ouverte par `moira hook` seulement) |
 
 `moira paths` donne les chemins réels de `config.toml` et de `moira.db`. `windows.db` est dans le même dossier que `moira.db` (déduit de `src/paths.rs` et `src/windows.rs`). Le rôle de `state` est décrit dans le plan § 5.1.
 

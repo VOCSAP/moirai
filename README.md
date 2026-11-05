@@ -110,7 +110,7 @@ The content of `config.toml` is locked: a change of mode, `trash`, `applies`, lo
 - You edit and save `config.toml`. Saving writes the file; it is in force only once accepted.
 - Two locations on one physical folder open the file editable, with an inconsistency banner and the two rows marked; saving stays disabled until it is fixed.
 - Acceptance can be done from the page: the code shows in a separate moira window on the desktop, never in the browser, and you type it into the page within 120 seconds. After a save, the page opens the acceptance. The page refuses it when its server was started from a tool call.
-- Two panels: Configuration, and a read-only journal of the rights (`mktemp`, `grant`, hook; kept 30 days).
+- Two panels: Configuration, and a read-only Journal with two sub-tabs: the rights (`mktemp`, `grant`, hook) and the deletion refusals of `moira rm` (one line per refused target, with its code and a plain-language reason). Both are kept 30 days.
 - The page follows the browser language, French or English.
 
 ## Documents

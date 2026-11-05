@@ -27,7 +27,7 @@ use crate::error::{escape, Code, MoiraError};
 use crate::folders::{FolderSource, SystemFolders};
 use crate::hooks;
 use crate::paths::Dirs;
-use crate::registry::{JournalRow, Origin, Registry, Right, JOURNAL_VIEW_ROWS};
+use crate::registry::{JournalRow, Origin, Registry, Right, JOURNAL_VIEW_ROWS, REFUSAL_ROWS};
 use crate::render::{json_str, mask_session_scope};
 use crate::startup;
 
@@ -795,6 +795,36 @@ fn journal_json(registry: &Registry, now: i64) -> Result<String, MoiraError> {
     ))
 }
 
+/// The refusals of `moira rm`, newest first. Sessions are masked as in the
+/// rights journal; the grouping by day and the counts are the page's.
+fn refusals_json(registry: &Registry, now: i64) -> Result<String, MoiraError> {
+    let view = registry.refusals_view(now)?;
+    let rows: Vec<String> = view
+        .rows
+        .iter()
+        .map(|r| {
+            let session = r.session.as_deref().map_or("null".to_string(), |s| {
+                json_str(&mask_session_scope(&format!("session:{s}"), None))
+            });
+            format!(
+                "{{\"at\":{},\"session\":{session},\"scope\":{},\"operand\":{},\"path\":{},\"code\":{}}}",
+                r.at,
+                json_str(&mask_session_scope(&r.scope, None)),
+                json_str(&r.operand),
+                json_str(&r.path),
+                json_str(&r.code)
+            )
+        })
+        .collect();
+    Ok(format!(
+        "{{{}\"status\":\"ok\",\"now\":{now},\"truncated\":{},\"limit\":{},\"refusals\":[{}]}}",
+        hooks::json_banner(),
+        view.truncated,
+        REFUSAL_ROWS,
+        rows.join(",")
+    ))
+}
+
 struct View {
     source: &'static str,
     fingerprint: String,
@@ -1198,6 +1228,14 @@ fn read_and_route(conn: &mut Conn, sh: &Shared) -> Result<Reply, Gone> {
                 Err(e) => Reply::status_error(503, &e, "unavailable"),
             })
         }
+        ("/api/refusals", Method::Get) => {
+            sh.touch();
+            let refusals = cli::open_for_reading(&sh.dirs).and_then(|r| refusals_json(&r, hooks::now()));
+            Ok(match refusals {
+                Ok(body) => Reply::json(200, body),
+                Err(e) => Reply::status_error(503, &e, "unavailable"),
+            })
+        }
         ("/api/save", Method::Post)
         | ("/api/validate", Method::Post)
         | ("/api/stop", Method::Post)
@@ -1232,6 +1270,7 @@ fn read_and_route(conn: &mut Conn, sh: &Shared) -> Result<Reply, Gone> {
         ("/", _)
         | ("/api/document", _)
         | ("/api/journal", _)
+        | ("/api/refusals", _)
         | ("/api/save", _)
         | ("/api/validate", _)
         | ("/api/stop", _)

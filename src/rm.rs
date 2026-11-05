@@ -24,7 +24,7 @@ use crate::protect::{ProtectSet, ProtectedKind, Refusal, TRASH_NAME};
 use crate::purge::Carry;
 use crate::startup::Started;
 use crate::random;
-use crate::registry::{Deleting, Origin, Registry, Revocation, Right, TrashRow, TrashState};
+use crate::registry::{Deleting, Origin, RefusedTarget, Registry, Revocation, Right, TrashRow, TrashState};
 use crate::render;
 use crate::scope;
 use crate::trash::{self, DETACHED_PREFIX};
@@ -148,11 +148,19 @@ fn run_started(
 
     let mut plans = Vec::new();
     let mut refused = String::new();
+    let mut targets: Vec<Refused> = Vec::new();
     for op in operands {
-        match authorize(&az, op) {
+        let mut resolved = String::new();
+        match authorize(&az, op, &mut resolved) {
             Ok(p) => plans.push(p),
-            Err(e) => refused.push_str(&Failure::refused(op, &e).stderr),
+            Err(e) => {
+                refused.push_str(&Failure::refused(op, &e).stderr);
+                targets.push(Refused { operand: op.clone(), path: resolved, code: e.code() });
+            }
         }
+    }
+    if !targets.is_empty() {
+        note_refusals(&mut st.registry, ctx, &scope.key, &targets);
     }
     if !refused.is_empty() {
         *kept = Some((protect, settled));
@@ -169,11 +177,30 @@ fn run_started(
     result
 }
 
-fn authorize(az: &Az, operand: &str) -> Result<Plan, MoiraError> {
+/// A refused operand, for the refusal journal.
+struct Refused {
+    operand: String,
+    /// Empty while the operand has not resolved.
+    path: String,
+    code: Code,
+}
+
+fn note_refusals(reg: &mut Registry, ctx: &Context, scope: &str, targets: &[Refused]) {
+    let session = ctx.env.get("CLAUDE_CODE_SESSION_ID").filter(|s| !s.is_empty());
+    let rows: Vec<RefusedTarget> = targets
+        .iter()
+        .map(|t| RefusedTarget { operand: &t.operand, path: &t.path, code: t.code.as_str() })
+        .collect();
+    reg.record_refusals(session, scope, ctx.now, &rows);
+}
+
+/// `resolved` receives the target's final path as soon as it is known.
+fn authorize(az: &Az, operand: &str, resolved: &mut String) -> Result<Plan, MoiraError> {
     let ctx = az.ctx;
     let wp = path::normalize(operand, &ctx.cwd).map_err(MoiraError::from)?;
     input_chain::check(&wp)?;
     let target = identity::open(&wp)?;
+    resolved.push_str(target.final_path.as_str());
     let shown = escape(target.final_path.as_str());
     if target.reparse_tag.is_some() {
         return Err(MoiraError::new(Code::Reparse, format!("{shown} is a junction or a link; nothing is removed")));
@@ -397,10 +424,13 @@ fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result
     }
     let mut staged: Vec<Staged> = Vec::new();
     for plan in plans {
-        let operand = plan.operand.clone();
+        let (operand, path) = (plan.operand.clone(), plan.target.final_path.as_str().to_string());
         match stage(reg, ctx, scope, plan) {
             Ok(s) => staged.push(s),
-            Err(e) => return Err(abandon(reg, staged, &operand, &e)),
+            Err(e) => {
+                note_refusals(reg, ctx, scope, &[Refused { operand: operand.clone(), path, code: e.code() }]);
+                return Err(abandon(reg, staged, &operand, &e));
+            }
         }
     }
     if crate::fault_is!(ctx.fault.as_deref(), "rm_after_detach") {
@@ -411,6 +441,8 @@ fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result
     }
 
     if let Err((operand, e)) = recheck(az, &mut staged) {
+        let path = staged.iter().find(|s| s.plan.operand == operand).map_or_else(String::new, |s| s.original.as_str().to_string());
+        note_refusals(reg, ctx, scope, &[Refused { operand: operand.clone(), path, code: e.code() }]);
         return Err(abandon(reg, staged, &operand, &e));
     }
     if let Some(flag) = crate::fault_arg!(ctx.fault.as_deref(), "rm_wait_before_deleting:") {

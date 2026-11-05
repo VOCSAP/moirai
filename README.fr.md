@@ -110,7 +110,7 @@ Le contenu de `config.toml` est verrouillé : un changement de mode, de `trash`,
 - On y modifie et on y enregistre `config.toml`. L'enregistrement écrit le fichier ; il ne vaut qu'une fois accepté.
 - Deux emplacements sur un même dossier physique ouvrent le fichier modifiable, avec un bandeau d'incohérence et les deux lignes marquées ; l'enregistrement reste désactivé tant que ce n'est pas corrigé.
 - L'acceptation peut se faire depuis la page : le code s'affiche dans une fenêtre moira séparée sur le bureau, jamais dans le navigateur, et se retape dans la page sous 120 secondes. Après un enregistrement, la page ouvre l'acceptation. Elle la refuse quand son serveur a été lancé depuis un appel d'outil.
-- Deux panneaux : Configuration, et un journal des droits en lecture seule (`mktemp`, `grant`, hook ; conservé 30 jours).
+- Deux panneaux : Configuration, et un Journal en lecture seule à deux sous-onglets : les droits (`mktemp`, `grant`, hook) et les refus de suppression de `moira rm` (une ligne par cible refusée, avec son code et une raison en langage clair). Les deux sont conservés 30 jours.
 - La page suit la langue du navigateur, français ou anglais.
 
 ## Documents
