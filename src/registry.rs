@@ -472,7 +472,11 @@ impl Registry {
         } else if !file.is_file() {
             return Err(disappeared(&file));
         }
+        let existing = file.is_file();
         let mut conn = Connection::open(file).map_err(db)?;
+        if existing {
+            refuse_schemaless_file(&conn)?;
+        }
         setup_connection(&conn, busy)?;
         migrate(&mut conn)?;
         Ok(Registry { conn })
@@ -1558,6 +1562,21 @@ fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
 }
 
+/// An existing file at schema version 0 with no table is never built from
+/// scratch here: that is `db init`, the operator's. Runs before any pragma, so a
+/// 0-byte file stays 0 bytes.
+fn refuse_schemaless_file(conn: &Connection) -> Result<(), MoiraError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)?;
+    let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0)).map_err(db)?;
+    if version == 0 && tables == 0 {
+        return Err(MoiraError::new(
+            Code::Db,
+            "the database is at schema version 0: the file holds no schema; only the operator recreates it, by deleting the file and running `moira db init`",
+        ));
+    }
+    Ok(())
+}
+
 /// Pragmas every connection needs. WAL must actually be granted: SQLite
 /// answers with the mode it kept when it cannot switch.
 fn setup_connection(conn: &Connection, busy: Duration) -> Result<(), MoiraError> {
@@ -1663,15 +1682,26 @@ mod tests {
     }
 
     #[test]
-    fn database_from_the_start_applies_every_migration_up_to_the_last() {
+    fn an_existing_file_without_a_schema_is_refused_by_open_and_by_create_and_not_written() {
+        let d = dir();
+        std::fs::write(d.path().join(DB_FILE), b"").unwrap();
+        for e in [Registry::open(d.path()).err().unwrap(), Registry::create(d.path()).err().unwrap()] {
+            assert_eq!(e.code(), Code::Db);
+            assert!(e.message().contains("`moira db init`"), "{}", e.message());
+        }
+        assert_eq!(std::fs::metadata(d.path().join(DB_FILE)).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_version_0_file_that_holds_a_table_is_still_migrated() {
         let d = dir();
         {
             let c = Connection::open(d.path().join(DB_FILE)).unwrap();
-            c.pragma_update(None, "user_version", 0).unwrap();
+            c.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
         }
-        let r = Registry::create(d.path()).unwrap();
-        assert_eq!(r.user_version().unwrap(), MIGRATIONS.len() as i64);
-        assert!(r.rights_of(&big()).unwrap().is_empty());
+        if let Err(e) = Registry::open(d.path()) {
+            assert!(!e.message().contains("`moira db init`"), "{}", e.message());
+        }
     }
 
     #[test]

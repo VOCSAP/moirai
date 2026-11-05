@@ -1387,6 +1387,49 @@ fn db_migrate_refuses_an_empty_database_file_and_names_db_init() {
     }
 }
 
+fn world_with_an_empty_database_file() -> World {
+    let w = world();
+    w.start();
+    std::fs::remove_file(w.dirs.db_file()).unwrap();
+    for tail in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{tail}", w.dirs.db_file().display()));
+    }
+    std::fs::write(w.dirs.db_file(), b"").unwrap();
+    w
+}
+
+#[test]
+fn a_writing_command_refuses_an_empty_database_file_and_leaves_it_empty() {
+    let scope_key = format!("session:{SESSION_A}");
+    let w = world_with_an_empty_database_file();
+    let target = w.dir("work/x");
+    let target = target.to_str().unwrap();
+    let commands: Vec<(Env, Vec<&str>)> = vec![
+        (session_env(SESSION_A), vec!["mktemp"]),
+        (session_env(SESSION_A), vec!["rm", target]),
+        (session_env(SESSION_A), vec!["purge"]),
+        (plain_env(), vec!["mktemp"]),
+        (plain_env(), vec!["grant", target, "--session", SESSION_A]),
+        (plain_env(), vec!["forget", &scope_key]),
+        (plain_env(), vec!["config", "accept"]),
+        (plain_env(), vec!["clock", "reset"]),
+    ];
+    for (env, args) in commands {
+        let f = expect_code(w.run(&env, w.root(), &args), Code::Db, 1);
+        assert!(f.stderr.contains("`moira db init`"), "{args:?}: {}", f.stderr);
+        assert_eq!(std::fs::metadata(w.dirs.db_file()).unwrap().len(), 0, "{args:?} wrote to the empty file");
+    }
+}
+
+#[test]
+fn db_init_recreates_a_working_database_once_the_empty_file_is_deleted() {
+    let w = world_with_an_empty_database_file();
+    std::fs::remove_file(w.dirs.db_file()).unwrap();
+    w.run(&plain_env(), w.root(), &["db", "init"]).unwrap();
+    assert_eq!(w.registry().user_version().unwrap(), moira::registry::Registry::latest_schema());
+    assert!(w.run(&session_env(SESSION_A), w.root(), &["mktemp"]).is_ok());
+}
+
 #[test]
 fn db_migrate_does_not_create_a_missing_database() {
     let w = world();
