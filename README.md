@@ -118,7 +118,7 @@ The content of `config.toml` is locked: a change of mode, `trash`, `applies`, lo
 ## Documents
 
 - [`INSTALL.md`](INSTALL.md): build, wire the hooks, configuration, operator commands.
-- [`docs/plan.md`](docs/plan.md): the authoritative plan (in French; operator decisions O1 to O13, right model, observation, `rm`, trash, known limits).
+- [`docs/plan.md`](docs/plan.md): the authoritative plan (in French; operator decisions O1 to O14, right model, observation, `rm`, trash, known limits).
 - [`docs/measures.md`](docs/measures.md): launch measurements.
 - [`docs/probes.md`](docs/probes.md): the measurements that preceded the design (in French; junctions, trash, WSL, hook payloads).
 - [`probes/`](probes): the probe code.

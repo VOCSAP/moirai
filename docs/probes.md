@@ -459,3 +459,22 @@ Historique des bornes, avec le tokenizer de chaque tour sur le même corpus : 15
 Règle de C3 (décision de l'opérateur du 2026-11-04) : aucune création n'est accordée quand le Pre a annoncé un déplacement (ni candidat, ni zone de générateur). `MESURÉ` sur les mêmes commandes, 45 des 3 304 commandes distinctes qui créent un dossier (1,4 %) tombent sous cette règle, dont 44 par un verbe de déplacement visible et 1 par un `mv` dans le `sh -c` d'un `docker run` ; la règle plus stricte sur le drapeau `moves` en aurait touché 445, d'où le choix de `announced`.
 
 Verbes : 289 déplacements `mv` et 46 `git mv` annoncés (une commande peut en compter plusieurs) ; aucun `move`, `ren`, `Move-Item`, `Rename-Item` ni `robocopy /MOV` dans ce corpus, quasi entièrement Bash. Les 7 527 commandes (4,9 %) qui lèvent le drapeau `moves` de C1b, dont 7 265 n'annoncent aucun déplacement, sont les commandes **aveugles** du § 7.3 du plan (verbe dynamique, code en ligne, texte non examiné) quand le filet ne leur trouve pas de mot de déplacement : ni marque ni refus. Coût du tokenizer seul, annonces et filet compris : p50 25 µs, p99 120 µs, maximum 0,63 ms sur les 155 041 commandes (release, processus unique, hors lancement).
+
+## 13. Nombre de liens d'un fichier dont un nom est en cours de suppression
+
+`MESURÉ` le 2026-11-08, Windows 11 Pro 10.0.26300, NTFS, sonde `hardlink_pending.exe` lancée sur un dossier neuf et vide (elle n'y crée et n'y supprime que des fichiers isolés, et le laisse vide). Chaque scénario crée un fichier à deux noms `a` et `b` (`std::fs::hard_link`), supprime `b`, puis ouvre un handle neuf sur `a` en `FILE_READ_ATTRIBUTES` et lit `FileStandardInfo`.
+
+| Scénario | `NumberOfLinks` lu par `a` | `DeletePending` lu par `a` | `b` listé dans le dossier | Ouverture de `b` |
+|---|---|---|---|---|
+| avant suppression | 2 | faux | oui | réussit (2, faux) |
+| `std::fs::remove_file(b)` pendant qu'un lecteur tient `a` | 1 | faux | non | erreur 2 (introuvable) |
+| disposition classique (`FileDispositionInfo`) posée sur `b`, handle de suppression encore ouvert | 1 | faux | **oui** | erreur 5 (accès refusé) |
+| même cas, handle de suppression fermé | 1 | faux | non | erreur 2 |
+| disposition POSIX (`FileDispositionInfoEx`, `DELETE` + `POSIX_SEMANTICS`), handle encore ouvert | 1 | faux | **oui** | erreur 5 |
+| même cas, handle fermé | 1 | faux | non | erreur 2 |
+
+- **Un nom en cours de suppression ne compte plus dans `NumberOfLinks`**, dès que la disposition est posée, avant même la fermeture du handle qui supprime. Il reste pourtant listé dans son dossier tant que ce handle est ouvert, et ne s'ouvre plus (erreur 5).
+- `DeletePending` lu par un autre nom reste faux : l'indicateur porte sur le nom ouvert, pas sur le fichier. Le lire par un nom de l'arbre n'apprend rien sur les noms extérieurs.
+- Conséquence pour `moira rm` : un nom extérieur en cours de suppression n'est pas compté, donc il ne peut pas faire accepter un fichier. Un nom de l'arbre en cours de suppression est listé par le parcours mais absent de `NumberOfLinks` : le décompte « liens moins noms de l'arbre » baisse d'autant, ce qui va vers le refus ; et l'ouverture de ce nom échoue (erreur 5), ce qui refuse aussi.
+- Une ouverture en `FILE_READ_ATTRIBUTES` avec partage complet réussit sur un fichier qu'un autre handle tient sans aucun partage (`MESURÉ`, même sonde) : lire le nombre de liens n'échoue pas parce qu'un programme garde le fichier ouvert.
+- `std::fs::remove_file` a retiré le nom tout de suite alors qu'un lecteur tenait l'autre nom (sémantique POSIX de `DeleteFileW` sur ce poste).

@@ -15,7 +15,7 @@ use crate::config::{self, Config, TrashPolicy};
 use crate::detach;
 use crate::error::{escape, Code, MoiraError};
 use crate::guards;
-use crate::identity::{self, Identity, Resolved};
+use crate::identity::{self, Identity, Kind, Resolved};
 use crate::input_chain;
 use crate::mktemp::ALPHABET;
 use crate::path::{self, WinPath};
@@ -59,7 +59,7 @@ struct Plan {
     target: Resolved,
     ancestors: Vec<Identity>,
     right: Right,
-    entry_count: usize,
+    entries: Vec<Entry>,
     keep: Option<Keep>,
     /// A deletion-mode target detaches into this registered trash when it still holds at stage time.
     into_trash: Option<trash::Site>,
@@ -170,8 +170,20 @@ fn run_started(
             stderr: warnings + &refused,
         });
     }
+    let plans = absorb(plans);
+    let trees: Vec<_> = plans.iter().map(|p| (&p.right, p.target.identity, p.entries.as_slice())).collect();
+    if let Err((n, e)) = check_moved_in(&trees) {
+        let (operand, path) = (plans[n].operand.clone(), plans[n].target.final_path.as_str().to_string());
+        note_refusals(&mut st.registry, ctx, &scope.key, &[Refused { operand: operand.clone(), path, code: e.code() }]);
+        *kept = Some((protect, settled));
+        return Err(Failure {
+            code: 1,
+            stdout: String::new(),
+            stderr: warnings + &Failure::refused(&operand, &e).stderr,
+        });
+    }
     let _ = std::io::stderr().write_all(warnings.as_bytes());
-    let result = execute(&az, &mut st.registry, &scope.key, absorb(plans));
+    let result = execute(&az, &mut st.registry, &scope.key, plans);
     let trashes_unchanged = st.registry.registered_trashes().is_ok_and(|now| now == trash_regs);
     *kept = Some((protect, settled || result.is_err() || !trashes_unchanged));
     result
@@ -294,7 +306,7 @@ fn authorize(az: &Az, operand: &str, resolved: &mut String) -> Result<Plan, Moir
     Ok(Plan {
         operand: operand.to_string(),
         ancestors: chain.iter().map(|r| r.identity).collect(),
-        entry_count: entries.len(),
+        entries,
         target,
         right,
         keep,
@@ -319,6 +331,17 @@ fn moved_in(shown: &str) -> MoiraError {
         format!(
             "{shown} was created before the folder that covers it, so it was probably moved in from elsewhere; \
              copy it under a new name if it is meant to be removed"
+        ),
+    )
+}
+
+fn moved_in_all_names(shown: &str) -> MoiraError {
+    MoiraError::new(
+        Code::MovedIn,
+        format!(
+            "{shown} was created before the folder that covers it, and every other name of this file lies in the \
+             trees being removed, so it was probably moved in from elsewhere; copy it under a new name if it is \
+             meant to be removed"
         ),
     )
 }
@@ -368,9 +391,43 @@ fn check_tree(az: &Az, right: &Right, entries: &[Entry]) -> Result<(), MoiraErro
             format!("the tree holds a git folder or file, {}, that is older than the right covering it; a repository made elsewhere is never removed", shown(e)),
         ));
     }
-    if let Some(floor) = moved_in_floor(right) {
-        if let Some(e) = entries.iter().find(|e| e.created < floor) {
-            return Err(moved_in(&shown(e)));
+    Ok(())
+}
+
+/// An entry older than the floor of its right was probably moved in. A file is
+/// spared when one of its names lies outside every tree of the invocation:
+/// removing the names inside destroys no data. Read errors keep the refusal.
+fn check_moved_in(trees: &[(&Right, Identity, &[Entry])]) -> Result<(), (usize, MoiraError)> {
+    let suspects = |(right, _, entries): &(&Right, Identity, &[Entry])| -> Vec<usize> {
+        match moved_in_floor(right) {
+            Some(floor) => (0..entries.len()).filter(|&i| entries[i].created < floor).collect(),
+            None => Vec::new(),
+        }
+    };
+    let found: Vec<Vec<usize>> = trees.iter().map(suspects).collect();
+    if found.iter().all(Vec::is_empty) {
+        return Ok(());
+    }
+    let mut names: HashMap<Identity, u32> = HashMap::new();
+    for (_, root, entries) in trees {
+        *names.entry(*root).or_default() += 1;
+        for e in entries.iter() {
+            *names.entry(e.identity).or_default() += 1;
+        }
+    }
+    for (n, ((_, _, entries), idx)) in trees.iter().zip(&found).enumerate() {
+        for &i in idx {
+            let e = &entries[i];
+            let shown = escape(e.path.as_str());
+            if e.kind != Kind::File {
+                return Err((n, moved_in(&shown)));
+            }
+            let inside = names[&e.identity];
+            match identity::link_count(&e.path, &e.identity) {
+                Ok(links) if links > inside => {}
+                Ok(_) if inside > 1 => return Err((n, moved_in_all_names(&shown))),
+                _ => return Err((n, moved_in(&shown))),
+            }
         }
     }
     Ok(())
@@ -440,6 +497,9 @@ fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result
         std::process::exit(73);
     }
 
+    if let Some(flag) = crate::fault_arg!(ctx.fault.as_deref(), "rm_wait_before_recheck:") {
+        wait_for(flag);
+    }
     if let Err((operand, e)) = recheck(az, &mut staged) {
         let path = staged.iter().find(|s| s.plan.operand == operand).map_or_else(String::new, |s| s.original.as_str().to_string());
         note_refusals(reg, ctx, scope, &[Refused { operand: operand.clone(), path, code: e.code() }]);
@@ -554,7 +614,7 @@ fn stage(reg: &mut Registry, ctx: &Context, scope: &str, mut plan: Plan) -> Resu
         purge_after,
         owner_pid: Some(i64::from(std::process::id())),
         owner_start: Some(owner_start),
-        entry_count: Some(plan.entry_count as i64),
+        entry_count: Some(plan.entries.len() as i64),
     })?;
     if let Err(e) = detach::rename_into(&original, &plan.target.identity, &dest_path, &dest, &name) {
         let _ = reg.delete_trash(&id);
@@ -590,7 +650,7 @@ pub(crate) fn wait_for(flag: &str) {
 
 /// The authorization of the tree, run again on what was detached.
 fn recheck(az: &Az, staged: &mut [Staged]) -> Result<(), (String, MoiraError)> {
-    for s in staged {
+    for s in staged.iter_mut() {
         let op = || s.plan.operand.clone();
         let found = identity::open(&s.detached).map_err(|e| (op(), e))?;
         if found.identity != s.plan.target.identity {
@@ -603,7 +663,8 @@ fn recheck(az: &Az, staged: &mut [Staged]) -> Result<(), (String, MoiraError)> {
         check_tree(az, &s.plan.right, &entries).map_err(|e| (op(), e))?;
         s.entries = entries;
     }
-    Ok(())
+    let trees: Vec<_> = staged.iter().map(|s| (&s.plan.right, s.plan.target.identity, s.entries.as_slice())).collect();
+    check_moved_in(&trees).map_err(|(n, e)| (staged[n].plan.operand.clone(), e))
 }
 
 /// Puts every detached target back. Nothing has been removed yet, and every

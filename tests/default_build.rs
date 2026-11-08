@@ -76,7 +76,7 @@ fn default_binary_does_not_even_contain_the_variable_names() {
     }
 }
 
-const FAULTS: [&str; 18] = [
+const FAULTS: [&str; 19] = [
     "rm_replace_target",
     "rm_vanish_target",
     "rm_replace_trash",
@@ -87,6 +87,7 @@ const FAULTS: [&str; 18] = [
     "rm_fixed_id",
     "rm_wait_for_go",
     "rm_wait_before_deleting",
+    "rm_wait_before_recheck",
     "restore_after_claim",
     "trash_raced",
     "trash_register_fails",

@@ -679,6 +679,117 @@ fn a_folder_with_older_creation_time_moved_in_is_refused_as_moved_in() {
     assert_eq!(snap(&w), before);
 }
 
+/// A file written before the folder `mktemp_at(later)` makes, so it counts as older than the right.
+fn older_file(w: &World, rel: &str) -> PathBuf {
+    let p = w.root().join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, "kept").unwrap();
+    p
+}
+
+/// Fails if the exception for files with a name outside the trees is removed.
+#[test]
+fn an_older_file_with_a_name_outside_the_tree_is_removed_and_the_other_name_survives() {
+    let w = world();
+    let x = older_file(&w, "outside/x.txt");
+    let later = w.now + 3_600;
+    let m = w.mktemp_at(later);
+    std::fs::hard_link(&x, m.join("l.txt")).unwrap();
+    w.rm_with(later, None, &[&m]).unwrap();
+    assert!(!m.exists());
+    assert_eq!(std::fs::read_to_string(&x).unwrap(), "kept");
+}
+
+/// Fails if a file is accepted on `links >= 1` instead of `links > names inside the trees`.
+#[test]
+fn an_older_file_with_a_single_name_is_refused_as_moved_in() {
+    let w = world();
+    let f = older_file(&w, "old/f.txt");
+    let later = w.now + 3_600;
+    let m = w.mktemp_at(later);
+    std::fs::rename(&f, m.join("f.txt")).unwrap();
+    let before = snap(&w);
+    let f = expect_code(w.rm_with(later, None, &[&m]), Code::MovedIn, 1);
+    assert!(!f.stderr.contains("every other name"), "{}", f.stderr);
+    assert_eq!(snap(&w), before);
+    assert_eq!(std::fs::read_to_string(m.join("f.txt")).unwrap(), "kept");
+}
+
+fn short_name(p: &Path) -> String {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) };
+    assert!(n > 0 && n < 1024, "GetShortPathNameW failed for {}", p.display());
+    let short = std::ffi::OsString::from_wide(&buf[..n as usize]);
+    Path::new(&short).file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// Fails if the link count counts the 8.3 short name as a second name.
+#[test]
+fn an_older_file_with_a_long_and_a_short_name_but_one_link_is_refused_as_moved_in() {
+    let w = world();
+    let f = older_file(&w, "old/a long file name.txt");
+    let later = w.now + 3_600;
+    let m = w.mktemp_at(later);
+    let moved = m.join("a long file name.txt");
+    std::fs::rename(&f, &moved).unwrap();
+    assert_ne!(short_name(&moved), "a long file name.txt", "the volume gives this file no 8.3 name");
+    let before = snap(&w);
+    expect_code(w.rm_with(later, None, &[&m]), Code::MovedIn, 1);
+    assert_eq!(snap(&w), before);
+    assert_eq!(std::fs::read_to_string(&moved).unwrap(), "kept");
+}
+
+/// Fails if names inside the trees are not subtracted, or are counted once per file instead of once per name.
+#[test]
+fn an_older_file_whose_names_all_lie_in_the_tree_is_refused_as_moved_in() {
+    let w = world();
+    let x = older_file(&w, "outside/x.txt");
+    let later = w.now + 3_600;
+    let m = w.mktemp_at(later);
+    std::fs::hard_link(&x, m.join("a.txt")).unwrap();
+    std::fs::hard_link(&x, m.join("b.txt")).unwrap();
+    std::fs::remove_file(&x).unwrap();
+    let before = snap(&w);
+    let f = expect_code(w.rm_with(later, None, &[&m]), Code::MovedIn, 1);
+    assert!(f.stderr.contains("every other name of this file lies in the trees being removed"), "{}", f.stderr);
+    assert_eq!(snap(&w), before);
+    assert_eq!(std::fs::read_to_string(m.join("a.txt")).unwrap(), "kept");
+}
+
+/// Fails if names are counted per tree instead of over the union of the operands.
+#[test]
+fn two_operands_that_hold_the_only_two_names_of_an_older_file_are_refused() {
+    let w = world();
+    let x = older_file(&w, "outside/x.txt");
+    let later = w.now + 3_600;
+    let (m1, m2) = (w.mktemp_at(later), w.mktemp_at(later));
+    std::fs::hard_link(&x, m1.join("a.txt")).unwrap();
+    std::fs::hard_link(&x, m2.join("b.txt")).unwrap();
+    std::fs::remove_file(&x).unwrap();
+    let before = snap(&w);
+    expect_code(w.rm_with(later, None, &[&m1, &m2]), Code::MovedIn, 1);
+    assert_eq!(snap(&w), before);
+    assert!(m1.join("a.txt").exists() && m2.join("b.txt").exists());
+}
+
+/// Fails if folders older than the floor are left out of the moved-in check.
+#[test]
+fn an_older_folder_is_refused_even_when_its_files_have_names_outside() {
+    let w = world();
+    let x = older_file(&w, "outside/x.txt");
+    let old = w.dir("old");
+    std::fs::hard_link(&x, old.join("l.txt")).unwrap();
+    let later = w.now + 3_600;
+    let m = w.mktemp_at(later);
+    std::fs::rename(&old, m.join("old")).unwrap();
+    let before = snap(&w);
+    expect_code(w.rm_with(later, None, &[&m]), Code::MovedIn, 1);
+    assert_eq!(snap(&w), before);
+    assert!(m.join("old/l.txt").exists());
+}
+
 #[test]
 fn a_granted_folder_is_not_subject_to_the_moved_in_rule() {
     let w = world();
@@ -1226,6 +1337,50 @@ mod binary {
         assert_eq!(out.status.code(), Some(1), "{err}");
         assert!(err.contains("MOIRA-E-REVOKED"), "{err}");
         assert!(m.join("sub/deeper/c.txt").exists());
+        assert!(detached_names(&b.work).is_empty());
+        assert!(b.registry().trash_rows().unwrap().is_empty());
+        assert_eq!(b.registry().rights().unwrap(), before);
+    }
+
+    /// Fails if the moved-in check runs only at plan time and not again on the detached trees.
+    #[test]
+    fn the_outside_name_of_an_older_file_removed_after_the_plan_puts_the_folder_back() {
+        let b = bin_world();
+        let outside = b.sb.root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let x = outside.join("x.txt");
+        std::fs::write(&x, "kept").unwrap();
+        let later = (real_now() + 3_600).to_string();
+        let clock = [("MOIRA_NOW", later.as_str())];
+        let made = bin(&b.home, &b.sb.root, &clock).args(["mktemp", "--in"]).arg(&b.work).output().unwrap();
+        assert_eq!(made.status.code(), Some(0), "{}", String::from_utf8_lossy(&made.stderr));
+        let m = PathBuf::from(String::from_utf8_lossy(&made.stdout).trim());
+        std::fs::hard_link(&x, m.join("l.txt")).unwrap();
+        let before = b.registry().rights().unwrap();
+
+        let flag = b.sb.root.join("go");
+        let fault = format!("rm_wait_before_recheck:{}", flag.display());
+        let child = bin(&b.home, &b.sb.root, &[("MOIRA_FAULT", fault.as_str()), clock[0]])
+            .arg("rm")
+            .arg(&m)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        for _ in 0..400 {
+            if !detached_names(&b.work).is_empty() && !b.registry().trash_rows().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(detached_names(&b.work).len(), 1);
+        std::fs::remove_file(&x).unwrap();
+        std::fs::write(&flag, "").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("MOIRA-E-MOVED-IN"), "{err}");
+        assert_eq!(std::fs::read_to_string(m.join("l.txt")).unwrap(), "kept");
         assert!(detached_names(&b.work).is_empty());
         assert!(b.registry().trash_rows().unwrap().is_empty());
         assert_eq!(b.registry().rights().unwrap(), before);

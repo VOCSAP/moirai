@@ -12,7 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ID_DESCRIPTOR_0,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
+    FileStandardInfo, FILE_STANDARD_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 
 use crate::error::{escape, Code, MoiraError};
@@ -183,6 +183,20 @@ fn query<T>(h: &Handle, class: i32, p: &WinPath) -> Result<T, MoiraError> {
         return Err(os_error("query", p));
     }
     Ok(v)
+}
+
+/// Number of names of the file at `p`, read through a handle that must carry
+/// the identity `expected`; a name being deleted is already not counted.
+pub(crate) fn link_count(p: &WinPath, expected: &Identity) -> Result<u32, MoiraError> {
+    let h = open_handle(p, FILE_READ_ATTRIBUTES)?;
+    if handle_identity(&h, p)? != *expected {
+        return Err(MoiraError::new(
+            Code::Changed,
+            format!("{} is not the object that was listed", escape(p.as_str())),
+        ));
+    }
+    let info: FILE_STANDARD_INFO = query(&h, FileStandardInfo, p)?;
+    Ok(info.NumberOfLinks)
 }
 
 /// `(file attributes, reparse tag)`; the tag is 0 when the attribute is clear.
@@ -500,6 +514,24 @@ mod tests {
         let id = identity_from_info(&info(0xC0C4_D9BF_C4D9_B7BC, fid), "E:\\x").unwrap();
         assert_eq!(id.volume_serial(), 0xC0C4_D9BF_C4D9_B7BC);
         assert_eq!(id.file_id(), fid);
+    }
+
+    /// Fails if `link_count` stops comparing the handle's identity with the expected one.
+    #[test]
+    fn link_count_reads_every_name_and_refuses_a_handle_of_another_object() {
+        let dir = tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap();
+        let at = |name: &str| {
+            crate::path::normalize(dir.path().join(name).to_str().unwrap(), std::path::Path::new(r"C:\")).unwrap()
+        };
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("a2.txt")).unwrap();
+        let (a, a2, b) = (at("a.txt"), at("a2.txt"), at("b.txt"));
+        let id_a = open(&a).unwrap().identity;
+        assert_eq!(link_count(&a, &id_a).unwrap(), 2);
+        assert_eq!(link_count(&a2, &id_a).unwrap(), 2);
+        assert_eq!(link_count(&b, &open(&b).unwrap().identity).unwrap(), 1);
+        assert_eq!(link_count(&b, &id_a).unwrap_err().code(), Code::Changed);
     }
 
     #[test]

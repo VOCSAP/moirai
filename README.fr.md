@@ -118,7 +118,7 @@ Le contenu de `config.toml` est verrouillé : un changement de mode, de `trash`,
 ## Documents
 
 - [`INSTALL.fr.md`](INSTALL.fr.md) : compilation, câblage des hooks, configuration, commandes d'opérateur.
-- [`docs/plan.md`](docs/plan.md) : le plan qui fait foi (décisions de l'opérateur O1 à O13, modèle de droit, observation, `rm`, corbeille, limites connues).
+- [`docs/plan.md`](docs/plan.md) : le plan qui fait foi (décisions de l'opérateur O1 à O14, modèle de droit, observation, `rm`, corbeille, limites connues).
 - [`docs/measures.md`](docs/measures.md) : les mesures de lancement.
 - [`docs/probes.md`](docs/probes.md) : les mesures qui ont précédé la conception (jonctions, corbeille, WSL, payloads des hooks).
 - [`probes/`](probes) : le code des sondes.

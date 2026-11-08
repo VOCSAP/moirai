@@ -148,6 +148,17 @@ fn fill(dir: &Path, files: usize) {
     }
 }
 
+/// Gives `dir` a hard link to each file of `source`, laid out as `fill` lays them out.
+fn link_filled(source: &Path, dir: &Path, files: usize) {
+    for n in 0..files {
+        let sub = format!("d{}", n / 100);
+        if n % 100 == 0 {
+            std::fs::create_dir_all(dir.join(&sub)).unwrap();
+        }
+        std::fs::hard_link(source.join(&sub).join(format!("f{n}.txt")), dir.join(&sub).join(format!("f{n}.txt"))).unwrap();
+    }
+}
+
 fn percentile(sorted: &[Duration], p: f64) -> Duration {
     sorted[((sorted.len() as f64 * p).ceil() as usize).clamp(1, sorted.len()) - 1]
 }
@@ -335,6 +346,24 @@ fn launch_times() {
     };
     for n in sizes {
         rows.push(sample(&format!("`rm`, deletion mode, {n} files, beside the parent"), || removal(&rig, &rig.plain, n)));
+    }
+    let sources: Vec<(usize, PathBuf)> = [1_000usize, 10_000]
+        .into_iter()
+        .map(|n| {
+            let source = rig.root.join(format!("older-{n}"));
+            std::fs::create_dir_all(&source).unwrap();
+            fill(&source, n);
+            (n, source)
+        })
+        .collect();
+    // The files must predate the right of the folder they are linked into by more than its 2 s slack.
+    std::thread::sleep(Duration::from_secs(3));
+    for (n, source) in &sources {
+        rows.push(sample(&format!("`rm`, deletion mode, {n} older files with a name outside, beside the parent"), || {
+            let d = mktemp_in(&rig, &rig.plain);
+            link_filled(source, &d, *n);
+            run(&rig, &[os("rm"), d.as_os_str()]).0
+        }));
     }
     for n in sizes {
         rows.push(sample(&format!("`rm`, trash mode, {n} files"), || removal(&rig, &rig.work, n)));
