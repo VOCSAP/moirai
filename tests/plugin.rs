@@ -38,6 +38,16 @@ fn plugin_and_marketplace_names_and_license_agree_with_the_crate() {
     assert_eq!(plugin["license"], env!("CARGO_PKG_LICENSE"));
 }
 
+/// Fails if the version of plugin.json and the one of its marketplace entry differ.
+#[test]
+fn plugin_version_is_the_one_of_its_marketplace_entry() {
+    let marketplace = read_plugin_json(".claude-plugin/marketplace.json");
+    let plugin = read_plugin_json("plugins/moira/.claude-plugin/plugin.json");
+    let entry = &marketplace["plugins"][0];
+    assert_eq!(entry["name"], plugin["name"]);
+    assert_eq!(entry["version"], plugin["version"]);
+}
+
 #[test]
 fn guard_detects_a_removed_event() {
     let mut doc = hooks_json();

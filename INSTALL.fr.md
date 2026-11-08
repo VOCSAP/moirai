@@ -130,7 +130,9 @@ La page suit la langue du navigateur (français ou anglais, anglais dans les aut
 
 Le binaire et le plugin moira vont ensemble : le binaire fait le travail, le plugin ([VOCSAP/moirai-plug-in](https://github.com/VOCSAP/moirai-plug-in), présent ici comme sous-module `plugin/`) déclare les hooks qui l'appellent. Brancher les hooks avec le plugin ou à la main dans `settings.json` : l'un ou l'autre.
 
-Le code accepte huit événements (`EVENTS` dans `src/observe.rs`) : `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SubagentStop`, `UserPromptSubmit`, `SessionEnd`. Tout autre nom est rejeté. `tests/plugin.rs` échoue quand le `hooks.json` du plugin couvre d'autres événements que ceux-ci.
+Le code accepte dix événements (`EVENTS` dans `src/observe.rs`) : `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `Stop`, `SubagentStop`, `UserPromptSubmit`, `SessionEnd`, `SessionStart`, `SubagentStart`. Tout autre nom est rejeté. `tests/plugin.rs` échoue quand le `hooks.json` du plugin couvre d'autres événements que ceux-ci.
+
+`SessionStart` et `SubagentStart` n'observent rien : ils donnent à l'agent, au début de chaque session (démarrage, reprise, `/clear`, compaction) et de chaque sous-agent, la consigne de pointer `TEMP`, `TMP` et `TMPDIR` vers un dossier `moira mktemp` avant de lancer une commande dont les processus enfants créent des dossiers temporaires (tests, builds, installations) : moira ne voit pas ces créations et `moira rm` les refuserait. Ce sont les deux seuls événements dont le hook écrit sur stdout.
 
 ### Avec le plugin
 
@@ -144,7 +146,9 @@ Dans Claude Code :
 
 `/reload-plugins` charge un plugin tout juste installé sans redémarrer la session.
 
-Le plugin pose `"onFailure": "block"` sur `PreToolUse` seulement. Mesuré : quand `moira.exe` manque ou est cassé, chaque appel Write, Edit, MultiEdit, NotebookEdit, Bash et PowerShell est refusé avec `PreToolUse:<Outil> hook error: [moira hook PreToolUse]: failed; blocking because onFailure is "block"`, jusqu'à la réparation du binaire. Les sept autres événements restent non bloquants.
+Mise à jour, après un `cargo install` d'une version qui change les événements : `/plugin marketplace update moirai`, puis `/plugin update moira@moirai` si la nouvelle version n'est pas prise d'elle-même, puis `/reload-plugins`. Le binaire et le plugin se mettent à jour ensemble : `moira doctor` signale des hooks incomplets tant que le plugin n'a pas suivi.
+
+Le plugin pose `"onFailure": "block"` sur `PreToolUse` seulement. Mesuré : quand `moira.exe` manque ou est cassé, chaque appel Write, Edit, MultiEdit, NotebookEdit, Bash et PowerShell est refusé avec `PreToolUse:<Outil> hook error: [moira hook PreToolUse]: failed; blocking because onFailure is "block"`, jusqu'à la réparation du binaire. Les neuf autres événements restent non bloquants.
 
 Un plugin ne peut pas livrer de règles `permissions.deny` ni de règles du mode auto : les règles deny (section 5) et l'exception `soft_deny` du mode auto qui désigne `moira rm` comme voie des suppressions récursives restent des étapes manuelles facultatives, dans votre propre `settings.json`.
 
@@ -154,7 +158,7 @@ Le dépôt du plugin est privé, comme celui-ci pour l'instant : `git clone --re
 
 À la place du plugin, mettre les entrées ci-dessous dans `settings.json`.
 
-Matcher des trois événements d'outil (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) : `Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell`. Les cinq autres portent un matcher vide (`""`).
+Matcher des trois événements d'outil (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) : `Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell`. Les sept autres portent un matcher vide (`""`).
 
 ```json
 {
@@ -190,6 +194,14 @@ Matcher des trois événements d'outil (`PreToolUse`, `PostToolUse`, `PostToolUs
     "SessionEnd": [
       { "matcher": "",
         "hooks": [ { "type": "command", "command": "moira", "args": ["hook", "SessionEnd"], "timeout": 5 } ] }
+    ],
+    "SessionStart": [
+      { "matcher": "",
+        "hooks": [ { "type": "command", "command": "moira", "args": ["hook", "SessionStart"], "timeout": 5 } ] }
+    ],
+    "SubagentStart": [
+      { "matcher": "",
+        "hooks": [ { "type": "command", "command": "moira", "args": ["hook", "SubagentStart"], "timeout": 5 } ] }
     ]
   }
 }
@@ -234,7 +246,7 @@ Mesuré (Claude Code 2.1.314, sonde en mode headless) : quand un hook `PreToolUs
 
 ## 7. Retour arrière
 
-Désactivez ou désinstallez le plugin (`/plugin`, ou `/plugin uninstall moira@moirai`), ou retirez les huit entrées `moira hook` de `settings.json` si vous les avez câblées à la main. Rien d'autre ne change : `moira rm` et `moira mktemp` restent des commandes que personne n'appelle, et les dossiers de données peuvent rester. Si vous avez retiré des règles deny au moment de l'activation, restaurez-les d'abord (plan § 11, lot 4).
+Désactivez ou désinstallez le plugin (`/plugin`, ou `/plugin uninstall moira@moirai`), ou retirez les dix entrées `moira hook` de `settings.json` si vous les avez câblées à la main. Rien d'autre ne change : `moira rm` et `moira mktemp` restent des commandes que personne n'appelle, et les dossiers de données peuvent rester. Si vous avez retiré des règles deny au moment de l'activation, restaurez-les d'abord (plan § 11, lot 4).
 
 ## 8. Limites connues
 

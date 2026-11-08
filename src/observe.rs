@@ -36,7 +36,7 @@ use crate::scope::{self, GitProgram};
 use crate::windows::{self, Inventory, NewWindow, Post, State, Window, WindowStore};
 
 /// The events `moira hook` accepts; the plugin's hooks.json must cover exactly these.
-pub const EVENTS: [&str; 8] = [
+pub const EVENTS: [&str; 10] = [
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
@@ -45,7 +45,16 @@ pub const EVENTS: [&str; 8] = [
     "SubagentStop",
     "UserPromptSubmit",
     "SessionEnd",
+    "SessionStart",
+    "SubagentStart",
 ];
+
+/// What `SessionStart` and `SubagentStart` hand to the model.
+const CHILD_FOLDERS_HINT: &str = "moira: `moira rm` only removes folders that moira saw this session create. \
+A folder made by a child process (a test's mkdtemp, a build, a package install) is never seen. \
+Before running tests or tools that create temporary folders, give them a moira folder: \
+Bash `T=$(moira mktemp --format win); TEMP=$T TMP=$T TMPDIR=$T <command>`, \
+PowerShell `$t = moira mktemp; $env:TEMP = $t; $env:TMP = $t; <command>`; then `moira rm` that folder.";
 
 const WRITE_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
@@ -174,6 +183,16 @@ fn rejected(msg: impl Into<String>) -> MoiraError {
 }
 
 pub fn run(ctx: &Context, event: &str) -> Result<String, Failure> {
+    if matches!(event, "SessionStart" | "SubagentStart") {
+        // The hint depends on nothing in the payload; it is drained so the writer never meets a closed pipe.
+        let _ = read_stdin();
+        return Ok(format!(
+            "{}\n",
+            serde_json::json!({
+                "hookSpecificOutput": { "hookEventName": event, "additionalContext": CHILD_FOLDERS_HINT }
+            })
+        ));
+    }
     match read_stdin().and_then(|input| handle(ctx, event, &input)) {
         Ok(()) => Ok(String::new()),
         Err(e) => Err(Failure {
