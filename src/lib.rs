@@ -16,6 +16,7 @@ pub mod hooks;
 pub mod identity;
 pub mod input_chain;
 pub mod inventory;
+pub mod links;
 pub mod ls;
 pub mod mktemp;
 pub mod native_window;

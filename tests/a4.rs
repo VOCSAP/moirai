@@ -3,6 +3,7 @@
 //! with the `test-hooks` feature. Every folder, link and deletion lives under
 //! a temporary folder owned by the test.
 
+#[cfg(feature = "test-hooks")]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -262,6 +263,7 @@ fn repo_key(repo: &Path) -> String {
     format!("repo:{}", id.to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
+#[cfg(feature = "test-hooks")]
 fn junction(root: &Path, link: &Path, target: &Path) {
     assert!(target.starts_with(root) && link.starts_with(root), "a test link stays inside the test folder");
     let out = Command::new("cmd")
@@ -509,40 +511,6 @@ fn a_revocation_of_something_inside_the_tree_refuses_the_whole_tree() {
     expect_code(w.rm(&[&d2]), Code::Revoked, 1);
     assert_eq!(snap(&w), before);
     assert!(deep.exists());
-}
-
-#[test]
-fn a_junction_inside_the_tree_is_refused_before_anything_moves() {
-    let w = world();
-    let witness = w.dir("witness");
-    std::fs::write(witness.join("keep.txt"), "kept").unwrap();
-    let m = w.mktemp();
-    filled(&m);
-    junction(w.root(), &m.join("link"), &witness);
-    let before = snap(&w);
-    let f = expect_code(w.rm(&[&m]), Code::Reparse, 1);
-    assert_eq!(snap(&w), before);
-    assert!(f.stderr.contains("link"), "{}", f.stderr);
-    assert_eq!(std::fs::read_to_string(witness.join("keep.txt")).unwrap(), "kept");
-    assert!(m.join("sub/deeper/c.txt").exists());
-    assert!(detached_names(&w.temp()).is_empty());
-    assert!(trash_rows(&w).is_empty());
-    std::fs::remove_dir(m.join("link")).unwrap();
-}
-
-#[test]
-fn a_directory_symlink_inside_the_tree_is_refused() {
-    let w = world();
-    let witness = w.dir("witness");
-    std::fs::write(witness.join("keep.txt"), "kept").unwrap();
-    let m = w.mktemp();
-    if std::os::windows::fs::symlink_dir(&witness, m.join("sym")).is_err() {
-        eprintln!("skipped: this account may not create symbolic links");
-        return;
-    }
-    expect_code(w.rm(&[&m]), Code::Reparse, 1);
-    assert!(witness.join("keep.txt").exists() && m.exists());
-    std::fs::remove_dir(m.join("sym")).unwrap();
 }
 
 #[test]

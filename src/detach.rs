@@ -30,6 +30,7 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::error::{escape, Code, MoiraError};
 use crate::identity::{attribute_tag, handle_identity, Handle, Identity, Kind};
+use crate::links;
 use crate::path::WinPath;
 use crate::walk;
 
@@ -108,6 +109,27 @@ fn open_checked(p: &WinPath, access: u32, share: u32, expect: &Identity) -> Resu
         return Err(MoiraError::new(
             Code::Changed,
             format!("{} is not the object that was authorised; it was replaced", escape(p.as_str())),
+        ));
+    }
+    Ok(h)
+}
+
+/// Opens the link `p` without following it, for deletion. It must be `expect`
+/// and still a link that `rm` removes; the attributes and the tag are read on
+/// the handle.
+pub(crate) fn open_link(p: &WinPath, expect: &Identity) -> Result<Handle, MoiraError> {
+    let h = open_for(p, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)?;
+    let (attrs, tag) = attribute_tag(&h, p)?;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 || handle_identity(&h, p)? != *expect {
+        return Err(MoiraError::new(
+            Code::Changed,
+            format!("{} is not the link that was authorised; it was replaced", escape(p.as_str())),
+        ));
+    }
+    if !links::is_removable(&h, p, tag)? {
+        return Err(MoiraError::new(
+            Code::Reparse,
+            format!("{} became a reparse point that is not removed; nothing is removed", escape(p.as_str())),
         ));
     }
     Ok(h)

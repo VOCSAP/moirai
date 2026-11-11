@@ -1,6 +1,6 @@
-//! `moira rm`: every operand is authorized before any is touched; each target
-//! is then detached by handle next to where it was, checked again as a
-//! detached tree, and only then removed.
+//! `moira rm`: every operand is authorized before any is touched; the links
+//! inside the trees are removed first, then each target is detached by handle
+//! next to where it was, checked again as a detached tree, and only then removed.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Write};
@@ -17,6 +17,7 @@ use crate::error::{escape, Code, MoiraError};
 use crate::guards;
 use crate::identity::{self, Identity, Kind, Resolved};
 use crate::input_chain;
+use crate::links;
 use crate::mktemp::ALPHABET;
 use crate::path::{self, WinPath};
 use crate::paths::Dirs;
@@ -302,7 +303,7 @@ fn authorize(az: &Az, operand: &str, resolved: &mut String) -> Result<Plan, Moir
         }
     }
     let entries = walk::walk(&target, &Limits::default())?;
-    check_tree(az, &right, &entries)?;
+    check_tree(az, &right, &entries, true)?;
     Ok(Plan {
         operand: operand.to_string(),
         ancestors: chain.iter().map(|r| r.identity).collect(),
@@ -355,14 +356,31 @@ fn created_ticks(p: &WinPath) -> Result<i64, MoiraError> {
     Ok(filetime(d.as_secs() as i64) + i64::from(d.subsec_nanos() / 100))
 }
 
-/// What a detached tree must satisfy; also run on the tree once it is detached.
-fn check_tree(az: &Az, right: &Right, entries: &[Entry]) -> Result<(), MoiraError> {
+/// What a detached tree must satisfy; also run on the tree once it is detached,
+/// where `accept_links` is false: the links were removed first, so any reparse point
+/// found there is a new one.
+fn check_tree(az: &Az, right: &Right, entries: &[Entry], accept_links: bool) -> Result<(), MoiraError> {
     let shown = |e: &Entry| escape(e.path.as_str());
-    if let Some(e) = entries.iter().find(|e| e.reparse_tag.is_some()) {
-        return Err(MoiraError::new(
-            Code::Reparse,
-            format!("{} is a junction or a link inside the tree; nothing is removed", shown(e)),
-        ));
+    for e in entries.iter().filter(|e| e.reparse_tag.is_some()) {
+        let tag = e.reparse_tag.unwrap_or_default();
+        if !accept_links {
+            return Err(MoiraError::new(
+                Code::Reparse,
+                format!(
+                    "{} is a reparse point that appeared after the links were removed (tag {tag:#010x}); nothing is removed",
+                    shown(e)
+                ),
+            ));
+        }
+        if !links::entry_is_removable(&e.path, tag)? {
+            return Err(MoiraError::new(
+                Code::Reparse,
+                format!(
+                    "{} is a reparse point that is not a symbolic link or a folder junction (tag {tag:#010x}); nothing is removed",
+                    shown(e)
+                ),
+            ));
+        }
     }
     if !az.revocations.is_empty() {
         let by_id: HashMap<Identity, &Revocation> = az.revocations.iter().map(|v| (v.identity, v)).collect();
@@ -462,7 +480,28 @@ fn random_id() -> Result<String, MoiraError> {
     Ok(buf.iter().map(|b| ALPHABET[(b & 31) as usize] as char).collect())
 }
 
-fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result<String, Failure> {
+/// Takes every accepted link out of the trees, each by a handle opened without
+/// following it and checked against the walk. All are opened and checked before
+/// the first is removed, so a link that changed stops the call with the trees
+/// untouched.
+fn unlink_links(plans: &mut [Plan]) -> Result<(), (usize, MoiraError)> {
+    let mut open = Vec::new();
+    for (n, p) in plans.iter().enumerate() {
+        for e in p.entries.iter().filter(|e| e.reparse_tag.is_some()) {
+            let h = detach::open_link(&e.path, &e.identity).map_err(|err| (n, err))?;
+            open.push((n, h, escape(e.path.as_str())));
+        }
+    }
+    for (n, h, shown) in &open {
+        detach::dispose(h, shown).map_err(|e| (*n, e))?;
+    }
+    for p in plans.iter_mut() {
+        p.entries.retain(|e| e.reparse_tag.is_none());
+    }
+    Ok(())
+}
+
+fn execute(az: &Az, reg: &mut Registry, scope: &str, mut plans: Vec<Plan>) -> Result<String, Failure> {
     let ctx = az.ctx;
     let replace = crate::fault_is!(ctx.fault.as_deref(), "rm_replace_target");
     if replace || crate::fault_is!(ctx.fault.as_deref(), "rm_vanish_target") {
@@ -478,6 +517,25 @@ fn execute(az: &Az, reg: &mut Registry, scope: &str, plans: Vec<Plan>) -> Result
             let _ = std::fs::rename(site.path.to_extended(), format!("{}.swapped", site.path.to_extended()));
             let _ = std::fs::create_dir(site.path.to_extended());
         }
+    }
+    if crate::fault_is!(ctx.fault.as_deref(), "rm_replace_links") {
+        for e in plans.iter().flat_map(|p| &p.entries).filter(|e| e.reparse_tag.is_some()) {
+            let path = e.path.to_extended();
+            let text = std::fs::read_link(&path).ok();
+            if e.kind == Kind::File {
+                let _ = std::fs::remove_file(&path);
+                if let Some(text) = text {
+                    let _ = std::os::windows::fs::symlink_file(text, &path);
+                }
+            } else if std::fs::remove_dir(&path).is_ok() {
+                let _ = std::fs::create_dir(&path);
+            }
+        }
+    }
+    if let Err((n, e)) = unlink_links(&mut plans) {
+        let (operand, path) = (plans[n].operand.clone(), plans[n].target.final_path.as_str().to_string());
+        note_refusals(reg, ctx, scope, &[Refused { operand: operand.clone(), path, code: e.code() }]);
+        return Err(Failure::refused(&operand, &e));
     }
     let mut staged: Vec<Staged> = Vec::new();
     for plan in plans {
@@ -660,7 +718,7 @@ fn recheck(az: &Az, staged: &mut [Staged]) -> Result<(), (String, MoiraError)> {
             ));
         }
         let entries = walk::walk(&found, &Limits::default()).map_err(|e| (op(), e))?;
-        check_tree(az, &s.plan.right, &entries).map_err(|e| (op(), e))?;
+        check_tree(az, &s.plan.right, &entries, false).map_err(|e| (op(), e))?;
         s.entries = entries;
     }
     let trees: Vec<_> = staged.iter().map(|s| (&s.plan.right, s.plan.target.identity, s.entries.as_slice())).collect();

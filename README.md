@@ -13,14 +13,14 @@ The binary and the moira plugin go together: the plugin ([VOCSAP/moirai-plug-in]
 Principles:
 
 - One-shot binary, started on every tool call. No daemon, no network, with one exception: the configuration page (see below).
-- Fail closed: an unreadable configuration, an unresolved path, a reparse point, a missing or expired right all give a refusal.
+- Fail closed: an unreadable configuration, an unresolved path, a reparse point on the path or a reparse point in the tree that is not a link, a missing or expired right all give a refusal.
 - Authorization rests on the physical identity of the path (volume serial number + file index, read from a handle), never on its text.
 
 ## How it works for an agent
 
 1. **Observe.** The moira plugin makes Claude Code run `moira hook <event>` before and after each Write, Edit, MultiEdit, NotebookEdit, Bash and PowerShell call. The hook compares what the disk shows between the two. A folder that was created or modified under a location that allows it gets a right, valid for `[rights] duration` after the last observation. Every later write under that folder renews the right. The hook never trusts the payload alone: it relies on the change it measured.
 2. **Scratch folder.** `moira mktemp` creates a folder that is already registered. In Bash: `TMP=$(moira mktemp --format posix)`.
-3. **Delete.** `moira rm <dir>` deletes a folder only if a valid right of the caller's scope covers it. Depending on the location, the folder goes to the trash (kept for a set time, `moira trash ls`, then purged) or is deleted directly. If the trash is unavailable, `rm` refuses; it never falls back to a permanent delete. It never deletes a location root, an ancestor of a protected object, or the root of a main repository.
+3. **Delete.** `moira rm <dir>` deletes a folder only if a valid right of the caller's scope covers it. Depending on the location, the folder goes to the trash (kept for a set time, `moira trash ls`, then purged) or is deleted directly. If the trash is unavailable, `rm` refuses; it never falls back to a permanent delete. Symbolic links and folder junctions inside the tree are removed first, whatever they point at, and never followed; any other reparse point refuses the call. It never deletes a location root, an ancestor of a protected object, or the root of a main repository.
 4. **Classic deletes are refused.** The hook refuses at the Pre (exit code 2, one line on stderr) a recursive delete typed in a shell call: `rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` or `/PURGE`. The message points to `moira rm`. It also refuses the operator-only subcommands typed as commands, and writes to moira's configuration and database folders.
 5. **Moves block a right.** When a command announces a move (`mv`, `git mv`, `move`, `ren`, `Move-Item`, `Rename-Item`, `robocopy /MOV`) that brings a folder under a valid right, the hook marks that right as revoked before the command runs. `moira rm` then refuses it (`MOIRA-E-REVOKED`) until the operator runs `moira grant`.
 

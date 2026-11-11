@@ -953,49 +953,6 @@ fn a_reparse_point_wins_over_changed_when_the_missing_parent_sits_behind_a_junct
 }
 
 #[test]
-fn a_junction_inside_a_tree_refuses_a_trash_mode_rm_and_leaves_everything_as_it_was() {
-    let w = world();
-    let d = w.kept("kept");
-    let witness = w.dir("witness");
-    std::fs::write(witness.join("keep.txt"), "kept").unwrap();
-    junction(w.root(), &d.join("sub/link"), &witness);
-    expect_code(w.rm(&[&ungranted(&w)]), Code::NotGranted, 1);
-    let before = w.dump_without_refusals();
-    let f = expect_code(w.rm(&[&d]), Code::Reparse, 1);
-    assert!(f.stdout.is_empty());
-    assert_eq!(w.dump_without_refusals(), before);
-    assert_eq!(std::fs::read_to_string(witness.join("keep.txt")).unwrap(), "kept");
-    assert_eq!(std::fs::read_to_string(d.join("sub/b.txt")).unwrap(), "b");
-    assert!(d.join("sub/deeper/c.txt").exists() && d.join("a.txt").exists());
-    assert!(w.rows().is_empty() && !w.trash().exists());
-    std::fs::remove_dir(d.join("sub/link")).unwrap();
-}
-
-#[test]
-fn a_file_symlink_inside_a_tree_refuses_a_deletion_mode_rm_and_leaves_everything_as_it_was() {
-    let w = world();
-    let m = w.mktemp();
-    filled(&m);
-    let witness = w.dir("witness");
-    let target = witness.join("keep.txt");
-    std::fs::write(&target, "kept").unwrap();
-    let link = m.join("sub/file-link");
-    if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
-        eprintln!("skipped: a file symlink cannot be created here ({e}); developer mode or the symlink privilege is missing");
-        return;
-    }
-    expect_code(w.rm(&[&ungranted(&w)]), Code::NotGranted, 1);
-    let before = w.dump_without_refusals();
-    let f = expect_code(w.rm(&[&m]), Code::Reparse, 1);
-    assert!(f.stdout.is_empty());
-    assert_eq!(w.dump_without_refusals(), before);
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
-    assert_eq!(std::fs::read_to_string(m.join("sub/b.txt")).unwrap(), "b");
-    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-    assert!(m.join("sub/deeper/c.txt").exists() && detached_names(&w.temp()).is_empty());
-}
-
-#[test]
 fn restore_refuses_a_destination_under_a_protected_tree() {
     let w = world();
     let d = w.kept("guarded/kept");

@@ -13,14 +13,14 @@ Le binaire et le plugin moira vont ensemble : le plugin ([VOCSAP/moirai-plug-in]
 Principes :
 
 - Un binaire one-shot, lancé à chaque appel d'outil. Ni démon ni réseau, à une exception : la page de configuration (voir plus bas).
-- Échec fermé : configuration illisible, chemin non résolu, reparse point, droit absent ou expiré, tout cela donne un refus.
+- Échec fermé : configuration illisible, chemin non résolu, reparse point sur le chemin ou reparse point de l'arborescence qui n'est pas un lien, droit absent ou expiré, tout cela donne un refus.
 - L'autorisation repose sur l'identité physique du chemin (numéro de série du volume + index de fichier, lus depuis un handle), jamais sur son texte.
 
 ## Comment cela marche pour un agent
 
 1. **Constater.** Le plugin moira fait lancer à Claude Code `moira hook <événement>` avant et après chaque appel Write, Edit, MultiEdit, NotebookEdit, Bash et PowerShell. Le hook compare ce que le disque montre entre les deux. Un dossier créé ou modifié sous un emplacement qui le permet reçoit un droit, valide `[rights] duration` après le dernier constat. Chaque écriture ultérieure sous ce dossier renouvelle le droit. Le hook ne se fie jamais au seul payload : il s'appuie sur le changement qu'il a mesuré.
 2. **Dossier de travail.** `moira mktemp` crée un dossier déjà enregistré. Sous Bash : `TMP=$(moira mktemp --format posix)`.
-3. **Supprimer.** `moira rm <dossier>` ne supprime un dossier que si un droit valide du scope de l'appelant le couvre. Selon l'emplacement, le dossier va à la corbeille (conservé un temps réglé, `moira trash ls`, puis purgé) ou est supprimé directement. Si la corbeille est indisponible, `rm` refuse ; il ne bascule jamais vers un effacement définitif. Il ne supprime jamais une racine d'emplacement, un ancêtre d'objet protégé ni la racine d'un dépôt principal.
+3. **Supprimer.** `moira rm <dossier>` ne supprime un dossier que si un droit valide du scope de l'appelant le couvre. Selon l'emplacement, le dossier va à la corbeille (conservé un temps réglé, `moira trash ls`, puis purgé) ou est supprimé directement. Si la corbeille est indisponible, `rm` refuse ; il ne bascule jamais vers un effacement définitif. Les liens symboliques et jonctions de dossier de l'arborescence sont retirés en premier, quelle que soit leur cible, sans jamais être suivis ; tout autre reparse point refuse l'appel. Il ne supprime jamais une racine d'emplacement, un ancêtre d'objet protégé ni la racine d'un dépôt principal.
 4. **Les suppressions classiques sont refusées.** Le hook refuse au Pre (code 2, une ligne sur stderr) une suppression récursive tapée dans un appel shell : `rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` ou `/PURGE`. Le message renvoie vers `moira rm`. Il refuse aussi les sous-commandes réservées à l'opérateur tapées comme commande, et les écritures dans les dossiers de configuration et de base de moira.
 5. **Un déplacement bloque un droit.** Quand une commande annonce un déplacement (`mv`, `git mv`, `move`, `ren`, `Move-Item`, `Rename-Item`, `robocopy /MOV`) qui amène un dossier sous un droit valide, le hook marque ce droit comme révoqué avant l'exécution. `moira rm` le refuse alors (`MOIRA-E-REVOKED`) jusqu'à ce que l'opérateur lance `moira grant`.
 
