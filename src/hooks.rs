@@ -97,6 +97,7 @@ pub fn active() -> String {
         ("fault", fault().is_some()),
         ("fake_chain", fake_chain().is_some()),
         ("fake_confirm", fake_confirm().is_some()),
+        ("fake_hello", fake_hello().is_some()),
         ("confirm_timeout", confirm_timeout().is_some()),
     ];
     let names: Vec<&str> = on.iter().filter(|(_, v)| *v).map(|(n, _)| *n).collect();
@@ -232,6 +233,18 @@ pub fn fake_confirm() -> Option<PathBuf> {
 
 #[cfg(not(feature = "test-hooks"))]
 pub fn fake_confirm() -> Option<PathBuf> {
+    None
+}
+
+/// The verdict standing for the Windows Hello prompt while `fake_confirm` is
+/// in force; see `hello::fake::Fake` for the accepted words.
+#[cfg(feature = "test-hooks")]
+pub fn fake_hello() -> Option<String> {
+    var("MOIRA_FAKE_HELLO")
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub fn fake_hello() -> Option<String> {
     None
 }
 

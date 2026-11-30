@@ -12,6 +12,7 @@ pub mod error;
 pub mod folders;
 pub mod grant;
 pub mod guards;
+pub mod hello;
 pub mod hooks;
 pub mod identity;
 pub mod input_chain;

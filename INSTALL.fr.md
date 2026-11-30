@@ -38,7 +38,7 @@ Sur un poste neuf, `moira config check` répond `MOIRA-E-DB: no moira database y
 
 Après l'installation d'un binaire dont le schéma de base est plus récent, la base reste au schéma précédent tant que rien n'y écrit. Le hook la migre au premier Post qui constate une écriture ; d'ici là, le Pre d'un appel qui annonce un déplacement est refusé et le message nomme le remède. `moira db migrate` la met à niveau tout de suite, ne fait rien sur une base à jour, refuse une base plus récente et est autorisée depuis un appel d'outil.
 
-Commandes réservées à l'opérateur : `grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. Elles affichent un code aléatoire sur la console, n'agissent que si vous le retapez, et sont refusées depuis un appel d'outil de Claude Code.
+Commandes réservées à l'opérateur : `grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore`, `trash adopt`. Elles affichent un code aléatoire sur la console. Elles n'agissent que si vous le retapez, puis si vous passez une vérification Windows Hello (PIN ou biométrie, affichée par Windows lui-même). Un code faux est refusé avant toute demande Windows Hello. Elles sont refusées depuis un appel d'outil de Claude Code. Un PIN Windows Hello doit être configuré pour votre compte (Paramètres > Comptes > Options de connexion) : sans lui, la commande est refusée avec `MOIRA-E-NOT-CONFIRMED` et rien n'est fait.
 
 Lancez-les depuis Windows Terminal. Sous Git Bash (mintty), un programme natif n'a pas de console Windows visible : préfixez par `winpty`. Ne les lancez jamais depuis un appel d'outil de Claude Code : la console y est cachée, la commande échoue au bout de 120 s (plan, « Limites connues », confirmation par code recopié).
 

@@ -13,6 +13,7 @@ use windows_sys::Win32::System::Console::{GetConsoleMode, ReadConsoleW, WriteCon
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
 use crate::error::{escape, Code, MoiraError};
+use crate::hello::Verifier;
 
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -54,7 +55,7 @@ pub trait Confirmer {
     fn confirm(&self, action: &Action) -> Result<(), MoiraError>;
 }
 
-fn not_confirmed(why: &str) -> MoiraError {
+pub(crate) fn not_confirmed(why: &str) -> MoiraError {
     MoiraError::new(Code::NotConfirmed, format!("{why}; nothing was done"))
 }
 
@@ -142,6 +143,18 @@ pub fn require(
         ReadOutcome::Eof => Err(not_confirmed("the input ended before a code was typed")),
         ReadOutcome::Timeout => Err(not_confirmed(&format!("no code was typed within {} seconds", timeout.as_secs()))),
     }
+}
+
+/// The typed code first, so a wrong code never raises a Hello prompt.
+pub fn require_then_verify(
+    console: &dyn Console,
+    action: &Action,
+    codes: &mut dyn CodeSource,
+    timeout: Duration,
+    verifier: &dyn Verifier,
+) -> Result<(), MoiraError> {
+    require(console, action, codes, timeout)?;
+    verifier.verify(&crate::hello::message(action))
 }
 
 /// A word and two digits, drawn from the system random generator.
@@ -317,7 +330,7 @@ impl Console for ConsoleDevice {
 /// file standing for it.
 pub struct ConsoleConfirmer {
     #[cfg(feature = "test-hooks")]
-    fake: Option<std::path::PathBuf>,
+    fake: Option<(std::path::PathBuf, String)>,
     timeout: Duration,
 }
 
@@ -325,7 +338,8 @@ impl ConsoleConfirmer {
     pub fn from_hooks() -> ConsoleConfirmer {
         ConsoleConfirmer {
             #[cfg(feature = "test-hooks")]
-            fake: crate::hooks::fake_confirm(),
+            fake: crate::hooks::fake_confirm()
+                .map(|file| (file, crate::hooks::fake_hello().unwrap_or_else(|| "verified".into()))),
             timeout: crate::hooks::confirm_timeout().unwrap_or(TIMEOUT),
         }
     }
@@ -334,11 +348,17 @@ impl ConsoleConfirmer {
 impl Confirmer for ConsoleConfirmer {
     fn confirm(&self, action: &Action) -> Result<(), MoiraError> {
         #[cfg(feature = "test-hooks")]
-        if let Some(file) = &self.fake {
-            return require(&fake::FileConsole::new(file), action, &mut RandomCodes, self.timeout);
+        if let Some((file, hello)) = &self.fake {
+            return require_then_verify(
+                &fake::FileConsole::new(file),
+                action,
+                &mut RandomCodes,
+                self.timeout,
+                &crate::hello::fake::Fake(hello.clone()),
+            );
         }
         let device = ConsoleDevice::open()?;
-        require(&device, action, &mut RandomCodes, self.timeout)
+        require_then_verify(&device, action, &mut RandomCodes, self.timeout, &crate::hello::WindowsHello)
     }
 }
 
