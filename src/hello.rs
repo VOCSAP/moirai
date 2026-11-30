@@ -70,13 +70,18 @@ impl WindowsHello {
     }
 }
 
+/// Only `Verified` confirms; a refused result or a failure to ask does not.
+pub fn outcome(asked: windows::core::Result<UserConsentVerificationResult>) -> Result<(), MoiraError> {
+    match asked {
+        Ok(UserConsentVerificationResult::Verified) => Ok(()),
+        Ok(other) => Err(refusal(other)),
+        Err(e) => Err(refused(&format!("Windows Hello could not be asked ({e})"))),
+    }
+}
+
 impl Verifier for WindowsHello {
     fn verify(&self, message: &str) -> Result<(), MoiraError> {
-        match Self::request(message) {
-            Ok(UserConsentVerificationResult::Verified) => Ok(()),
-            Ok(other) => Err(refusal(other)),
-            Err(e) => Err(refused(&format!("Windows Hello could not be asked ({e})"))),
-        }
+        outcome(Self::request(message))
     }
 }
 
@@ -179,6 +184,28 @@ mod tests {
         let e = run("rust42", &v).unwrap_err();
         assert_eq!(e.code(), Code::NotConfirmed);
         assert_eq!(v.0.get(), 1);
+    }
+
+    #[test]
+    fn a_windows_error_while_asking_is_not_confirmed() {
+        let e = outcome(Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32))))
+            .unwrap_err();
+        assert_eq!(e.code(), Code::NotConfirmed);
+        assert!(e.message().starts_with("Windows Hello could not be asked"), "{}", e.message());
+        assert!(e.message().ends_with("; nothing was done"), "{}", e.message());
+    }
+
+    #[test]
+    fn only_a_verified_result_confirms() {
+        assert!(outcome(Ok(UserConsentVerificationResult::Verified)).is_ok());
+        assert_eq!(outcome(Ok(UserConsentVerificationResult::Canceled)).unwrap_err().code(), Code::NotConfirmed);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn an_unknown_fake_verdict_stands_for_a_failure_to_ask() {
+        let e = fake::Fake("garbled".into()).verify("m").unwrap_err();
+        assert_eq!(e.code(), Code::NotConfirmed);
     }
 
     #[test]
