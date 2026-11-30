@@ -92,11 +92,22 @@ pub trait CodeWindow: Sync {
 }
 
 /// A window that is up. Dropping it closes the window.
-pub struct OpenWindow(Option<Box<dyn FnOnce() + Send>>);
+pub struct OpenWindow(Option<Box<dyn FnOnce() + Send>>, Option<isize>);
 
 impl OpenWindow {
     pub fn new(close: impl FnOnce() + Send + 'static) -> OpenWindow {
-        OpenWindow(Some(Box::new(close)))
+        OpenWindow(Some(Box::new(close)), None)
+    }
+
+    pub fn with_hwnd(mut self, hwnd: isize) -> OpenWindow {
+        self.1 = Some(hwnd);
+        self
+    }
+
+    /// The native handle, for a prompt that must appear over this window; a
+    /// fake window has none.
+    pub fn hwnd(&self) -> Option<isize> {
+        self.1
     }
 }
 
@@ -154,7 +165,7 @@ pub fn require_then_verify(
     verifier: &dyn Verifier,
 ) -> Result<(), MoiraError> {
     require(console, action, codes, timeout)?;
-    verifier.verify(&crate::hello::message(action))
+    verifier.verify(&crate::hello::message(action), None)
 }
 
 /// A word and two digits, drawn from the system random generator.

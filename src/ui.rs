@@ -21,6 +21,7 @@ use crate::cli::{self, Context, Failure};
 use crate::caller;
 use crate::config::{self, Conflict, DocDefault, DocLocation, DocRights, Document, Mode};
 use crate::confirm::{self, Action, CodeSource, CodeWindow, OpenWindow, RandomCodes};
+use crate::hello::{self, Verifier, WindowsHello};
 use crate::native_window::NativeWindow;
 use crate::detach;
 use crate::error::{escape, Code, MoiraError};
@@ -925,6 +926,7 @@ fn view_json(v: &View, file: &Path, check: &CheckInfo, conflict: Option<Conflict
 pub struct AcceptOptions<'a> {
     tool_call: bool,
     window: &'a dyn CodeWindow,
+    verifier: &'a (dyn Verifier + Sync),
     timeout: Duration,
     min_gap: Duration,
 }
@@ -939,6 +941,7 @@ impl AcceptOptions<'static> {
         AcceptOptions {
             tool_call,
             window: &NativeWindow,
+            verifier: &WindowsHello,
             timeout: confirm::TIMEOUT,
             min_gap: MIN_START_GAP,
         }
@@ -946,10 +949,27 @@ impl AcceptOptions<'static> {
 }
 
 impl AcceptOptions<'_> {
-    pub fn with_window(self, window: &dyn CodeWindow) -> AcceptOptions<'_> {
+    pub fn with_window<'b>(self, window: &'b dyn CodeWindow) -> AcceptOptions<'b>
+    where
+        Self: 'b,
+    {
         AcceptOptions {
             tool_call: self.tool_call,
             window,
+            verifier: self.verifier,
+            timeout: self.timeout,
+            min_gap: self.min_gap,
+        }
+    }
+
+    pub fn with_verifier<'b>(self, verifier: &'b (dyn Verifier + Sync)) -> AcceptOptions<'b>
+    where
+        Self: 'b,
+    {
+        AcceptOptions {
+            tool_call: self.tool_call,
+            window: self.window,
+            verifier,
             timeout: self.timeout,
             min_gap: self.min_gap,
         }
@@ -984,7 +1004,7 @@ struct Challenge {
     preview: config::Preview,
     expires: Instant,
     /// Closes the window when the challenge is dropped, however it ends.
-    _window: OpenWindow,
+    window: OpenWindow,
 }
 
 struct Shared<'a> {
@@ -1413,7 +1433,7 @@ fn accept_start(sh: &Shared) -> Reply {
         code,
         preview,
         expires: Instant::now() + sh.accept.timeout,
-        _window: window,
+        window,
     });
     Reply::json(
         200,
@@ -1468,6 +1488,11 @@ fn accept_confirm(sh: &Shared, body: &[u8]) -> Reply {
         count_failed_code(sh);
         return accept_refused("the typed text is not the code shown in the moira window; start again");
     }
+    // A Hello refusal spends the challenge but is not a wrong guess: it does not count toward the lock.
+    let hello = Action { command: "config accept".into(), target: None, scope: None, effect: String::new() };
+    if let Err(e) = sh.accept.verifier.verify(&hello::message(&hello), challenge.window.hwnd()) {
+        return accept_refused(&e.to_string());
+    }
     let accepted = Registry::open(&sh.dirs.db_dir)
         .and_then(|mut registry| config::accept_shown(sh.folders, &sh.dirs, &mut registry, hooks::now(), &challenge.preview));
     match accepted {
@@ -1505,8 +1530,10 @@ pub fn serve_process_with(ctx: &Context, elevated: &dyn Fn() -> bool) -> Result<
     #[cfg(feature = "test-hooks")]
     let sink = hooks::home().map(|home| confirm::fake::FileWindow::new(&home.join("accept-code.txt")));
     #[cfg(feature = "test-hooks")]
+    let hello = hello::fake::Fake(hooks::fake_hello().unwrap_or_else(|| "verified".into()));
+    #[cfg(feature = "test-hooks")]
     let accept = match &sink {
-        Some(sink) => accept.with_window(sink),
+        Some(sink) => accept.with_window(sink).with_verifier(&hello),
         None => accept,
     };
     serve(ServeOptions {

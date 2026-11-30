@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use moira::config::{self, DocDefault, Document, Mode};
 use moira::confirm::fake::FileWindow;
+use moira::hello::fake::Fake as HelloFake;
 use moira::ui::{self, AcceptOptions, ServeOptions};
 
 struct Resp {
@@ -107,32 +108,45 @@ impl Srv {
 
     fn start_with(w: World, tool_call: bool, timeout: Duration) -> Srv {
         let code_file = w.root().join("shown-code.txt");
-        Srv::launch(std::sync::Arc::new(w), tool_call, timeout, Duration::ZERO, code_file)
+        Srv::launch(std::sync::Arc::new(w), tool_call, timeout, Duration::ZERO, code_file, "verified")
+    }
+
+    fn start_hello(w: World, hello: &str) -> Srv {
+        let code_file = w.root().join("shown-code.txt");
+        Srv::launch(std::sync::Arc::new(w), false, moira::confirm::TIMEOUT, Duration::ZERO, code_file, hello)
     }
 
     fn start_gap(w: World, gap: Duration) -> Srv {
         let code_file = w.root().join("shown-code.txt");
-        Srv::launch(std::sync::Arc::new(w), false, moira::confirm::TIMEOUT, gap, code_file)
+        Srv::launch(std::sync::Arc::new(w), false, moira::confirm::TIMEOUT, gap, code_file, "verified")
     }
 
     /// The window cannot be made: its folder does not exist.
     fn start_broken_window(w: World) -> Srv {
         let code_file = w.root().join("no-such-folder").join("shown-code.txt");
-        Srv::launch(std::sync::Arc::new(w), false, moira::confirm::TIMEOUT, Duration::ZERO, code_file)
+        Srv::launch(std::sync::Arc::new(w), false, moira::confirm::TIMEOUT, Duration::ZERO, code_file, "verified")
     }
 
     /// Stops this server and starts another one on the same data folder.
     fn restarted(&mut self, gap: Duration) -> Srv {
         self.stop_and_join();
-        Srv::launch(self.w.clone(), false, moira::confirm::TIMEOUT, gap, self.code_file.clone())
+        Srv::launch(self.w.clone(), false, moira::confirm::TIMEOUT, gap, self.code_file.clone(), "verified")
     }
 
-    fn launch(w: std::sync::Arc<World>, tool_call: bool, timeout: Duration, gap: Duration, code_file: PathBuf) -> Srv {
+    fn launch(
+        w: std::sync::Arc<World>,
+        tool_call: bool,
+        timeout: Duration,
+        gap: Duration,
+        code_file: PathBuf,
+        hello: &str,
+    ) -> Srv {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let token = ui::new_token().unwrap();
         let fake: &'static Fake = Box::leak(Box::new(w.fake.clone()));
         let window: &'static FileWindow = Box::leak(Box::new(FileWindow::new(&code_file)));
+        let verifier: &'static HelloFake = Box::leak(Box::new(HelloFake(hello.into())));
         let (dirs, t) = (w.dirs.clone(), token.clone());
         let join = std::thread::spawn(move || {
             ui::serve(ServeOptions {
@@ -141,7 +155,11 @@ impl Srv {
                 idle: Duration::from_secs(600),
                 dirs,
                 folders: fake,
-                accept: AcceptOptions::new(tool_call).with_window(window).with_timeout(timeout).with_min_gap(gap),
+                accept: AcceptOptions::new(tool_call)
+                    .with_window(window)
+                    .with_verifier(verifier)
+                    .with_timeout(timeout)
+                    .with_min_gap(gap),
             })
         });
         let file = ui::server_file(&w.dirs.db_dir);
@@ -301,6 +319,35 @@ fn an_empty_code_and_a_changed_case_are_refused_and_surrounding_spaces_are_dropp
     let id = challenge_of(&srv.begin());
     let padded = format!("  {}  ", srv.shown_code());
     assert_eq!(srv.confirm(&id, &padded).status, 200);
+}
+
+#[test]
+fn a_refused_hello_after_the_right_code_records_nothing_spends_the_challenge_and_is_not_a_failure() {
+    let srv = Srv::start_hello(unaccepted("48h"), "canceled");
+    let before = srv.state();
+    for _ in 0..4 {
+        let id = challenge_of(&srv.begin());
+        let code = srv.shown_code();
+        let refused = srv.confirm(&id, &code);
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        assert_eq!(refused.json()["status"], "refused");
+        assert!(refused.json()["error"].as_str().unwrap().contains("Windows Hello"), "{}", refused.body);
+        assert_eq!(srv.state(), before, "nothing is recorded");
+        assert!(!srv.check_ok());
+        let again = srv.confirm(&id, &code);
+        assert!(again.json()["error"].as_str().unwrap().contains("no acceptance is waiting"), "{}", again.body);
+    }
+}
+
+#[test]
+fn a_wrong_code_never_asks_hello() {
+    let srv = Srv::start_hello(unaccepted("48h"), "error");
+    let id = challenge_of(&srv.begin());
+    let wrong = srv.confirm(&id, "wrong-00");
+    assert_eq!(wrong.status, 409, "{}", wrong.body);
+    let why = wrong.json()["error"].as_str().unwrap().to_string();
+    assert!(why.contains("not the code shown"), "{why}");
+    assert!(!why.contains("Hello"), "{why}");
 }
 
 #[test]

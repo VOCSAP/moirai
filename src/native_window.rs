@@ -60,7 +60,7 @@ impl NativeWindow {
             .spawn(move || unsafe { run(text, millis, tx, &seen_by_thread) })
             .map_err(|e| failure(&e.to_string()))?;
         match rx.recv_timeout(wait) {
-            Ok(Ok(hwnd)) => Ok(OpenWindow::new(move || close(hwnd))),
+            Ok(Ok(hwnd)) => Ok(OpenWindow::new(move || close(hwnd)).with_hwnd(hwnd as isize)),
             Ok(Err(why)) => Err(failure(&why)),
             Err(_) => {
                 // Nobody will hold this window: it must not appear later with a code of no challenge.

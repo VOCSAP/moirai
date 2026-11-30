@@ -1,20 +1,25 @@
-//! Windows Hello check run after the typed console code. A process of the same
-//! Windows user can read the console and type into it, so the code alone does
+//! Windows Hello check run after the typed code, on the console and on the
+//! configuration page. A process of the same Windows user can read the code
+//! and type it, so the code alone does
 //! not prove a human is present; the Hello PIN or biometrics prompt is shown
 //! by the system and the agent does not know the PIN.
 
 use windows::core::{factory, HSTRING};
 use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Console::GetConsoleWindow;
 use windows::Win32::System::WinRT::{IUserConsentVerifierInterop, RoInitialize, RO_INIT_MULTITHREADED};
 
 use windows_future::IAsyncOperation;
+use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::confirm::{not_confirmed as refused, Action};
 use crate::error::{escape, MoiraError};
 
 pub trait Verifier {
-    fn verify(&self, message: &str) -> Result<(), MoiraError>;
+    /// `owner` is the window the prompt appears over; without one the console
+    /// window is used, then no owner at all.
+    fn verify(&self, message: &str, owner: Option<isize>) -> Result<(), MoiraError>;
 }
 
 const SETUP: &str = "set up a Windows Hello PIN in Settings > Accounts > Sign-in options, then retry";
@@ -51,18 +56,23 @@ pub fn message(action: &Action) -> String {
 pub struct WindowsHello;
 
 impl WindowsHello {
-    fn request(message: &str) -> windows::core::Result<UserConsentVerificationResult> {
+    fn request(message: &str, owner: Option<isize>) -> windows::core::Result<UserConsentVerificationResult> {
         // A thread already in another apartment answers RPC_E_CHANGED_MODE, which is fine.
         // SAFETY: RoInitialize has no preconditions; the thread stays initialized until exit.
         let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
         let text = HSTRING::from(message);
-        // SAFETY: GetConsoleWindow has no preconditions.
-        let console = unsafe { GetConsoleWindow() };
+        // The operator may close the code window before typing the code: a gone owner falls back to no owner.
+        // SAFETY: IsWindow accepts any value; GetConsoleWindow has no preconditions.
+        let console = match owner.filter(|&h| unsafe { IsWindow(h as _) } != 0) {
+            Some(h) => HWND(h as *mut core::ffi::c_void),
+            None if owner.is_some() => HWND(std::ptr::null_mut()),
+            None => unsafe { GetConsoleWindow() },
+        };
         if console.0.is_null() {
             return UserConsentVerifier::RequestVerificationAsync(&text)?.join();
         }
         let interop = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-        // SAFETY: `console` is a live window handle owned by this process.
+        // SAFETY: `console` is a window handle of this process; one already closed makes the call fail.
         unsafe {
             interop.RequestVerificationForWindowAsync::<IAsyncOperation<UserConsentVerificationResult>>(console, &text)?
         }
@@ -80,8 +90,8 @@ pub fn outcome(asked: windows::core::Result<UserConsentVerificationResult>) -> R
 }
 
 impl Verifier for WindowsHello {
-    fn verify(&self, message: &str) -> Result<(), MoiraError> {
-        outcome(Self::request(message))
+    fn verify(&self, message: &str, owner: Option<isize>) -> Result<(), MoiraError> {
+        outcome(Self::request(message, owner))
     }
 }
 
@@ -95,7 +105,7 @@ pub mod fake {
     pub struct Fake(pub String);
 
     impl Verifier for Fake {
-        fn verify(&self, _message: &str) -> Result<(), MoiraError> {
+        fn verify(&self, _message: &str, _owner: Option<isize>) -> Result<(), MoiraError> {
             use UserConsentVerificationResult as R;
             match self.0.as_str() {
                 "verified" => Ok(()),
@@ -121,7 +131,7 @@ mod tests {
 
     struct Calls(Cell<u32>, Result<(), ()>);
     impl Verifier for Calls {
-        fn verify(&self, _: &str) -> Result<(), MoiraError> {
+        fn verify(&self, _: &str, _: Option<isize>) -> Result<(), MoiraError> {
             self.0.set(self.0.get() + 1);
             self.1.map_err(|()| refused("Windows Hello could not be asked (x)"))
         }
@@ -204,7 +214,7 @@ mod tests {
     #[cfg(feature = "test-hooks")]
     #[test]
     fn an_unknown_fake_verdict_stands_for_a_failure_to_ask() {
-        let e = fake::Fake("garbled".into()).verify("m").unwrap_err();
+        let e = fake::Fake("garbled".into()).verify("m", None).unwrap_err();
         assert_eq!(e.code(), Code::NotConfirmed);
     }
 
