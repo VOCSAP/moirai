@@ -205,8 +205,10 @@ fn parse_buffer(buf: &[u8]) -> Result<Vec<Raw>, &'static str> {
             return Err("file name has an odd byte length");
         }
         let units: Vec<u16> = buf[off + NAME..name_end]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         let name = String::from_utf16(&units).map_err(|_| "file name is not valid UTF-16")?;
         out.push(Raw {

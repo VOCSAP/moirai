@@ -42,7 +42,7 @@ pub fn mount_substitute_name(buf: &[u8]) -> Result<String, &'static str> {
     if len % 2 != 0 {
         return Err("substitute name has an odd byte length");
     }
-    let units: Vec<u16> = buf[start..end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = buf[start..end].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16(&units).map_err(|_| "substitute name is not valid UTF-16")
 }
 

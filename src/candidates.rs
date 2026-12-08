@@ -2909,10 +2909,10 @@ impl<'a> Parser<'a> {
                             self.unknown_move(&inner);
                         }
                     }
-                    _ if !self.announce_wrapped(&inner, rest, base) => {
-                        if script_reading(&inner, rest).is_some_and(|launcher| has_verb(rest, launcher)) {
-                            self.unknown_move(&inner);
-                        }
+                    _ if !self.announce_wrapped(&inner, rest, base)
+                        && script_reading(&inner, rest).is_some_and(|launcher| has_verb(rest, launcher)) =>
+                    {
+                        self.unknown_move(&inner);
                     }
                     _ => {}
                 }
