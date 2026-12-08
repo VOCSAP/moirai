@@ -273,7 +273,9 @@ mod tests {
 
     fn world() -> World {
         let dir = tempfile::Builder::new().prefix("moira-test-").tempdir().unwrap();
-        let root = dir.path().to_path_buf();
+        // TEMP may be spelled with an 8.3 component (a CI runner's profile), which `decide` refuses as a redirection.
+        let typed = path::normalize(dir.path().to_str().unwrap(), Path::new(r"C:\")).unwrap();
+        let root = std::path::PathBuf::from(identity::open_following(&typed).unwrap().final_path.as_str());
         let registry = Registry::create(&root.join("home")).unwrap();
         World { registry, root, _dir: dir }
     }

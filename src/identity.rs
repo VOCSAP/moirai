@@ -598,14 +598,18 @@ mod tests {
             }
             let root = WinPath::from_root(letter);
             roots += usize::from(agree(&root).is_some());
-            let first_file = std::fs::read_dir(root.to_extended())
-                .ok()
-                .and_then(|d| d.flatten().find(|e| e.file_type().is_ok_and(|t| t.is_file())));
-            if let Some(f) = first_file {
-                let p = WinPath::from_trusted(format!("{letter}:\\{}", f.file_name().to_string_lossy()));
-                files += usize::from(agree(&p).is_some());
-            }
+            // The system holds some root files (pagefile.sys, DumpStack.log.tmp) open without sharing: skip to one that opens.
+            let first_file = std::fs::read_dir(root.to_extended()).ok().and_then(|d| {
+                d.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).find_map(|f| {
+                    let p = WinPath::from_trusted(format!("{letter}:\\{}", f.file_name().to_string_lossy()));
+                    agree(&p)
+                })
+            });
+            files += usize::from(first_file.is_some());
         }
+        // A drive root may hold no file anyone can open (a CI runner's drives): a file of this crate is one.
+        let manifest = crate::path::normalize(concat!(env!("CARGO_MANIFEST_DIR"), r"\Cargo.toml"), std::path::Path::new(r"C:\")).unwrap();
+        files += usize::from(agree(&manifest).is_some());
         assert!(roots > 0 && files > 0, "roots compared {roots}, files compared {files}");
     }
 
