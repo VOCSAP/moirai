@@ -1024,8 +1024,12 @@ fn the_ui_commands_parse_and_the_internal_flag_is_not_advertised() {
     assert!(moira::cli::USAGE.contains("config ui [--stop]"));
     assert!(!moira::cli::USAGE.contains("--serve"));
     // Allowed from a tool call; `--stop` with nothing running changes nothing.
-    let out = w.run_as(&tool_env(), &tool_chain, &["config", "ui", "--stop"]).unwrap();
-    assert_eq!(out, "no configuration page is running\n");
+    if ui::process_is_elevated() {
+        eprintln!("skipped: an elevated test run gets MOIRA-E-ELEVATED for config ui --stop (a CI runner's admin token)");
+    } else {
+        let out = w.run_as(&tool_env(), &tool_chain, &["config", "ui", "--stop"]).unwrap();
+        assert_eq!(out, "no configuration page is running\n");
+    }
     expect_code(w.run_as(&tool_env(), &tool_chain, &["config", "accept"]), moira::error::Code::ToolCall, 1);
 }
 

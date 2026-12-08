@@ -38,8 +38,9 @@ jobs:
 
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features test-hooks -- -D warnings
-      - run: cargo test --locked
-      - run: cargo test --locked --features test-hooks
+      - run: cargo test --locked --no-fail-fast
+      - run: cargo test --locked --no-fail-fast --features test-hooks
+        if: ${{ !cancelled() }}
 
   msrv:
     name: MSRV 1.89
