@@ -1,8 +1,12 @@
 # moirai
 
+[![CI](https://github.com/VOCSAP/moirai/actions/workflows/ci.yml/badge.svg)](https://github.com/VOCSAP/moirai/actions/workflows/ci.yml)
+
 English version: [README.md](README.md)
 
 `moira` est un CLI Windows qui tient le registre des dossiers que les agents Claude Code créent ou modifient, et qui n'autorise une suppression récursive (`moira rm`) que sur ces dossiers.
+
+Plateforme : Windows seulement (x64 et ARM64). Depuis WSL, utiliser l'exécutable Windows.
 
 Le binaire et le plugin moira vont ensemble : le plugin ([VOCSAP/moirai-plug-in](https://github.com/VOCSAP/moirai-plug-in), le sous-module `plugin/`) branche les hooks dans Claude Code, le binaire fait le travail.
 
@@ -23,6 +27,7 @@ Principes :
 3. **Supprimer.** `moira rm <dossier>` ne supprime un dossier que si un droit valide du scope de l'appelant le couvre. Selon l'emplacement, le dossier va à la corbeille (conservé un temps réglé, `moira trash ls`, puis purgé) ou est supprimé directement. Si la corbeille est indisponible, `rm` refuse ; il ne bascule jamais vers un effacement définitif. Les liens symboliques et jonctions de dossier de l'arborescence sont retirés en premier, quelle que soit leur cible, sans jamais être suivis ; tout autre reparse point refuse l'appel. Il ne supprime jamais une racine d'emplacement, un ancêtre d'objet protégé ni la racine d'un dépôt principal.
 4. **Les suppressions classiques sont refusées.** Le hook refuse au Pre (code 2, une ligne sur stderr) une suppression récursive tapée dans un appel shell : `rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` ou `/PURGE`. Le message renvoie vers `moira rm`. Il refuse aussi les sous-commandes réservées à l'opérateur tapées comme commande, et les écritures dans les dossiers de configuration et de base de moira.
 5. **Un déplacement bloque un droit.** Quand une commande annonce un déplacement (`mv`, `git mv`, `move`, `ren`, `Move-Item`, `Rename-Item`, `robocopy /MOV`) qui amène un dossier sous un droit valide, le hook marque ce droit comme révoqué avant l'exécution. `moira rm` le refuse alors (`MOIRA-E-REVOKED`) jusqu'à ce que l'opérateur lance `moira grant`.
+6. **Indice de début de session.** À `SessionStart` et `SubagentStart`, le hook n'observe rien et écrit une ligne JSON (`hookSpecificOutput.additionalContext`) qui demande à l'agent de pointer `TEMP`, `TMP` et `TMPDIR` vers un dossier `moira mktemp` avant une commande dont les processus enfants créent des dossiers temporaires.
 
 Ce que moira ne voit pas :
 
@@ -34,7 +39,7 @@ Ces limites et les autres sont listées dans [`docs/plan.md`](docs/plan.md), sec
 
 ## Statut
 
-Ce qui marche : résolution par identité physique, registre, corbeille, `rm`, `mktemp`, `grant`, `forget`, `ls`, `purge`, le hook pour les outils d'écriture et pour Bash et PowerShell (droits, renouvellements, révocation avant un déplacement, copies), le garde du Pre, le verrou de la configuration et la page de configuration. Moira est câblé sur le poste de l'auteur, selon [INSTALL.fr.md](INSTALL.fr.md).
+Ce qui marche : résolution par identité physique, registre, corbeille, `rm`, `mktemp`, `grant`, `forget`, `ls`, `purge`, le hook pour les outils d'écriture et pour Bash et PowerShell (droits, renouvellements, révocation avant un déplacement, copies), le garde du Pre, le verrou de la configuration et la page de configuration. Version 1.0.0, utilisée en production par son auteur. Installation : [INSTALL.fr.md](INSTALL.fr.md).
 
 Limites connues :
 
@@ -60,6 +65,7 @@ moira db init | db migrate | clock reset
 moira hook <event>
 moira doctor [--json]
 moira paths
+moira version | moira --version
 ```
 
 `moira grant` donne le dossier au scope du dépôt du dossier de travail ; `--repo <path>` désigne ce dépôt à la place (celui qui contient `<path>`, un worktree donnant le même scope), de sorte que l'opérateur peut accorder depuis n'importe quel dossier, et `--session <uuid>` désigne le scope d'une session.
@@ -68,7 +74,7 @@ moira paths
 
 `moira doctor` vérifie le câblage de ce poste et affiche une ligne par contrôle, `ok`, `warn` ou `fail` : le binaire (une compilation `test-hooks` est un échec), le premier `moira.exe` du `PATH`, les dossiers de données et les bases (ouvertes en lecture seule), la configuration, les hooks de Claude Code (plugin ou `settings.json`, jamais les deux), les règles de refus facultatives et le serveur de la page de configuration. Il n'écrit rien, est autorisé depuis un appel d'outil et sort en code 1 quand un contrôle échoue.
 
-`moira hook` est lancé par les hooks de Claude Code, avec le JSON de l'événement sur stdin. Il sort en code 0 sans rien écrire sur stdout, sauf au Pre où il peut refuser en code 2 (cas ci-dessus, plus un déplacement dont la marque de révocation ne peut pas s'écrire).
+`moira hook` est lancé par les hooks de Claude Code, avec le JSON de l'événement sur stdin. Il sort en code 0 sans rien écrire sur stdout, sauf à `SessionStart` et `SubagentStart` (la ligne JSON décrite plus haut) et au Pre où il peut refuser en code 2 (cas ci-dessus, plus un déplacement dont la marque de révocation ne peut pas s'écrire).
 
 `moira ls --size` ajoute, pour chaque dossier qui porte un droit, la taille totale de son contenu (`B`, `KiB`, `MiB`, `GiB`, une décimale), avant le chemin, et une ligne `total` quand il y a plusieurs dossiers (un dossier situé dans un autre, ou listé deux fois, compte une fois). Le parcours est borné : 2 s par dossier, 10 s au total et 500 000 entrées par dossier. Un point d'analyse (jonction, lien symbolique, point de montage) n'est jamais traversé et compte pour zéro, et le dossier est marqué `links`. Quand un budget (`budget`), le plafond d'entrées (`cap`) ou un sous-dossier illisible (`unreadable`) arrête le décompte, la taille est un minorant affiché `>= N` ; un dossier disparu, remplacé par un autre, ou non atteint dans les 10 s s'affiche `?`. Avec `--json`, chaque droit reçoit `size_bytes` (un nombre ou `null`), `size_complete` et `size_flags`. Sans `--size`, la sortie et le coût sont inchangés.
 
@@ -117,7 +123,7 @@ Le contenu de `config.toml` est verrouillé : un changement de mode, de `trash`,
 
 ## Documents
 
-- [`INSTALL.fr.md`](INSTALL.fr.md) : compilation, câblage des hooks, configuration, commandes d'opérateur.
+- [`INSTALL.fr.md`](INSTALL.fr.md) : installation (binaire précompilé ou compilation), câblage des hooks, configuration, commandes d'opérateur.
 - [`docs/plan.md`](docs/plan.md) : le plan qui fait foi (décisions de l'opérateur O1 à O14, modèle de droit, observation, `rm`, corbeille, limites connues).
 - [`docs/measures.md`](docs/measures.md) : les mesures de lancement.
 - [`docs/probes.md`](docs/probes.md) : les mesures qui ont précédé la conception (jonctions, corbeille, WSL, payloads des hooks).

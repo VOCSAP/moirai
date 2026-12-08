@@ -1,8 +1,12 @@
 # moirai
 
+[![CI](https://github.com/VOCSAP/moirai/actions/workflows/ci.yml/badge.svg)](https://github.com/VOCSAP/moirai/actions/workflows/ci.yml)
+
 Version française : [README.fr.md](README.fr.md)
 
 `moira` is a Windows CLI that keeps a registry of the folders Claude Code agents create or modify, and allows a recursive delete (`moira rm`) only on those folders.
+
+Platform: Windows only (x64 and ARM64). From WSL, use the Windows executable.
 
 The binary and the moira plugin go together: the plugin ([VOCSAP/moirai-plug-in](https://github.com/VOCSAP/moirai-plug-in), the `plugin/` submodule) wires the hooks into Claude Code, the binary does the work.
 
@@ -23,6 +27,7 @@ Principles:
 3. **Delete.** `moira rm <dir>` deletes a folder only if a valid right of the caller's scope covers it. Depending on the location, the folder goes to the trash (kept for a set time, `moira trash ls`, then purged) or is deleted directly. If the trash is unavailable, `rm` refuses; it never falls back to a permanent delete. Symbolic links and folder junctions inside the tree are removed first, whatever they point at, and never followed; any other reparse point refuses the call. It never deletes a location root, an ancestor of a protected object, or the root of a main repository.
 4. **Classic deletes are refused.** The hook refuses at the Pre (exit code 2, one line on stderr) a recursive delete typed in a shell call: `rm -r`, `rmdir /s`, `Remove-Item -Recurse`, `find -delete`, `robocopy /MIR` or `/PURGE`. The message points to `moira rm`. It also refuses the operator-only subcommands typed as commands, and writes to moira's configuration and database folders.
 5. **Moves block a right.** When a command announces a move (`mv`, `git mv`, `move`, `ren`, `Move-Item`, `Rename-Item`, `robocopy /MOV`) that brings a folder under a valid right, the hook marks that right as revoked before the command runs. `moira rm` then refuses it (`MOIRA-E-REVOKED`) until the operator runs `moira grant`.
+6. **Session start hint.** At `SessionStart` and `SubagentStart` the hook observes nothing and prints one JSON line (`hookSpecificOutput.additionalContext`) telling the agent to point `TEMP`, `TMP` and `TMPDIR` at a `moira mktemp` folder before a command whose child processes create temporary folders.
 
 What moira does not see:
 
@@ -34,7 +39,7 @@ These and the other known limits are listed in [`docs/plan.md`](docs/plan.md), s
 
 ## Status
 
-What works: physical-identity resolution, the registry, the trash, `rm`, `mktemp`, `grant`, `forget`, `ls`, `purge`, the hook for the write tools and for Bash and PowerShell (rights, renewals, revocation before a move, copies), the Pre guard, the configuration lock and the configuration page. It is wired on the author's workstation, following [INSTALL.md](INSTALL.md).
+What works: physical-identity resolution, the registry, the trash, `rm`, `mktemp`, `grant`, `forget`, `ls`, `purge`, the hook for the write tools and for Bash and PowerShell (rights, renewals, revocation before a move, copies), the Pre guard, the configuration lock and the configuration page. Version 1.0.0, used in production by its author. Install it following [INSTALL.md](INSTALL.md).
 
 Known limits:
 
@@ -60,6 +65,7 @@ moira db init | db migrate | clock reset
 moira hook <event>
 moira doctor [--json]
 moira paths
+moira version | moira --version
 ```
 
 `moira grant` gives the folder to the scope of the repository of the working directory; `--repo <path>` names that repository instead (the one containing `<path>`, a worktree giving the same scope), so the operator can grant from any folder, and `--session <uuid>` names a session scope.
@@ -68,7 +74,7 @@ moira paths
 
 `moira doctor` checks the wiring on this machine and prints one line per check, `ok`, `warn` or `fail`: the binary (a `test-hooks` build is a failure), the first `moira.exe` on `PATH`, the data folders and databases (opened read-only), the configuration, the Claude Code hooks (plugin or `settings.json`, never both), the optional deny rules and the configuration page server. It writes nothing, is allowed from a tool call, and exits with code 1 when a check fails.
 
-`moira hook` is started by the Claude Code hooks, with the event JSON on stdin. It exits with code 0 and writes nothing on stdout, except at the Pre where it can refuse with code 2 (cases above, plus a move whose revocation mark cannot be written).
+`moira hook` is started by the Claude Code hooks, with the event JSON on stdin. It exits with code 0 and writes nothing on stdout, except at `SessionStart` and `SubagentStart` (the one JSON line described above) and at the Pre where it can refuse with code 2 (cases above, plus a move whose revocation mark cannot be written).
 
 `moira ls --size` adds, for each folder holding a right, the total size of its content (`B`, `KiB`, `MiB`, `GiB`, one decimal), before the path, and a `total` line when there are several folders (a folder inside another one, or listed twice, counts once). The walk is bounded: 2 s per folder, 10 s in all and 500 000 entries per folder. A reparse point (junction, symbolic link, mount point) is never entered and counts as zero, and the folder is flagged `links`. When a budget (`budget`), the entry cap (`cap`) or an unreadable subfolder (`unreadable`) stops the count, the size is a lower bound shown as `>= N`; a folder that is gone, replaced by another one, or not reached within the 10 s shows `?`. With `--json`, each right gets `size_bytes` (a number or `null`), `size_complete` and `size_flags`. Without `--size`, the output and the cost are unchanged.
 
@@ -117,7 +123,7 @@ The content of `config.toml` is locked: a change of mode, `trash`, `applies`, lo
 
 ## Documents
 
-- [`INSTALL.md`](INSTALL.md): build, wire the hooks, configuration, operator commands.
+- [`INSTALL.md`](INSTALL.md): install (prebuilt binary or build), wire the hooks, configuration, operator commands.
 - [`docs/plan.md`](docs/plan.md): the authoritative plan (in French; operator decisions O1 to O14, right model, observation, `rm`, trash, known limits).
 - [`docs/measures.md`](docs/measures.md): launch measurements.
 - [`docs/probes.md`](docs/probes.md): the measurements that preceded the design (in French; junctions, trash, WSL, hook payloads).

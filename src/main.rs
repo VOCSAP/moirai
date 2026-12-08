@@ -15,6 +15,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(String::as_str) {
         Some("paths") => paths(),
+        Some("--version" | "version") if args.len() == 1 => deliver(Ok(format!("moira {}\n", env!("CARGO_PKG_VERSION")))),
         _ => command(&args),
     }
 }

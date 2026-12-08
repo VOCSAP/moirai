@@ -46,6 +46,17 @@ fn fresh_home() -> tempfile::TempDir {
 }
 
 #[test]
+fn version_flag_and_command_print_the_crate_version() {
+    let bin = default_binary();
+    for arg in ["--version", "version"] {
+        let out = Command::new(&bin).arg(arg).output().unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{arg}: {stderr}");
+        assert_eq!(stdout, concat!("moira ", env!("CARGO_PKG_VERSION"), "\n"), "{arg}");
+    }
+}
+
+#[test]
 fn binary_built_without_the_feature_ignores_every_moira_variable() {
     let home = fresh_home();
     let bin = default_binary();

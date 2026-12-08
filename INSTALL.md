@@ -6,18 +6,33 @@ Audience: the operator of a Windows machine who wants to wire `moira` to Claude 
 
 This guide describes the wiring as the code accepts it today. Read the plan again before enabling it on a real workstation.
 
-## 1. Build and install
+## 1. Install
 
-Prerequisite: a Rust toolchain (cargo) on Windows.
+Platform: Windows only, x64 and ARM64. From WSL, use the Windows executable.
+
+### Prebuilt binary
+
+Each GitHub Release carries two archives, `moira-<version>-x86_64-pc-windows-msvc.zip` (x64) and `moira-<version>-aarch64-pc-windows-msvc.zip` (ARM64), each with a `.sha256` file. Download the one for your machine and its `.sha256`, check the hash, unzip it and put `moira.exe` in a folder that is on the `PATH`:
+
+```powershell
+Get-FileHash .\moira-<version>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+```
+
+The hash must match the content of the `.sha256` file.
+
+### Build from source
+
+Prerequisite: Rust 1.89 or later (cargo) on Windows.
 
 ```bash
 cargo build --release          # produces target/release/moira.exe
 cargo install --path .         # copies moira.exe to ~/.cargo/bin
 ```
 
-Check that the binary is on the `PATH`:
+Check that the binary is on the `PATH` and prints its version (`moira --version` or `moira version`):
 
 ```bash
+moira --version
 moira paths
 ```
 
@@ -42,7 +57,7 @@ Commands reserved to the operator: `grant`, `forget`, `config accept`, `db init`
 
 Run them from Windows Terminal. Under Git Bash (mintty), a native program has no visible Windows console: prefix with `winpty`. Never run them from a Claude Code tool call: the console is hidden there and the command fails after 120 s (plan, "Known limits", confirmation by retyped code).
 
-Allowed from a tool call: `ls` (also `ls --size`, which walks each folder holding a right under a time budget), `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, as well as `rm`, `mktemp` and `paths`.
+Allowed from a tool call: `ls` (also `ls --size`, which walks each folder holding a right under a time budget), `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, as well as `rm`, `mktemp`, `paths` and `version`.
 
 ## 3. `config.toml`
 
@@ -243,8 +258,6 @@ Measured (Claude Code 2.1.314, probe in headless mode): when a `PreToolUse` hook
 - A folder moved under an existing right blocks `moira rm` until the operator runs `moira grant`. Do not work around it: report it. When you ask the operator for a grant, give the full command: `moira grant <dir> --repo <your working repository>` (the scope of a grant is a repository, and the operator's console may be anywhere).
 - `moira grant`, `forget`, `config accept`, `db init`, `clock reset`, `trash restore` and `trash adopt` are reserved to the operator. Never run them, nor `moira hook` by hand.
 ```
-
-The French guide gives the same paragraph in French.
 
 ## 7. Rollback
 

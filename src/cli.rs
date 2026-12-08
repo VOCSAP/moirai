@@ -28,7 +28,8 @@ pub const USAGE: &str = "usage: moira mktemp [--in <dir>] [--format win|posix|ws
        moira db init | db migrate | clock reset\n\
        moira hook <event>\n\
        moira doctor [--json]\n\
-       moira paths";
+       moira paths\n\
+       moira version | moira --version";
 
 pub struct Context<'a> {
     pub env: Env,

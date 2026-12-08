@@ -577,8 +577,8 @@ fn a_command_the_guard_does_not_know_is_refused_even_when_it_only_quotes_a_data_
         &rig,
         "Bash",
         &[
-            "kleos-cli store \"Allow Edit(//c/Users/user/AppData/Roaming/moira/**) and Edit(//c/Users/user/AppData/Local/moira/**) for the agent\" -c decision",
-            "kleos-cli store AppData/Local/moira/z -c decision",
+            "notes-cli store \"Allow Edit(//c/Users/user/AppData/Roaming/moira/**) and Edit(//c/Users/user/AppData/Local/moira/**) for the agent\" -c decision",
+            "notes-cli store AppData/Local/moira/z -c decision",
             "somewriter \"x y /c/Users/user/AppData/Local/moira/moira.db\"",
         ],
         "G3",

@@ -6,18 +6,33 @@ Public visé : l'opérateur d'un poste Windows qui veut brancher `moira` sur Cla
 
 Ce guide décrit le câblage tel que le code l'accepte aujourd'hui. Relire le plan avant d'activer sur un poste de travail réel.
 
-## 1. Compiler et installer
+## 1. Installer
 
-Prérequis : une chaîne Rust (cargo) sous Windows.
+Plateforme : Windows seulement, x64 et ARM64. Depuis WSL, utiliser l'exécutable Windows.
+
+### Binaire précompilé
+
+Chaque Release GitHub porte deux archives, `moira-<version>-x86_64-pc-windows-msvc.zip` (x64) et `moira-<version>-aarch64-pc-windows-msvc.zip` (ARM64), chacune avec un fichier `.sha256`. Télécharger celle de votre machine et son `.sha256`, vérifier l'empreinte, décompresser et placer `moira.exe` dans un dossier du `PATH` :
+
+```powershell
+Get-FileHash .\moira-<version>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+```
+
+L'empreinte doit correspondre au contenu du fichier `.sha256`.
+
+### Compiler depuis les sources
+
+Prérequis : Rust 1.89 ou plus récent (cargo) sous Windows.
 
 ```bash
 cargo build --release          # produit target/release/moira.exe
 cargo install --path .         # copie moira.exe dans ~/.cargo/bin
 ```
 
-Vérifier que le binaire est sur le `PATH` :
+Vérifier que le binaire est sur le `PATH` et affiche sa version (`moira --version` ou `moira version`) :
 
 ```bash
+moira --version
 moira paths
 ```
 
@@ -42,7 +57,7 @@ Commandes réservées à l'opérateur : `grant`, `forget`, `config accept`, `db 
 
 Lancez-les depuis Windows Terminal. Sous Git Bash (mintty), un programme natif n'a pas de console Windows visible : préfixez par `winpty`. Ne les lancez jamais depuis un appel d'outil de Claude Code : la console y est cachée, la commande échoue au bout de 120 s (plan, « Limites connues », confirmation par code recopié).
 
-Autorisées depuis un appel d'outil : `ls` (aussi `ls --size`, qui parcourt chaque dossier portant un droit sous un budget de temps), `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, ainsi que `rm`, `mktemp` et `paths`.
+Autorisées depuis un appel d'outil : `ls` (aussi `ls --size`, qui parcourt chaque dossier portant un droit sous un budget de temps), `trash ls`, `purge`, `config check`, `config ui`, `config ui --stop`, `hook`, `doctor`, ainsi que `rm`, `mktemp`, `paths` et `version`.
 
 ## 3. `config.toml`
 
