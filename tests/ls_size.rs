@@ -240,6 +240,10 @@ impl Drop for Denied {
 
 #[test]
 fn an_unreadable_subfolder_gives_a_lower_bound_not_an_error() {
+    if moira::ui::process_is_elevated() {
+        eprintln!("skipped: an elevated test run reads through the deny entry (a CI runner's admin token)");
+        return;
+    }
     let w = World::new();
     let root = known_tree(&w, "tree");
     std::fs::create_dir_all(root.join("locked")).unwrap();

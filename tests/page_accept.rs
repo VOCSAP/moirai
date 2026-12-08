@@ -669,6 +669,10 @@ mod binary {
 
     #[test]
     fn the_server_process_decides_from_how_it_was_launched() {
+        if moira::ui::process_is_elevated() {
+            eprintln!("skipped: the configuration page refuses an elevated process (a CI runner's admin token)");
+            return;
+        }
         let bin = Bin::new();
         let first = bin.run(OPERATOR, &["config", "ui"]);
         assert_eq!(first.status.code(), Some(0), "{}", String::from_utf8_lossy(&first.stderr));

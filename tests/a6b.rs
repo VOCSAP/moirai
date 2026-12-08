@@ -1182,6 +1182,14 @@ mod binary {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
+    fn skip_elevated() -> bool {
+        let elevated = ui::process_is_elevated();
+        if elevated {
+            eprintln!("skipped: the configuration page refuses an elevated process (a CI runner's admin token)");
+        }
+        elevated
+    }
+
     struct Bin {
         sb: Sandbox,
         home: PathBuf,
@@ -1286,6 +1294,9 @@ mod binary {
 
     #[test]
     fn the_launcher_starts_one_detached_server_and_stop_ends_it() {
+        if skip_elevated() {
+            return;
+        }
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let bin = Bin::new();
         assert_eq!(serve_processes(), 0, "no server of this binary is running at the start");
@@ -1359,6 +1370,9 @@ mod binary {
 
     #[test]
     fn a_server_file_naming_a_live_foreign_process_is_neither_stopped_nor_trusted() {
+        if skip_elevated() {
+            return;
+        }
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let bin = Bin::new();
         let (first, _) = bin.run(&[], &["config", "ui"]);
@@ -1402,6 +1416,9 @@ mod binary {
 
     #[test]
     fn two_launchers_at_once_leave_one_server_and_both_print_its_url() {
+        if skip_elevated() {
+            return;
+        }
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let bin = Bin::new();
         // Create the data folder first, so the two launchers only race for the server file.
